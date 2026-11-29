@@ -51,6 +51,20 @@ let gpkg = Gpkg::open_with_writer("demo.gpkg", opfs_writer)?;
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+If you prefer a storage-agnostic flow, serialize a GeoPackage to bytes with
+`to_bytes()` and load it back with `from_bytes()`:
+
+```rs
+use rusqlite_gpkg::Gpkg;
+
+let gpkg = Gpkg::open_in_memory()?;
+// ... write layers/features ...
+let bytes = gpkg.to_bytes()?; // store bytes in IndexedDB, send over network, etc.
+
+let restored = Gpkg::from_bytes(&bytes)?;
+# Ok::<(), rusqlite_gpkg::GpkgError>(())
+```
+
 ### Gpkg
 
 `Gpkg` represents the GeoPackage connection and is the entry point for almost all

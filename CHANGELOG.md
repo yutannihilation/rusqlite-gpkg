@@ -8,9 +8,10 @@
 - Update `rusqlite` to 0.43 (and `sqlite-wasm-rs` to 0.6 on wasm targets). `GpkgError::Sql` now wraps `rusqlite::Error` of this version.
 - On wasm targets, `HybridVfsBuilder::register()` and `register_reusable()` now return an error when the VFS name is empty or already registered (a change in `sqlite-wasm-rs` 0.6). Previously, registering the same name again succeeded.
 
-### Removed
+### Fixed
 
-- Remove `Gpkg::to_bytes()` and `Gpkg::from_bytes()`, because `rusqlite` now requires `&mut self` for `Connection::serialize()`. On wasm targets, use `Gpkg::open_with_writer()` instead (#57).
+- A `Gpkg` created by `Gpkg::from_bytes()` can now be written to. Previously, inserting or updating features failed with `no such function: ST_IsEmpty` because the spatial SQL functions were not registered on it (#57).
+- `Gpkg::from_bytes()` now loads GeoPackages saved in WAL mode (for example, files written by GDAL or QGIS, or `to_bytes()` of such a file). Previously, it returned a `Gpkg` on which every query failed with `unable to open database file`. The loaded database uses a rollback journal instead (#57).
 
 ## [v0.0.8] (2026-05-02)
 

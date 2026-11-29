@@ -452,6 +452,122 @@ impl Gpkg {
         Ok(())
     }
 
+    /// Dump the GeoPackage data to `Vec<u8>`.
+    ///
+    /// This is intended for environments without filesystem access (for example,
+    /// running in a web browser). You can serialize an in-memory GeoPackage and
+    /// move the bytes over the wire or store them in browser storage.
+    ///
+    /// The result is a full copy of the database. While this method runs, the
+    /// database is held in memory twice more (SQLite's copy and the returned
+    /// `Vec`), in addition to the live database.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_in_memory()?;
+    /// let bytes = gpkg.to_bytes()?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        use rusqlite::ffi;
+
+        // Why this calls SQLite directly instead of `Connection::serialize()`:
+        //
+        // Since rusqlite 0.41, `Connection::serialize()` takes `&mut self`
+        // (https://github.com/rusqlite/rusqlite/issues/1874). With
+        // `SQLITE_SERIALIZE_NOCOPY`, which rusqlite tries first, SQLite returns
+        // a pointer to the buffer it keeps using for the database, and a later
+        // write through the same connection can reallocate that buffer and
+        // leave the pointer dangling. `&mut self` stops such writes while the
+        // returned data is alive. `Gpkg` cannot provide `&mut Connection`,
+        // because the connection is shared with layers through `Rc`.
+        //
+        // This call passes flags = 0 instead. SQLite then always returns a
+        // fresh copy that it never accesses again ("If the bit had been clear,
+        // the returned buffer will not be accessed by SQLite after the call",
+        // sqlite3.h). Nothing borrowed from the connection outlives the call,
+        // so the hazard #1874 is about cannot occur.
+        let mut size: ffi::sqlite3_int64 = 0;
+
+        // SAFETY:
+        // - The handle is valid for the duration of the call: `&self` keeps
+        //   the `Rc<Connection>`, and therefore the connection, alive.
+        // - No other thread can use the connection concurrently: `Gpkg` is
+        //   neither `Send` nor `Sync` because it holds an `Rc`.
+        // - The call does only what `&Connection` already allows: it reads
+        //   the database (through an internal `PRAGMA page_count` statement
+        //   that it finalizes before returning), and, only for a database
+        //   with zero pages, runs an empty `BEGIN IMMEDIATE; COMMIT;`.
+        // - The schema name is a NUL-terminated C string with static lifetime.
+        let ptr = unsafe {
+            ffi::sqlite3_serialize(self.conn.handle(), rusqlite::MAIN_DB.as_ptr(), &mut size, 0)
+        };
+        let Some(ptr) = std::ptr::NonNull::new(ptr) else {
+            // With flags = 0, NULL means the allocation failed, or that the
+            // page count could not be read (e.g. the file is locked). SQLite
+            // does not say which, so this reports SQLITE_NOMEM, the same as
+            // `Connection::serialize()` does.
+            return Err(
+                rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_NOMEM), None).into(),
+            );
+        };
+
+        // SAFETY:
+        // - With flags = 0, a non-NULL result is a `size`-byte buffer
+        //   allocated by `sqlite3_malloc64()`, as `OwnedData` requires.
+        //   `OwnedData` frees it exactly once on drop, after `to_vec()`.
+        // - `size` fits in `usize`: the buffer of that size was just allocated
+        //   in this address space.
+        let data = unsafe { rusqlite::serialize::OwnedData::from_raw_nonnull(ptr, size as usize) };
+        Ok(data.to_vec())
+    }
+
+    /// Load the GeoPackage data from a dump.
+    ///
+    /// This is intended for environments without filesystem access (for example,
+    /// running in a web browser). Provide the bytes from `Gpkg::to_bytes()` to
+    /// recreate an in-memory GeoPackage.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_in_memory()?;
+    /// let bytes = gpkg.to_bytes()?;
+    /// let restored = Gpkg::from_bytes(&bytes)?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn from_bytes<D: AsRef<[u8]>>(data: D) -> Result<Self> {
+        let mut conn = rusqlite::Connection::open_in_memory()?;
+
+        let data = data.as_ref();
+
+        // Bytes 18 and 19 of the SQLite header are the file format write and
+        // read versions; a read version of 2 means WAL mode, which GeoPackages
+        // written by other tools often use. A deserialized in-memory database
+        // cannot open a WAL-mode image ("unable to open database file" on
+        // first use), so load it as a rollback-journal database (1) instead.
+        // This drops nothing that is in the image. Bytes from `to_bytes()`
+        // include every committed transaction; a WAL-mode file read directly
+        // from disk lacks whatever is still only in its `-wal` file.
+        const ROLLBACK_VERSIONS: [u8; 2] = [1, 1];
+        if data.get(19) == Some(&2) {
+            use std::io::Read;
+            let reader = (&data[..18])
+                .chain(&ROLLBACK_VERSIONS[..])
+                .chain(&data[20..]);
+            conn.deserialize_read_exact(rusqlite::MAIN_DB, reader, data.len(), false)?;
+        } else {
+            conn.deserialize_read_exact(rusqlite::MAIN_DB, data, data.len(), false)?;
+        }
+
+        // Go through `new_from_conn()` so that the spatial SQL functions used
+        // by the R-tree triggers are registered; without them, writes fail.
+        Self::new_from_conn(Rc::new(conn), false)
+    }
+
     /// Load an attribute table definition by name.
     ///
     /// Example:
@@ -776,7 +892,12 @@ impl Gpkg {
 mod tests {
     use super::Gpkg;
     use crate::error::GpkgError;
-    use crate::types::ColumnSpec;
+    use crate::params;
+    use crate::types::{ColumnSpec, ColumnType};
+    use geo_types::Point;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use wkb::reader::{Dimension, GeometryType};
 
     #[test]
     fn create_layer_requires_existing_srs() {
@@ -807,5 +928,168 @@ mod tests {
             .delete_layer("points")
             .expect_err("read-only should fail");
         assert!(matches!(err, GpkgError::ReadOnly));
+    }
+
+    #[test]
+    fn dump_roundtrips_in_memory_gpkg() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+
+        let columns = vec![
+            ColumnSpec {
+                name: "name".to_string(),
+                column_type: ColumnType::Varchar,
+            },
+            ColumnSpec {
+                name: "value".to_string(),
+                column_type: ColumnType::Integer,
+            },
+        ];
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            Dimension::Xy,
+            4326,
+            &columns,
+        )?;
+
+        let name_a = "alpha".to_string();
+        let value_a = 7_i64;
+        layer.insert(Point::new(1.0, 2.0), params![name_a, value_a])?;
+        let name_b = "beta".to_string();
+        let value_b = 9_i64;
+        layer.insert(Point::new(-3.0, 4.5), params![name_b, value_b])?;
+
+        let dump = gpkg.to_bytes()?;
+        let mut path = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        path.push(format!("rusqlite_gpkg_dump_{nanos}.gpkg"));
+        fs::write(&path, dump).unwrap();
+
+        let reopened = Gpkg::open_read_only(&path)?;
+        let layers = reopened.list_layers()?;
+        assert_eq!(layers, vec!["points".to_string()]);
+
+        let reopened_layer = reopened.get_layer("points")?;
+        let features = reopened_layer.features()?;
+        assert_eq!(features.len(), 2);
+
+        assert_eq!(features[0].id(), 1);
+        let name: String = features[0]
+            .property("name")
+            .ok_or_else(|| GpkgError::MissingProperty {
+                property: "name".to_string(),
+            })?
+            .try_into()?;
+        assert_eq!(name, "alpha");
+        let value: i64 = features[0]
+            .property("value")
+            .ok_or_else(|| GpkgError::MissingProperty {
+                property: "value".to_string(),
+            })?
+            .try_into()?;
+        assert_eq!(value, 7);
+        assert_eq!(features[0].geometry()?.geometry_type(), GeometryType::Point);
+
+        assert_eq!(features[1].id(), 2);
+        let name: String = features[1]
+            .property("name")
+            .ok_or_else(|| GpkgError::MissingProperty {
+                property: "name".to_string(),
+            })?
+            .try_into()?;
+        assert_eq!(name, "beta");
+        let value: i64 = features[1]
+            .property("value")
+            .ok_or_else(|| GpkgError::MissingProperty {
+                property: "value".to_string(),
+            })?
+            .try_into()?;
+        assert_eq!(value, 9);
+        assert_eq!(features[1].geometry()?.geometry_type(), GeometryType::Point);
+
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn dump_roundtrips_in_memory_gpkg_from_bytes() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+
+        let columns = vec![
+            ColumnSpec {
+                name: "name".to_string(),
+                column_type: ColumnType::Varchar,
+            },
+            ColumnSpec {
+                name: "value".to_string(),
+                column_type: ColumnType::Integer,
+            },
+        ];
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            Dimension::Xy,
+            4326,
+            &columns,
+        )?;
+
+        let name_a = "alpha".to_string();
+        let value_a = 7_i64;
+        layer.insert(Point::new(1.0, 2.0), params![name_a, value_a])?;
+        let name_b = "beta".to_string();
+        let value_b = 9_i64;
+        layer.insert(Point::new(-3.0, 4.5), params![name_b, value_b])?;
+
+        let dump = gpkg.to_bytes()?;
+
+        let restored = Gpkg::from_bytes(&dump)?;
+
+        let layers = restored.list_layers()?;
+        assert_eq!(layers, vec!["points".to_string()]);
+
+        let restored_layer = restored.get_layer("points")?;
+        let features = restored_layer.features()?;
+        assert_eq!(features.len(), 2);
+
+        assert_eq!(features[0].id(), 1);
+        let name: String = features[0]
+            .property("name")
+            .ok_or_else(|| GpkgError::MissingProperty {
+                property: "name".to_string(),
+            })?
+            .try_into()?;
+        assert_eq!(name, "alpha");
+        let value: i64 = features[0]
+            .property("value")
+            .ok_or_else(|| GpkgError::MissingProperty {
+                property: "value".to_string(),
+            })?
+            .try_into()?;
+        assert_eq!(value, 7);
+        assert_eq!(features[0].geometry()?.geometry_type(), GeometryType::Point);
+
+        assert_eq!(features[1].id(), 2);
+        let name: String = features[1]
+            .property("name")
+            .ok_or_else(|| GpkgError::MissingProperty {
+                property: "name".to_string(),
+            })?
+            .try_into()?;
+        assert_eq!(name, "beta");
+        let value: i64 = features[1]
+            .property("value")
+            .ok_or_else(|| GpkgError::MissingProperty {
+                property: "value".to_string(),
+            })?
+            .try_into()?;
+        assert_eq!(value, 9);
+        assert_eq!(features[1].geometry()?.geometry_type(), GeometryType::Point);
+
+        Ok(())
     }
 }
