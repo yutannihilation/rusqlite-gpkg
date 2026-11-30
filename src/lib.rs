@@ -28,13 +28,13 @@
 //!
 //! ## Browser usage
 //!
-//! On wasm targets, you can open with a custom writer (for example an OPFS-backed
+//! On `wasm32-unknown-unknown`, you can open with a custom writer (for example an OPFS-backed
 //! writer wrapper) via `open_with_writer()`:
 //!
 //! ```no_run
-//! # #[cfg(target_family = "wasm")]
+//! # #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 //! use rusqlite_gpkg::Gpkg;
-//! # #[cfg(target_family = "wasm")]
+//! # #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 //! # fn open_from_opfs<W: std::io::Write + std::io::Seek + 'static>(opfs_writer: W) -> Result<(), rusqlite_gpkg::GpkgError> {
 //! let _gpkg = Gpkg::open_with_writer("demo.sqlite", opfs_writer)?;
 //! # Ok(())
@@ -162,8 +162,8 @@ mod arrow;
 mod conversions;
 mod ogc_sql;
 mod types;
-#[cfg(target_family = "wasm")]
-#[cfg_attr(docsrs, doc(cfg(target_family = "wasm")))]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
 pub mod vfs;
 
 #[cfg(feature = "arrow")]
@@ -185,6 +185,6 @@ pub use types::{ColumnSpec, ColumnType, GpkgLayerMetadata, Value};
 // Re-export types used in public fields to keep the public API stable.
 pub use wkb::reader::{Dimension, GeometryType};
 
-#[cfg(target_family = "wasm")]
-#[cfg_attr(docsrs, doc(cfg(target_family = "wasm")))]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
 pub use vfs::{HybridVfsBuilder, HybridVfsHandle};

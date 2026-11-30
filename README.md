@@ -38,7 +38,7 @@ and which property columns are present.
 
 ### Browser usage
 
-Web environments cannot access files directly. On wasm targets,
+Web environments cannot access files directly. On `wasm32-unknown-unknown`,
 `Gpkg::open_with_writer()` forwards the writes to the GeoPackage file to any
 `std::io::Write + std::io::Seek` you provide (for example, a wrapper around an
 OPFS `FileSystemSyncAccessHandle`). See [`web/`](./web) for a complete example.
