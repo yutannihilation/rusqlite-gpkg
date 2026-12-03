@@ -1,6 +1,6 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
-use crate::ogc_sql::{sql_delete_all, sql_insert_feature, sql_select_features};
+use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_features, sql_update_row};
 use crate::types::{ColumnSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use rusqlite::types::Type;
@@ -209,20 +209,10 @@ impl GpkgLayer {
         geometry_column: &str,
         property_columns: &[ColumnSpec],
     ) -> String {
-        let mut columns = Vec::with_capacity(property_columns.len() + 1);
-        columns.push(format!(r#""{}""#, geometry_column));
-        columns.extend(
-            property_columns
-                .iter()
-                .map(|spec| format!(r#""{}""#, spec.name)),
-        );
-
-        let placeholders = (1..=columns.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<String>>()
-            .join(",");
-
-        sql_insert_feature(layer_name, &columns.join(","), &placeholders)
+        sql_insert_row(
+            layer_name,
+            Self::column_names(geometry_column, property_columns),
+        )
     }
 
     pub(crate) fn build_update_sql(
@@ -231,22 +221,21 @@ impl GpkgLayer {
         primary_key_column: &str,
         property_columns: &[ColumnSpec],
     ) -> String {
-        let mut column_names = Vec::with_capacity(property_columns.len() + 1);
-        column_names.push(geometry_column);
-        column_names.extend(property_columns.iter().map(|spec| spec.name.as_str()));
-
-        let assignments = column_names
-            .iter()
-            .enumerate()
-            .map(|(idx, name)| format!(r#""{}"=?{}"#, name, idx + 1))
-            .collect::<Vec<String>>()
-            .join(",");
-        let id_idx = column_names.len() + 1;
-
-        format!(
-            r#"UPDATE "{}" SET {} WHERE "{}"=?{}"#,
-            layer_name, assignments, primary_key_column, id_idx
+        sql_update_row(
+            layer_name,
+            Self::column_names(geometry_column, property_columns),
+            primary_key_column,
         )
+    }
+
+    /// The geometry column followed by the property columns, in the order of
+    /// the parameters of the insert and update statements.
+    fn column_names<'a>(
+        geometry_column: &'a str,
+        property_columns: &'a [ColumnSpec],
+    ) -> impl Iterator<Item = &'a str> {
+        std::iter::once(geometry_column)
+            .chain(property_columns.iter().map(|spec| spec.name.as_str()))
     }
 
     pub(crate) fn build_property_index_by_name(
