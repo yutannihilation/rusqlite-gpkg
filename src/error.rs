@@ -88,10 +88,36 @@ pub enum GpkgError {
     NotAnAttributeTable {
         layer_name: String,
     },
-    /// Table has an unsupported `data_type` in `gpkg_contents` (e.g., `"tiles"`).
+    /// Attempted to use a tile pyramid method (e.g., `get_tile_pyramid()`) on a table that is
+    /// not a tile pyramid (use `get_layer()` or `get_attribute_table()` instead).
+    NotATilePyramid {
+        table_name: String,
+    },
+    /// Table has a `data_type` in `gpkg_contents` that the called method does not support
+    /// (e.g., `get_layer()` on a table of `"tiles"`), or that this crate does not support at all.
     UnsupportedDataType {
         layer_name: String,
         data_type: String,
+    },
+    /// A tile matrix set does not satisfy the constraints of the GeoPackage spec.
+    InvalidTileMatrixSet {
+        reason: String,
+    },
+    /// Tile data is in a format that the tile pyramid cannot store. `format` is `None` when
+    /// the data is not in any image format this crate recognizes.
+    UnsupportedTileFormat {
+        format: Option<crate::types::TileFormat>,
+    },
+    /// The tile address is outside the tile matrix of the zoom level, or the tile pyramid has
+    /// no such zoom level.
+    TileOutOfRange {
+        zoom_level: u32,
+        tile_column: u32,
+        tile_row: u32,
+    },
+    /// An extent whose values are not finite, or whose minimum is greater than its maximum.
+    InvalidExtent {
+        extent: [f64; 4],
     },
     /// A feature row has a `NULL` geometry value.
     NullGeometryValue,
@@ -191,8 +217,41 @@ impl fmt::Display for GpkgError {
             } => {
                 write!(
                     f,
-                    "data_type '{data_type}' is not supported yet (table '{layer_name}')"
+                    "data_type '{data_type}' is not supported by this method (table '{layer_name}')"
                 )
+            }
+            Self::NotATilePyramid { table_name } => {
+                write!(
+                    f,
+                    "'{table_name}' is not a tile pyramid; use get_layer() or get_attribute_table() instead"
+                )
+            }
+            Self::InvalidTileMatrixSet { reason } => {
+                write!(f, "invalid tile matrix set: {reason}")
+            }
+            Self::UnsupportedTileFormat { format } => match format {
+                Some(format) => write!(
+                    f,
+                    "tile data of {} cannot be stored in this tile pyramid",
+                    format.mime_type()
+                ),
+                None => write!(
+                    f,
+                    "tile data is not in a supported image format (PNG, JPEG, or WebP)"
+                ),
+            },
+            Self::TileOutOfRange {
+                zoom_level,
+                tile_column,
+                tile_row,
+            } => {
+                write!(
+                    f,
+                    "tile (zoom_level {zoom_level}, tile_column {tile_column}, tile_row {tile_row}) is outside the tile matrix set"
+                )
+            }
+            Self::InvalidExtent { extent } => {
+                write!(f, "invalid extent [min_x, min_y, max_x, max_y]: {extent:?}")
             }
             Self::NullGeometryValue => write!(f, "feature has null geometry value"),
             Self::Vfs(err) => write!(f, "vfs error: {err}"),

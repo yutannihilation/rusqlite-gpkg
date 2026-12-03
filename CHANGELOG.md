@@ -3,8 +3,18 @@
 <!-- next-header -->
 ## [Unreleased] (ReleaseDate)
 
+### Added
+
+- Support tile pyramids, i.e. raster data stored as image tiles (`data_type = 'tiles'` in `gpkg_contents`, GeoPackage spec Section 2.2).
+  Tiles are read and written as encoded images (PNG, JPEG, or WebP); decoding and encoding them is up to the caller (#23).
+  - New types: `GpkgTilePyramid`, `TileMatrixSet`, `TileMatrix`, `TileFormat`.
+  - New `Gpkg` methods: `create_tile_pyramid()`, `get_tile_pyramid()`, `delete_tile_pyramid()`, `list_tile_pyramids()`.
+  - New `GpkgError` variants: `NotATilePyramid`, `InvalidTileMatrixSet`, `UnsupportedTileFormat`, `TileOutOfRange`, `InvalidExtent`.
+  - The `gpkg_webp` extension is declared when a WebP tile is stored, and the `gpkg_zoom_other` extension when zoom levels differ by a factor other than 2.
+
 ### Changed
 
+- The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
 - Update `rusqlite` to 0.43 (and `sqlite-wasm-rs` to 0.6 on wasm targets). `GpkgError::Sql` now wraps `rusqlite::Error` of this version.
 - On wasm targets, `HybridVfsBuilder::register()` and `register_reusable()` now return an error when the VFS name is empty or already registered (a change in `sqlite-wasm-rs` 0.6). Previously, registering the same name again succeeded.
 

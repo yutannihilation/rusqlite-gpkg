@@ -28,7 +28,11 @@ See `web/README.md` for implementation details and design notes.
 - `GpkgAttributeTable` represents a single attribute table.
 - `GpkgAttributeRow` represents a single row (properties only).
 
-`Value` represents a single property value in both cases.
+**Tile pyramids** (raster data as image tiles):
+- `GpkgTilePyramid` represents a single tile pyramid (table of PNG, JPEG, or WebP tiles).
+- `TileMatrixSet` and `TileMatrix` describe its extent and zoom levels.
+
+`Value` represents a single property value in feature layers and attribute tables.
 
 Apache Arrow support is available behind the `arrow` feature flag.
 You can find some example codes in the bottom of this README.
@@ -85,6 +89,11 @@ Attribute tables:
 - `list_attribute_tables()` returns the attribute table names.
 - `get_attribute_table(name)` loads a `GpkgAttributeTable` by name.
 - `create_attribute_table(...)` creates a new attribute table and returns a `GpkgAttributeTable`.
+
+Tile pyramids:
+- `list_tile_pyramids()` returns the tile pyramid names.
+- `get_tile_pyramid(name)` loads a `GpkgTilePyramid` by name.
+- `create_tile_pyramid(...)` creates a new, empty tile pyramid and returns a `GpkgTilePyramid`.
 
 ```rs
 use rusqlite_gpkg::Gpkg;
@@ -259,6 +268,61 @@ let name: String = rows[0].property("name").unwrap().try_into()?;
 assert_eq!(name, "alpha");
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
+
+### GpkgTilePyramid
+
+`GpkgTilePyramid` represents raster data stored as image tiles at one or more
+zoom levels. It follows the GeoPackage spec Section 2.2 (`data_type = 'tiles'`
+in `gpkg_contents`).
+
+Tiles are stored and returned as encoded images (PNG, JPEG, or WebP).
+This crate does not decode or encode them yet, so you need an image library
+to get at the pixels. The Tiled Gridded Coverage Data extension (elevation
+and other measured values) is not supported yet either.
+
+A `TileMatrixSet` defines the spatial reference system, the bounding box, and
+the zoom levels. A tile is addressed by `(zoom_level, tile_column, tile_row)`,
+counted from the upper-left corner. Any tile may be absent.
+
+```rs
+use rusqlite_gpkg::{Gpkg, TileMatrix, TileMatrixSet};
+
+let gpkg = Gpkg::open_in_memory()?;
+
+// A 512 x 512 pixel image in EPSG:4326, split into four 256 x 256 tiles.
+let tile_matrix_set = TileMatrixSet {
+    srs_id: 4326,
+    min_x: 139.0,
+    min_y: 35.0,
+    max_x: 140.0,
+    max_y: 36.0,
+    matrices: vec![TileMatrix {
+        zoom_level: 0,
+        matrix_width: 2,
+        matrix_height: 2,
+        tile_width: 256,
+        tile_height: 256,
+        pixel_x_size: 1.0 / 512.0,
+        pixel_y_size: 1.0 / 512.0,
+    }],
+};
+let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+
+let png: Vec<u8> = std::fs::read("tile_0_0.png").expect("a 256 x 256 PNG image");
+pyramid.put_tile(0, 0, 0, &png)?;
+
+assert_eq!(pyramid.tile(0, 0, 0)?, Some(png));
+assert_eq!(pyramid.tile(0, 1, 1)?, None);
+assert_eq!(pyramid.tile_indices(0)?, vec![(0, 0)]);
+assert_eq!(pyramid.tile_bounds(0, 0, 0), Some([139.0, 35.5, 139.5, 36.0]));
+# Ok::<(), rusqlite_gpkg::GpkgError>(())
+```
+
+The bounding box of a `TileMatrixSet` must be as large as the tile matrix of
+every zoom level (`matrix_width * tile_width * pixel_x_size` wide; a relative
+difference of up to 1e-3 is accepted, as in GDAL's validator), so it is often
+larger than the raster itself. `GpkgTilePyramid::set_extent()`
+records the true extent, which is what GDAL and QGIS use to clip the tiles.
 
 ## Disclaimer
 
