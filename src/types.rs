@@ -41,6 +41,106 @@ pub struct GpkgLayerMetadata {
     pub other_columns: Vec<ColumnSpec>,
 }
 
+/// The tiling structure of a tile pyramid: its spatial reference system, the
+/// bounding box that all zoom levels share, and one [`TileMatrix`] per zoom
+/// level (`gpkg_tile_matrix_set` and `gpkg_tile_matrix` in the GeoPackage spec).
+///
+/// `(min_x, max_y)` is the upper-left corner of tile (0, 0) at every zoom
+/// level. The bounding box must be exact: at each zoom level, its width must
+/// equal `matrix_width * tile_width * pixel_x_size`, and its height must equal
+/// `matrix_height * tile_height * pixel_y_size`. It may be larger than the area
+/// that actually has tiles.
+///
+/// `Gpkg::create_tile_pyramid()` accepts a relative difference of up to 1e-3
+/// in these sizes, the same as GDAL's GeoPackage validator, and needs at least
+/// one zoom level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileMatrixSet {
+    /// The `srs_id` in `gpkg_spatial_ref_sys`. It can be negative: `-1` is the
+    /// undefined Cartesian SRS, which GDAL uses for a raster without a
+    /// coordinate reference system.
+    pub srs_id: i32,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    /// The zoom levels. `Gpkg::create_tile_pyramid()` accepts any order;
+    /// `GpkgTilePyramid::tile_matrix_set()` returns them sorted by `zoom_level`.
+    pub matrices: Vec<TileMatrix>,
+}
+
+impl TileMatrixSet {
+    /// Returns the tile matrix of the given zoom level, if the set has one.
+    pub fn matrix(&self, zoom_level: u32) -> Option<&TileMatrix> {
+        self.matrices.iter().find(|m| m.zoom_level == zoom_level)
+    }
+}
+
+/// The grid of tiles at one zoom level of a tile pyramid (a row of
+/// `gpkg_tile_matrix` in the GeoPackage spec).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileMatrix {
+    pub zoom_level: u32,
+    /// Number of tile columns.
+    pub matrix_width: u32,
+    /// Number of tile rows.
+    pub matrix_height: u32,
+    /// Tile width in pixels.
+    pub tile_width: u32,
+    /// Tile height in pixels.
+    pub tile_height: u32,
+    /// Pixel width in the units of the spatial reference system.
+    pub pixel_x_size: f64,
+    /// Pixel height in the units of the spatial reference system.
+    pub pixel_y_size: f64,
+}
+
+/// Image format of an encoded tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileFormat {
+    Png,
+    Jpeg,
+    /// Requires the `gpkg_webp` extension, which `GpkgTilePyramid::put_tile()`
+    /// declares automatically.
+    Webp,
+    /// Not allowed in a tile pyramid of `data_type = 'tiles'`. The Tiled
+    /// Gridded Coverage Data extension uses it.
+    Tiff,
+}
+
+impl TileFormat {
+    /// Detects the format from the first bytes of an encoded image. This does
+    /// not check that the rest of the data is a valid image.
+    pub fn detect(data: &[u8]) -> Option<Self> {
+        const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF];
+        const TIFF_LITTLE_ENDIAN: &[u8] = &[b'I', b'I', 0x2A, 0x00];
+        const TIFF_BIG_ENDIAN: &[u8] = &[b'M', b'M', 0x00, 0x2A];
+
+        if data.starts_with(PNG) {
+            Some(Self::Png)
+        } else if data.starts_with(JPEG) {
+            Some(Self::Jpeg)
+        } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+            Some(Self::Webp)
+        } else if data.starts_with(TIFF_LITTLE_ENDIAN) || data.starts_with(TIFF_BIG_ENDIAN) {
+            Some(Self::Tiff)
+        } else {
+            None
+        }
+    }
+
+    /// The MIME type that the GeoPackage spec uses for this format.
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/x-webp",
+            Self::Tiff => "image/tiff",
+        }
+    }
+}
+
 /// Owned dynamic value used for feature properties.
 ///
 /// `Value` mirrors SQLite's dynamic types and is the primary property container

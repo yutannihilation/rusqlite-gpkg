@@ -37,6 +37,9 @@ pub(crate) const SQL_LIST_LAYERS: &str =
 pub(crate) const SQL_LIST_ATTRIBUTE_TABLES: &str =
     "SELECT table_name FROM gpkg_contents WHERE data_type = 'attributes'";
 
+pub(crate) const SQL_LIST_TILE_PYRAMIDS: &str =
+    "SELECT table_name FROM gpkg_contents WHERE data_type = 'tiles'";
+
 pub(crate) const SQL_SELECT_DATA_TYPE: &str =
     "SELECT data_type FROM gpkg_contents WHERE table_name = ?";
 
@@ -52,6 +55,15 @@ INSERT INTO gpkg_contents
   (table_name, data_type, identifier, description)
 VALUES
   (?1, 'attributes', ?2, '')
+";
+
+// The extent is informative (it may be narrower than the tile matrix set's
+// bounding box), so it starts as the bounding box and can be updated later.
+pub(crate) const SQL_INSERT_GPKG_CONTENTS_TILES: &str = "
+INSERT INTO gpkg_contents
+  (table_name, data_type, identifier, description, min_x, min_y, max_x, max_y, srs_id)
+VALUES
+  (?1, 'tiles', ?2, '', ?3, ?4, ?5, ?6, ?7)
 ";
 
 pub(crate) const SQL_INSERT_GPKG_GEOMETRY_COLUMNS: &str = "
@@ -237,8 +249,6 @@ fn register_default_srs_ids(conn: &rusqlite::Connection) -> rusqlite::Result<()>
 
 // gpkg_tile_matrix: documents tile pyramid structure per zoom level (tile size,
 // matrix size, and pixel sizes) to support non-square tiles and varied intervals.
-//
-// Note that this is for raster, so not used in this crate
 pub(crate) const SQL_GPKG_TILE_MATRIX: &str = "
 CREATE TABLE gpkg_tile_matrix(
   table_name TEXT NOT NULL,
@@ -266,8 +276,6 @@ CREATE TRIGGER 'gpkg_tile_matrix_pixel_y_size_update' BEFORE UPDATE OF pixel_y_s
 
 // gpkg_tile_matrix_set: defines SRS and overall bounds for all tiles in a tile
 // pyramid user data table.
-//
-// Note that this is for raster, so not used in this crate
 pub(crate) const SQL_GPKG_TILE_MATRIX_SET: &str = "
 CREATE TABLE gpkg_tile_matrix_set (
   table_name TEXT NOT NULL PRIMARY KEY,
@@ -399,3 +407,198 @@ pub(crate) fn execute_rtree_sqls(
     )?;
     Ok(())
 }
+
+pub(crate) const SQL_INSERT_GPKG_TILE_MATRIX_SET: &str = "
+INSERT INTO gpkg_tile_matrix_set
+  (table_name, srs_id, min_x, min_y, max_x, max_y)
+VALUES
+  (?1, ?2, ?3, ?4, ?5, ?6)
+";
+
+pub(crate) const SQL_INSERT_GPKG_TILE_MATRIX: &str = "
+INSERT INTO gpkg_tile_matrix
+  (table_name, zoom_level, matrix_width, matrix_height, tile_width, tile_height, pixel_x_size, pixel_y_size)
+VALUES
+  (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+";
+
+pub(crate) const SQL_SELECT_GPKG_TILE_MATRIX_SET: &str = "
+SELECT srs_id, min_x, min_y, max_x, max_y
+FROM gpkg_tile_matrix_set
+WHERE table_name = ?1
+";
+
+pub(crate) const SQL_SELECT_GPKG_TILE_MATRIX: &str = "
+SELECT zoom_level, matrix_width, matrix_height, tile_width, tile_height, pixel_x_size, pixel_y_size
+FROM gpkg_tile_matrix
+WHERE table_name = ?1
+ORDER BY zoom_level
+";
+
+pub(crate) const SQL_SELECT_GPKG_CONTENTS_EXTENT: &str =
+    "SELECT min_x, min_y, max_x, max_y FROM gpkg_contents WHERE table_name = ?1";
+
+pub(crate) const SQL_UPDATE_GPKG_CONTENTS_EXTENT: &str = "
+UPDATE gpkg_contents
+SET min_x = ?2, min_y = ?3, max_x = ?4, max_y = ?5
+WHERE table_name = ?1
+";
+
+// Unlike feature and attribute table names, which this crate interpolates
+// as-is, a tile pyramid table name also appears inside the string literals of
+// the trigger bodies below, so both forms are escaped.
+pub(crate) fn quote_identifier(name: &str) -> String {
+    format!(r#""{}""#, name.replace('"', r#""""#))
+}
+
+// cf. https://www.geopackage.org/spec140/index.html#_sample_tile_pyramid_informative
+pub(crate) fn sql_create_tile_pyramid_table(table: &str) -> String {
+    format!(
+        "CREATE TABLE {t} (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  zoom_level INTEGER NOT NULL,
+  tile_column INTEGER NOT NULL,
+  tile_row INTEGER NOT NULL,
+  tile_data BLOB NOT NULL,
+  UNIQUE (zoom_level, tile_column, tile_row)
+);",
+        t = quote_identifier(table),
+    )
+}
+
+// The triggers that keep tile addresses within what gpkg_tile_matrix declares.
+// These are informative in the spec (Annex D.3), but GDAL creates them too.
+//
+// cf. https://www.geopackage.org/spec140/index.html#_sample_tile_pyramid_2
+pub(crate) fn sql_create_tile_pyramid_triggers(table: &str) -> String {
+    let t = quote_identifier(table);
+    // The table name escaped for use inside a string literal: in the error
+    // messages, and as the value to look up in gpkg_tile_matrix.
+    let m = table.replace('\'', "''");
+    let l = format!("'{m}'");
+    let trigger = |suffix: &str| quote_identifier(&format!("{table}_{suffix}"));
+
+    let mut sql = String::new();
+    for (event, verb) in [("INSERT", "insert"), ("UPDATE OF zoom_level", "update")] {
+        sql.push_str(&format!(
+            "CREATE TRIGGER {name} BEFORE {event} ON {t} FOR EACH ROW BEGIN \
+SELECT RAISE(ABORT, '{verb} on table ''{m}'' violates constraint: zoom_level not specified for table in gpkg_tile_matrix') \
+WHERE NOT (NEW.zoom_level IN (SELECT zoom_level FROM gpkg_tile_matrix WHERE table_name = {l})); \
+END;\n",
+            name = trigger(&format!("zoom_{verb}")),
+        ));
+    }
+    for (column, matrix_size) in [
+        ("tile_column", "matrix_width"),
+        ("tile_row", "matrix_height"),
+    ] {
+        let update_event = format!("UPDATE OF {column}");
+        for (event, verb) in [("INSERT", "insert"), (update_event.as_str(), "update")] {
+            sql.push_str(&format!(
+                "CREATE TRIGGER {name} BEFORE {event} ON {t} FOR EACH ROW BEGIN \
+SELECT RAISE(ABORT, '{verb} on table ''{m}'' violates constraint: {column} cannot be < 0') \
+WHERE (NEW.{column} < 0); \
+SELECT RAISE(ABORT, '{verb} on table ''{m}'' violates constraint: {column} must by < {matrix_size} specified for table and zoom level in gpkg_tile_matrix') \
+WHERE NOT (NEW.{column} < (SELECT {matrix_size} FROM gpkg_tile_matrix WHERE table_name = {l} AND zoom_level = NEW.zoom_level)); \
+END;\n",
+                name = trigger(&format!("{column}_{verb}")),
+            ));
+        }
+    }
+    sql
+}
+
+pub(crate) fn sql_drop_tile_pyramid_table(table: &str) -> String {
+    // Dropping the table drops its triggers as well.
+    format!("DROP TABLE {}", quote_identifier(table))
+}
+
+pub(crate) fn sql_select_tile(table: &str) -> String {
+    format!(
+        "SELECT tile_data FROM {} WHERE zoom_level = ?1 AND tile_column = ?2 AND tile_row = ?3",
+        quote_identifier(table)
+    )
+}
+
+pub(crate) fn sql_update_tile(table: &str) -> String {
+    format!(
+        "UPDATE {} SET tile_data = ?4 WHERE zoom_level = ?1 AND tile_column = ?2 AND tile_row = ?3",
+        quote_identifier(table)
+    )
+}
+
+pub(crate) fn sql_insert_tile(table: &str) -> String {
+    format!(
+        "INSERT INTO {} (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
+        quote_identifier(table)
+    )
+}
+
+pub(crate) fn sql_delete_tile(table: &str) -> String {
+    format!(
+        "DELETE FROM {} WHERE zoom_level = ?1 AND tile_column = ?2 AND tile_row = ?3",
+        quote_identifier(table)
+    )
+}
+
+pub(crate) fn sql_select_tile_indices(table: &str) -> String {
+    format!(
+        "SELECT tile_column, tile_row FROM {} WHERE zoom_level = ?1 ORDER BY tile_row, tile_column",
+        quote_identifier(table)
+    )
+}
+
+pub(crate) fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+}
+
+// A GeoPackage needs the tile metadata tables only when it holds a tile
+// pyramid, so a file written by another tool may lack them.
+pub(crate) fn ensure_tile_metadata_tables(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    if !table_exists(conn, "gpkg_tile_matrix_set")? {
+        conn.execute_batch(SQL_GPKG_TILE_MATRIX_SET)?;
+    }
+    if !table_exists(conn, "gpkg_tile_matrix")? {
+        conn.execute_batch(SQL_GPKG_TILE_MATRIX)?;
+    }
+    Ok(())
+}
+
+// Declare an extension on the tile_data column of a tile pyramid table, unless
+// it is already declared. gpkg_extensions is required only when a GeoPackage
+// uses an extension, so a file written by another tool may lack it.
+pub(crate) fn register_tile_extension(
+    conn: &rusqlite::Connection,
+    table: &str,
+    extension_name: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    if !table_exists(conn, "gpkg_extensions")? {
+        conn.execute_batch(SQL_GPKG_EXTENSIONS)?;
+    }
+    conn.execute(
+        "INSERT INTO gpkg_extensions (table_name, column_name, extension_name, definition, scope) \
+         SELECT ?1, 'tile_data', ?2, ?3, 'read-write' \
+         WHERE NOT EXISTS (\
+           SELECT 1 FROM gpkg_extensions \
+           WHERE table_name = ?1 AND column_name = 'tile_data' AND extension_name = ?2)",
+        rusqlite::params![table, extension_name, definition],
+    )?;
+    Ok(())
+}
+
+// cf. https://www.geopackage.org/spec140/index.html#extension_zoom_other_intervals
+pub(crate) const EXTENSION_ZOOM_OTHER: (&str, &str) = (
+    "gpkg_zoom_other",
+    "http://www.geopackage.org/spec/#extension_zoom_other_intervals",
+);
+
+// cf. https://www.geopackage.org/spec140/index.html#extension_tiles_webp
+pub(crate) const EXTENSION_WEBP: (&str, &str) = (
+    "gpkg_webp",
+    "http://www.geopackage.org/spec/#extension_tiles_webp",
+);

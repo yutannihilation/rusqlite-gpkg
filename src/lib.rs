@@ -2,7 +2,7 @@
 //!
 //! ## Overview
 //!
-//! The crate supports two GeoPackage content types:
+//! The crate supports three GeoPackage content types:
 //!
 //! **Feature layers** (spatial data with geometry):
 //! - [`Gpkg`] -- the GeoPackage connection.
@@ -13,7 +13,11 @@
 //! - [`GpkgAttributeTable`] -- a single attribute table.
 //! - [`GpkgAttributeRow`] -- a single row (properties only, no geometry).
 //!
-//! [`Value`] represents a single property value in both cases.
+//! **Tile pyramids** (raster data as image tiles):
+//! - [`GpkgTilePyramid`] -- a single tile pyramid (table of PNG, JPEG, or WebP tiles).
+//! - [`TileMatrixSet`] and [`TileMatrix`] -- its extent and zoom levels.
+//!
+//! [`Value`] represents a single property value in feature layers and attribute tables.
 //!
 //! Apache Arrow support is available behind the `arrow` feature flag.
 //!
@@ -58,6 +62,7 @@
 //!
 //! - `list_layers()` / `get_layer(name)` / `create_layer(...)` for feature layers.
 //! - `list_attribute_tables()` / `get_attribute_table(name)` / `create_attribute_table(...)` for attribute tables.
+//! - `list_tile_pyramids()` / `get_tile_pyramid(name)` / `create_tile_pyramid(...)` for tile pyramids.
 //!
 //! ```no_run
 //! use rusqlite_gpkg::Gpkg;
@@ -134,6 +139,53 @@
 //! # Ok::<(), rusqlite_gpkg::GpkgError>(())
 //! ```
 //!
+//! ## Tile pyramids
+//!
+//! Tile pyramids hold raster data as image tiles at one or more zoom levels.
+//! They follow the GeoPackage spec Section 2.2 (`data_type = 'tiles'` in
+//! `gpkg_contents`).
+//!
+//! Tiles are stored and returned as encoded images (PNG, JPEG, or WebP). This
+//! crate does not decode or encode them yet. The Tiled Gridded Coverage Data
+//! extension (elevation and other measured values) is not supported yet either.
+//!
+//! A [`TileMatrixSet`] defines the spatial reference system, the bounding box,
+//! and the zoom levels. A tile is addressed by
+//! `(zoom_level, tile_column, tile_row)`, counted from the upper-left corner.
+//! Any tile may be absent.
+//!
+//! ```no_run
+//! use rusqlite_gpkg::{Gpkg, TileMatrix, TileMatrixSet};
+//! let gpkg = Gpkg::open_in_memory()?;
+//!
+//! // A 512 x 512 pixel image in EPSG:4326, split into four 256 x 256 tiles.
+//! let tile_matrix_set = TileMatrixSet {
+//!     srs_id: 4326,
+//!     min_x: 139.0,
+//!     min_y: 35.0,
+//!     max_x: 140.0,
+//!     max_y: 36.0,
+//!     matrices: vec![TileMatrix {
+//!         zoom_level: 0,
+//!         matrix_width: 2,
+//!         matrix_height: 2,
+//!         tile_width: 256,
+//!         tile_height: 256,
+//!         pixel_x_size: 1.0 / 512.0,
+//!         pixel_y_size: 1.0 / 512.0,
+//!     }],
+//! };
+//! let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+//!
+//! let png: Vec<u8> = std::fs::read("tile_0_0.png").expect("a 256 x 256 PNG image");
+//! pyramid.put_tile(0, 0, 0, &png)?;
+//!
+//! assert_eq!(pyramid.tile(0, 0, 0)?, Some(png));
+//! assert_eq!(pyramid.tile(0, 1, 1)?, None);
+//! assert_eq!(pyramid.tile_bounds(0, 0, 0), Some([139.0, 35.5, 139.5, 36.0]));
+//! # Ok::<(), rusqlite_gpkg::GpkgError>(())
+//! ```
+//!
 //! ## Arrow (feature = "arrow")
 //!
 //! The Arrow reader yields `RecordBatch`es for a layer. It borrows the `Gpkg`
@@ -178,9 +230,12 @@ pub use arrow::writer::ArrowGpkgWriter;
 pub use error::{GpkgError, Result};
 pub use gpkg::{
     Gpkg, GpkgAttributeRow, GpkgAttributeTable, GpkgFeature, GpkgFeatureBatchIterator, GpkgLayer,
+    GpkgTilePyramid,
 };
 pub use sql_functions::register_spatial_functions;
-pub use types::{ColumnSpec, ColumnType, GpkgLayerMetadata, Value};
+pub use types::{
+    ColumnSpec, ColumnType, GpkgLayerMetadata, TileFormat, TileMatrix, TileMatrixSet, Value,
+};
 
 // Re-export types used in public fields to keep the public API stable.
 pub use wkb::reader::{Dimension, GeometryType};
