@@ -4,10 +4,15 @@ use crate::conversions::{
 };
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
-    SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
-    SQL_SELECT_DATA_TYPE, SQL_SELECT_GEOMETRY_COLUMN_META, execute_rtree_sqls, gpkg_rtree_drop_sql,
-    initialize_gpkg, sql_create_table, sql_drop_table, sql_table_columns,
+    SQL_DELETE_GPKG_CONTENTS, SQL_DELETE_GPKG_DATA_COLUMNS, SQL_DELETE_GPKG_EXTENSIONS,
+    SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS, SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES,
+    SQL_DELETE_GPKG_GEOMETRY_COLUMNS, SQL_DELETE_GPKG_METADATA, SQL_DELETE_GPKG_METADATA_REFERENCE,
+    SQL_DELETE_GPKG_OGR_CONTENTS, SQL_DELETE_GPKGEXT_RELATIONS, SQL_INSERT_GPKG_CONTENTS,
+    SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES, SQL_INSERT_GPKG_GEOMETRY_COLUMNS,
+    SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS, SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_DATA_TYPE,
+    SQL_SELECT_GEOMETRY_COLUMN_META, SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE, SQL_TABLE_COLUMNS,
+    SQL_TABLE_EXISTS, execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg, rtree_name,
+    sql_create_table, sql_drop_table,
 };
 use crate::sql_functions::register_spatial_functions;
 use crate::types::{ColumnSpec, GpkgLayerMetadata};
@@ -361,15 +366,13 @@ impl Gpkg {
         let geometry_type_name = geometry_type_to_str(geometry_type);
         let (z, m) = dimension_to_zm(geometry_dimension);
 
-        let mut column_defs = Vec::with_capacity(other_column_specs.len() + 2);
-        column_defs.push("fid INTEGER PRIMARY KEY AUTOINCREMENT".to_string());
-        column_defs.push(format!(r#""{}" {geometry_type_name}"#, geometry_column));
-        for spec in other_column_specs {
-            let col_type = column_type_to_str(spec.column_type);
-            column_defs.push(format!(r#""{}" {col_type}"#, spec.name));
-        }
+        let columns = std::iter::once((geometry_column, geometry_type_name)).chain(
+            other_column_specs
+                .iter()
+                .map(|spec| (spec.name.as_str(), column_type_to_str(spec.column_type))),
+        );
 
-        let create_sql = sql_create_table(layer_name, &column_defs.join(", "));
+        let create_sql = sql_create_table(layer_name, columns);
         self.conn.execute_batch(&create_sql)?;
 
         self.conn.execute(
@@ -415,6 +418,17 @@ impl Gpkg {
 
     /// Delete a layer.
     ///
+    /// This removes the feature table, its R-tree spatial index (if any; an
+    /// R-tree of the same name that belongs to another layer is kept), and
+    /// every row that refers to the layer in `gpkg_contents`,
+    /// `gpkg_geometry_columns`, and `gpkg_extensions`. If the GeoPackage has
+    /// them, the layer's rows in `gpkg_ogr_contents`, `gpkg_data_columns`,
+    /// `gpkg_metadata_reference` (and the `gpkg_metadata` records that nothing
+    /// else uses), and `gpkgext_relations` are removed as well.
+    ///
+    /// The deletion runs in a single transaction; if it fails, the GeoPackage
+    /// is left unchanged.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -445,10 +459,67 @@ impl Gpkg {
 
         let (geometry_column, _, _, _) = self.get_geometry_column_and_srs_id(layer_name)?;
 
-        self.conn
-            .execute_batch(&gpkg_rtree_drop_sql(layer_name, &geometry_column))?;
+        // Rolled back on drop unless committed, so a failure in any step
+        // leaves the GeoPackage unchanged.
+        let tx = self.conn.unchecked_transaction()?;
 
-        self.conn.execute_batch(&sql_drop_table(layer_name))?;
+        // gpkg_extensions is optional; a GeoPackage without any extension
+        // doesn't have it.
+        let has_extensions = self.has_table("gpkg_extensions")?;
+
+        // Another layer's R-tree can have the same name, so drop it only if
+        // its triggers are on this layer's table.
+        let has_own_rtree: bool = tx.query_row(
+            SQL_RTREE_TRIGGER_EXISTS,
+            [layer_name, &rtree_name(layer_name, &geometry_column)],
+            |row| row.get(0),
+        )?;
+        if has_own_rtree {
+            tx.execute_batch(&gpkg_rtree_drop_sql(layer_name, &geometry_column))?;
+        }
+
+        // Foreign keys are enforced, so the rows referring to gpkg_contents
+        // and gpkg_metadata must be deleted before the rows they refer to.
+        tx.execute(SQL_DELETE_GPKG_GEOMETRY_COLUMNS, [layer_name])?;
+
+        for (table_name, delete_sql) in [
+            ("gpkg_data_columns", SQL_DELETE_GPKG_DATA_COLUMNS),
+            ("gpkg_ogr_contents", SQL_DELETE_GPKG_OGR_CONTENTS),
+        ] {
+            if self.has_table(table_name)? {
+                tx.execute(delete_sql, [layer_name])?;
+            }
+        }
+
+        if self.has_table("gpkg_metadata")? && self.has_table("gpkg_metadata_reference")? {
+            let metadata_ids = tx
+                .prepare(SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE)?
+                .query_map([layer_name], |row| row.get::<_, i64>(0))?
+                .collect::<std::result::Result<Vec<i64>, _>>()?;
+            tx.execute(SQL_DELETE_GPKG_METADATA_REFERENCE, [layer_name])?;
+            let mut delete_metadata = tx.prepare(SQL_DELETE_GPKG_METADATA)?;
+            for metadata_id in metadata_ids {
+                delete_metadata.execute([metadata_id])?;
+            }
+        }
+
+        if self.has_table("gpkgext_relations")? {
+            if has_extensions {
+                tx.execute(SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS, [layer_name])?;
+            }
+            tx.execute(SQL_DELETE_GPKGEXT_RELATIONS, [layer_name])?;
+            if has_extensions {
+                tx.execute(SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES, [])?;
+            }
+        }
+
+        if has_extensions {
+            tx.execute(SQL_DELETE_GPKG_EXTENSIONS, [layer_name])?;
+        }
+        tx.execute(SQL_DELETE_GPKG_CONTENTS, [layer_name])?;
+        tx.execute_batch(&sql_drop_table(layer_name))?;
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -653,14 +724,10 @@ impl Gpkg {
             });
         }
 
-        let mut column_defs = Vec::with_capacity(column_specs.len() + 1);
-        column_defs.push("fid INTEGER PRIMARY KEY AUTOINCREMENT".to_string());
-        for spec in column_specs {
-            let col_type = crate::conversions::column_type_to_str(spec.column_type);
-            column_defs.push(format!(r#""{}" {col_type}"#, spec.name));
-        }
-
-        let create_sql = sql_create_table(table_name, &column_defs.join(", "));
+        let columns = column_specs
+            .iter()
+            .map(|spec| (spec.name.as_str(), column_type_to_str(spec.column_type)));
+        let create_sql = sql_create_table(table_name, columns);
         self.conn.execute_batch(&create_sql)?;
 
         self.conn.execute(
@@ -715,11 +782,17 @@ impl Gpkg {
         }
 
         self.conn.execute_batch(&sql_drop_table(table_name))?;
-        self.conn.execute(
-            "DELETE FROM gpkg_contents WHERE table_name = ?1",
-            rusqlite::params![table_name],
-        )?;
+        self.conn.execute(SQL_DELETE_GPKG_CONTENTS, [table_name])?;
         Ok(())
+    }
+
+    /// Check whether a table (or view) exists in the database.
+    fn has_table(&self, table_name: &str) -> Result<bool> {
+        let exists: i64 = self
+            .conn
+            .prepare_cached(SQL_TABLE_EXISTS)?
+            .query_row([table_name], |row| row.get(0))?;
+        Ok(exists == 1)
     }
 
     /// Check whether a table name already exists in `gpkg_contents` (any data_type).
@@ -744,10 +817,9 @@ impl Gpkg {
         &self,
         table_name: &str,
     ) -> Result<(String, Vec<ColumnSpec>)> {
-        let query = sql_table_columns(table_name);
-        let mut stmt = self.conn.prepare(&query)?;
+        let mut stmt = self.conn.prepare_cached(SQL_TABLE_COLUMNS)?;
 
-        let column_specs = stmt.query_map([], |row| {
+        let column_specs = stmt.query_map([table_name], |row| {
             let name: String = row.get(0)?;
             let column_type_str: String = row.get(1)?;
             let primary_key: i32 = row.get(2)?;
@@ -797,12 +869,11 @@ impl Gpkg {
         geometry_dimension: wkb::reader::Dimension,
         srs_id: u32,
     ) -> Result<GpkgLayerMetadata> {
-        let query = sql_table_columns(layer_name);
-        let mut stmt = self.conn.prepare(&query)?;
+        let mut stmt = self.conn.prepare_cached(SQL_TABLE_COLUMNS)?;
 
         let mut primary_key_column: Option<String> = None;
         let mut geometry_column_name: Option<String> = None;
-        let column_specs = stmt.query_map([], |row| {
+        let column_specs = stmt.query_map([layer_name], |row| {
             let name: String = row.get(0)?;
             let column_type_str: String = row.get(1)?;
             let primary_key: i32 = row.get(2)?;
@@ -928,6 +999,99 @@ mod tests {
             .delete_layer("points")
             .expect_err("read-only should fail");
         assert!(matches!(err, GpkgError::ReadOnly));
+    }
+
+    #[test]
+    fn delete_layer_removes_layer() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            Dimension::Xy,
+            4326,
+            &[],
+        )?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+
+        gpkg.delete_layer("points")?;
+
+        assert!(gpkg.list_layers()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_layer_allows_recreating_same_name() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            Dimension::Xy,
+            4326,
+            &[],
+        )?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        gpkg.delete_layer("points")?;
+
+        let recreated = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            Dimension::Xy,
+            4326,
+            &[],
+        )?;
+        recreated.insert(Point::new(3.0, 4.0), params![])?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn delete_layer_keeps_other_layers_of_gdal_made_gpkg() -> Result<(), GpkgError> {
+        let mut path = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        path.push(format!("rusqlite_gpkg_delete_layer_{nanos}.gpkg"));
+        fs::copy("src/test/test_generated.gpkg", &path).unwrap();
+
+        let gpkg = Gpkg::open(&path)?;
+        gpkg.delete_layer("points")?;
+
+        assert_eq!(
+            gpkg.list_layers()?,
+            vec!["lines".to_string(), "polygons".to_string()]
+        );
+        assert_eq!(gpkg.get_layer("lines")?.features()?.len(), 3);
+
+        drop(gpkg);
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_layer_keeps_rtree_of_other_layer_with_same_name() -> Result<(), GpkgError> {
+        // Layer "a_b" (geometry "c") and layer "a" (geometry "b_c") both map to
+        // the R-tree name "rtree_a_b_c", but only "a_b" has an R-tree.
+        let gpkg = Gpkg::open_in_memory()?;
+        let a_b = gpkg.create_layer("a_b", "c", GeometryType::Point, Dimension::Xy, 4326, &[])?;
+
+        // create_layer() always makes an R-tree, so add "a" without one by hand.
+        gpkg.conn.execute_batch(
+            "CREATE TABLE a (fid INTEGER PRIMARY KEY AUTOINCREMENT, b_c POINT);
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+               VALUES ('a', 'features', 'a', 4326);
+             INSERT INTO gpkg_geometry_columns (table_name, column_name, geometry_type_name, srs_id, z, m)
+               VALUES ('a', 'b_c', 'POINT', 4326, 0, 0);",
+        )?;
+
+        gpkg.delete_layer("a")?;
+
+        a_b.insert(Point::new(1.0, 2.0), params![])?;
+        assert_eq!(gpkg.list_layers()?, vec!["a_b".to_string()]);
+        Ok(())
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
-use crate::ogc_sql::{sql_delete_all, sql_insert_feature, sql_select_attribute_rows};
+use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_attribute_rows, sql_update_row};
 use crate::types::ColumnSpec;
 use rusqlite::types::Type;
 use std::collections::HashMap;
@@ -98,21 +98,10 @@ impl GpkgAttributeTable {
     }
 
     pub(crate) fn build_insert_sql(table_name: &str, property_columns: &[ColumnSpec]) -> String {
-        if property_columns.is_empty() {
-            return format!(r#"INSERT INTO "{}" DEFAULT VALUES"#, table_name);
-        }
-
-        let columns: Vec<String> = property_columns
-            .iter()
-            .map(|spec| format!(r#""{}""#, spec.name))
-            .collect();
-
-        let placeholders = (1..=columns.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<String>>()
-            .join(",");
-
-        sql_insert_feature(table_name, &columns.join(","), &placeholders)
+        sql_insert_row(
+            table_name,
+            property_columns.iter().map(|spec| spec.name.as_str()),
+        )
     }
 
     pub(crate) fn build_update_sql(
@@ -120,25 +109,10 @@ impl GpkgAttributeTable {
         primary_key_column: &str,
         property_columns: &[ColumnSpec],
     ) -> String {
-        if property_columns.is_empty() {
-            // No columns to update; set the PK to itself as a no-op.
-            return format!(
-                r#"UPDATE "{}" SET "{}"=?1 WHERE "{}"=?1"#,
-                table_name, primary_key_column, primary_key_column
-            );
-        }
-
-        let assignments = property_columns
-            .iter()
-            .enumerate()
-            .map(|(idx, spec)| format!(r#""{}"=?{}"#, spec.name, idx + 1))
-            .collect::<Vec<String>>()
-            .join(",");
-        let id_idx = property_columns.len() + 1;
-
-        format!(
-            r#"UPDATE "{}" SET {} WHERE "{}"=?{}"#,
-            table_name, assignments, primary_key_column, id_idx
+        sql_update_row(
+            table_name,
+            property_columns.iter().map(|spec| spec.name.as_str()),
+            primary_key_column,
         )
     }
 

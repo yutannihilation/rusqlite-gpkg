@@ -67,17 +67,128 @@ FROM gpkg_geometry_columns
 WHERE table_name = ?
 ";
 
-pub(crate) fn sql_create_table(layer_name: &str, column_defs: &str) -> String {
-    format!(r#"CREATE TABLE "{}" ({})"#, layer_name, column_defs)
+// SQL used by `Gpkg::delete_layer()` to remove everything that refers to a
+// layer. It follows what GDAL's GeoPackage driver does on layer deletion.
+
+// Some GeoPackage tables are optional, so check before touching them.
+pub(crate) const SQL_TABLE_EXISTS: &str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1)";
+
+// Whether table ?1 has a trigger of the R-tree named ?2, i.e. whether the
+// R-tree is the table's own. The name alone can't tell: layer `a` with
+// geometry column `b_c` and layer `a_b` with `c` both map to `rtree_a_b_c`.
+// The suffixes cover the triggers of GeoPackage 1.4 (which this crate creates)
+// and the older `_update1` and `_update3`. Names are compared ignoring case,
+// as SQLite resolves them: `tbl_name` keeps the spelling of `ON <table>`.
+pub(crate) const SQL_RTREE_TRIGGER_EXISTS: &str = "
+SELECT EXISTS(
+  SELECT 1 FROM sqlite_master
+  WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
+    AND name COLLATE NOCASE IN (
+      ?2 || '_insert', ?2 || '_update1', ?2 || '_update2', ?2 || '_update3', ?2 || '_update4',
+      ?2 || '_update5', ?2 || '_update6', ?2 || '_update7', ?2 || '_delete'
+    )
+)
+";
+
+pub(crate) const SQL_DELETE_GPKG_CONTENTS: &str = "DELETE FROM gpkg_contents WHERE table_name = ?1";
+
+pub(crate) const SQL_DELETE_GPKG_GEOMETRY_COLUMNS: &str =
+    "DELETE FROM gpkg_geometry_columns WHERE table_name = ?1";
+
+pub(crate) const SQL_DELETE_GPKG_EXTENSIONS: &str =
+    "DELETE FROM gpkg_extensions WHERE table_name = ?1";
+
+// gpkg_data_columns: the Schema extension.
+pub(crate) const SQL_DELETE_GPKG_DATA_COLUMNS: &str =
+    "DELETE FROM gpkg_data_columns WHERE table_name = ?1";
+
+// gpkg_ogr_contents: the feature counts GDAL keeps per table.
+pub(crate) const SQL_DELETE_GPKG_OGR_CONTENTS: &str =
+    "DELETE FROM gpkg_ogr_contents WHERE table_name = ?1";
+
+// gpkg_metadata records that only the given table uses. A record is kept if
+// a reference of another table, or of the GeoPackage as a whole (`table_name`
+// is NULL), points to it either as the record itself or as a parent.
+pub(crate) const SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE: &str = "
+SELECT DISTINCT md_file_id
+FROM gpkg_metadata_reference
+WHERE table_name = ?1 AND md_parent_id IS NULL
+  AND md_file_id NOT IN (
+    SELECT md_file_id FROM gpkg_metadata_reference WHERE table_name IS NOT ?1
+  )
+  AND md_file_id NOT IN (
+    SELECT md_parent_id FROM gpkg_metadata_reference
+    WHERE table_name IS NOT ?1 AND md_parent_id IS NOT NULL
+  )
+";
+
+pub(crate) const SQL_DELETE_GPKG_METADATA_REFERENCE: &str =
+    "DELETE FROM gpkg_metadata_reference WHERE table_name = ?1";
+
+pub(crate) const SQL_DELETE_GPKG_METADATA: &str = "DELETE FROM gpkg_metadata WHERE id = ?1";
+
+// gpkgext_relations: the Related Tables extension. Each relation registers
+// its mapping table in gpkg_extensions.
+pub(crate) const SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS: &str = "
+DELETE FROM gpkg_extensions
+WHERE extension_name IN ('related_tables', 'gpkg_related_tables')
+  AND table_name IN (
+    SELECT mapping_table_name FROM gpkgext_relations
+    WHERE base_table_name = ?1 OR related_table_name = ?1 OR mapping_table_name = ?1
+  )
+";
+
+pub(crate) const SQL_DELETE_GPKGEXT_RELATIONS: &str = "
+DELETE FROM gpkgext_relations
+WHERE base_table_name = ?1 OR related_table_name = ?1 OR mapping_table_name = ?1
+";
+
+// The Related Tables extension must not stay registered once no mapping table
+// is left.
+pub(crate) const SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES: &str = "
+DELETE FROM gpkg_extensions
+WHERE extension_name IN ('related_tables', 'gpkg_related_tables')
+  AND NOT EXISTS (
+    SELECT 1 FROM gpkg_extensions
+    WHERE extension_name IN ('related_tables', 'gpkg_related_tables')
+      AND lower(table_name) != 'gpkgext_relations'
+  )
+";
+
+/// Quote a name as an SQL identifier. A double quote in the name is doubled so
+/// that it cannot end the identifier.
+///
+/// Every table or column name that is embedded in SQL text must go through
+/// this function, because the names can come from a GeoPackage file.
+pub(crate) fn quote_identifier(name: &str) -> String {
+    format!(r#""{}""#, name.replace('"', r#""""#))
+}
+
+/// Build `CREATE TABLE` with an `fid` primary key followed by the given
+/// `(name, declared type)` columns.
+pub(crate) fn sql_create_table<'a, I>(table_name: &str, columns: I) -> String
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut column_defs = vec!["fid INTEGER PRIMARY KEY AUTOINCREMENT".to_string()];
+    column_defs.extend(
+        columns
+            .into_iter()
+            .map(|(name, column_type)| format!("{} {column_type}", quote_identifier(name))),
+    );
+    format!(
+        "CREATE TABLE {} ({})",
+        quote_identifier(table_name),
+        column_defs.join(", ")
+    )
 }
 
 pub(crate) fn sql_drop_table(layer_name: &str) -> String {
-    format!(r#"DROP TABLE "{layer_name}""#)
+    format!("DROP TABLE {}", quote_identifier(layer_name))
 }
 
-pub(crate) fn sql_table_columns(layer_name: &str) -> String {
-    format!("SELECT name, type, pk FROM pragma_table_info('{layer_name}')")
-}
+pub(crate) const SQL_TABLE_COLUMNS: &str = "SELECT name, type, pk FROM pragma_table_info(?1)";
 
 pub(crate) fn sql_select_features<'a, I>(
     layer_name: &'a str,
@@ -89,9 +200,10 @@ pub(crate) fn sql_select_features<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let joined = other_columns
+    let columns = [geometry_column, primary_key_column]
         .into_iter()
-        .map(|name| format!(r#""{}""#, name))
+        .chain(other_columns)
+        .map(quote_identifier)
         .collect::<Vec<String>>()
         .join(", ");
 
@@ -100,15 +212,10 @@ where
         None => "".to_string(),
     };
 
-    let columns = if joined.is_empty() {
-        format!(r#""{geometry_column}", "{primary_key_column}""#,)
-    } else {
-        format!(r#""{geometry_column}", "{primary_key_column}", {joined}"#,)
-    };
+    let layer_name = quote_identifier(layer_name);
+    let primary_key_column = quote_identifier(primary_key_column);
 
-    format!(
-        r#"SELECT {columns} FROM "{layer_name}" ORDER BY "{primary_key_column}" {limit_clause}"#,
-    )
+    format!("SELECT {columns} FROM {layer_name} ORDER BY {primary_key_column} {limit_clause}")
 }
 
 pub(crate) fn sql_select_attribute_rows<'a, I>(
@@ -120,9 +227,9 @@ pub(crate) fn sql_select_attribute_rows<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let joined = other_columns
-        .into_iter()
-        .map(|name| format!(r#""{}""#, name))
+    let columns = std::iter::once(primary_key_column)
+        .chain(other_columns)
+        .map(quote_identifier)
         .collect::<Vec<String>>()
         .join(", ");
 
@@ -131,25 +238,66 @@ where
         None => "".to_string(),
     };
 
-    let columns = if joined.is_empty() {
-        format!(r#""{primary_key_column}""#)
-    } else {
-        format!(r#""{primary_key_column}", {joined}"#)
-    };
+    let table_name = quote_identifier(table_name);
+    let primary_key_column = quote_identifier(primary_key_column);
 
-    format!(
-        r#"SELECT {columns} FROM "{table_name}" ORDER BY "{primary_key_column}" {limit_clause}"#,
-    )
+    format!("SELECT {columns} FROM {table_name} ORDER BY {primary_key_column} {limit_clause}")
 }
 
 pub(crate) fn sql_delete_all(layer_name: &str) -> String {
-    format!(r#"DELETE FROM "{}""#, layer_name)
+    format!("DELETE FROM {}", quote_identifier(layer_name))
 }
 
-pub(crate) fn sql_insert_feature(layer_name: &str, columns: &str, values: &str) -> String {
+/// Build `INSERT` that binds the columns to `?1`, `?2`, ... in order. Without
+/// any column, it inserts a row of default values.
+pub(crate) fn sql_insert_row<'a, I>(table_name: &str, columns: I) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let table_name = quote_identifier(table_name);
+    let columns: Vec<String> = columns.into_iter().map(quote_identifier).collect();
+    if columns.is_empty() {
+        return format!("INSERT INTO {table_name} DEFAULT VALUES");
+    }
+
+    let placeholders = (1..=columns.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<String>>()
+        .join(",");
     format!(
-        r#"INSERT INTO "{}" ({}) VALUES ({})"#,
-        layer_name, columns, values
+        "INSERT INTO {table_name} ({}) VALUES ({placeholders})",
+        columns.join(",")
+    )
+}
+
+/// Build `UPDATE` that sets the columns to `?1`, `?2`, ... in order and
+/// matches the primary key against the next parameter. Without any column,
+/// it sets the primary key to itself (a no-op) and takes the key as `?1`.
+pub(crate) fn sql_update_row<'a, I>(
+    table_name: &str,
+    columns: I,
+    primary_key_column: &str,
+) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let table_name = quote_identifier(table_name);
+    let primary_key_column = quote_identifier(primary_key_column);
+    let assignments: Vec<String> = columns
+        .into_iter()
+        .enumerate()
+        .map(|(idx, name)| format!("{}=?{}", quote_identifier(name), idx + 1))
+        .collect();
+    if assignments.is_empty() {
+        return format!(
+            "UPDATE {table_name} SET {primary_key_column}=?1 WHERE {primary_key_column}=?1"
+        );
+    }
+
+    let id_idx = assignments.len() + 1;
+    format!(
+        "UPDATE {table_name} SET {} WHERE {primary_key_column}=?{id_idx}",
+        assignments.join(",")
     )
 }
 
@@ -282,77 +430,91 @@ CREATE TABLE gpkg_tile_matrix_set (
 ";
 
 // cf. https://www.geopackage.org/spec140/index.html#extension_rtree
+/// The name of the R-tree table of a geometry column (not quoted).
+pub(crate) fn rtree_name(table: &str, geom_column: &str) -> String {
+    format!("rtree_{table}_{geom_column}")
+}
+
+/// The quoted name of the R-tree table of a geometry column, or of one of its
+/// triggers when `suffix` is given (e.g. `_insert`).
+fn rtree_identifier(table: &str, geom_column: &str, suffix: &str) -> String {
+    quote_identifier(&format!("{}{suffix}", rtree_name(table, geom_column)))
+}
+
 pub(crate) fn gpkg_rtree_create_sql(table: &str, geom_column: &str) -> String {
     format!(
-        "CREATE VIRTUAL TABLE rtree_{t}_{c} USING rtree(id, minx, maxx, miny, maxy);",
-        t = table,
-        c = geom_column,
+        "CREATE VIRTUAL TABLE {rtree} USING rtree(id, minx, maxx, miny, maxy);",
+        rtree = rtree_identifier(table, geom_column, ""),
     )
 }
 
 pub(crate) fn gpkg_rtree_drop_sql(table: &str, geom_column: &str) -> String {
+    // Run this only for the layer's own R-tree (see SQL_RTREE_TRIGGER_EXISTS).
+    // IF EXISTS covers triggers left without their R-tree table.
+    // The name must be quoted; otherwise, a layer name like `schema.roads`
+    // would be parsed as another (non-existent) table and silently skipped.
     format!(
-        "DROP TABLE rtree_{t}_{c} USING rtree(id, minx, maxx, miny, maxy);",
-        t = table,
-        c = geom_column,
+        "DROP TABLE IF EXISTS {};",
+        rtree_identifier(table, geom_column, "")
     )
 }
 
 pub(crate) fn gpkg_rtree_load_sql(table: &str, geom_column: &str, id_column: &str) -> String {
     format!(
-        "INSERT OR REPLACE INTO rtree_{t}_{c}
+        "INSERT OR REPLACE INTO {rtree}
   SELECT {i}, ST_MinX({c}), ST_MaxX({c}), ST_MinY({c}), ST_MaxY({c})
   FROM {t} WHERE {c} NOT NULL AND NOT ST_IsEmpty({c});",
-        t = table,
-        c = geom_column,
-        i = id_column
+        rtree = rtree_identifier(table, geom_column, ""),
+        t = quote_identifier(table),
+        c = quote_identifier(geom_column),
+        i = quote_identifier(id_column),
     )
 }
 
 pub(crate) fn gpkg_rtree_triggers_sql(table: &str, geom_column: &str, id_column: &str) -> String {
     format!(
-        "CREATE TRIGGER rtree_{t}_{c}_insert AFTER INSERT ON {t}
+        "CREATE TRIGGER {insert} AFTER INSERT ON {t}
   WHEN (new.{c} NOT NULL AND NOT ST_IsEmpty(NEW.{c}))
 BEGIN
-  INSERT OR REPLACE INTO rtree_{t}_{c} VALUES (
+  INSERT OR REPLACE INTO {rtree} VALUES (
     NEW.{i},
     ST_MinX(NEW.{c}), ST_MaxX(NEW.{c}),
     ST_MinY(NEW.{c}), ST_MaxY(NEW.{c})
   );
 END;
 
-CREATE TRIGGER rtree_{t}_{c}_update2 AFTER UPDATE OF {c} ON {t}
+CREATE TRIGGER {update2} AFTER UPDATE OF {c} ON {t}
   WHEN OLD.{i} = NEW.{i} AND
        (NEW.{c} ISNULL OR ST_IsEmpty(NEW.{c}))
 BEGIN
-  DELETE FROM rtree_{t}_{c} WHERE id = OLD.{i};
+  DELETE FROM {rtree} WHERE id = OLD.{i};
 END;
 
-CREATE TRIGGER rtree_{t}_{c}_update4 AFTER UPDATE ON {t}
+CREATE TRIGGER {update4} AFTER UPDATE ON {t}
   WHEN OLD.{i} != NEW.{i} AND
        (NEW.{c} ISNULL OR ST_IsEmpty(NEW.{c}))
 BEGIN
-  DELETE FROM rtree_{t}_{c} WHERE id IN (OLD.{i}, NEW.{i});
+  DELETE FROM {rtree} WHERE id IN (OLD.{i}, NEW.{i});
 END;
 
-CREATE TRIGGER rtree_{t}_{c}_update5 AFTER UPDATE ON {t}
+CREATE TRIGGER {update5} AFTER UPDATE ON {t}
   WHEN OLD.{i} != NEW.{i} AND
        (NEW.{c} NOTNULL AND NOT ST_IsEmpty(NEW.{c}))
 BEGIN
-  DELETE FROM rtree_{t}_{c} WHERE id = OLD.{i};
-  INSERT OR REPLACE INTO rtree_{t}_{c} VALUES (
+  DELETE FROM {rtree} WHERE id = OLD.{i};
+  INSERT OR REPLACE INTO {rtree} VALUES (
     NEW.{i},
     ST_MinX(NEW.{c}), ST_MaxX(NEW.{c}),
     ST_MinY(NEW.{c}), ST_MaxY(NEW.{c})
   );
 END;
 
-CREATE TRIGGER rtree_{t}_{c}_update6 AFTER UPDATE OF {c} ON {t}
+CREATE TRIGGER {update6} AFTER UPDATE OF {c} ON {t}
   WHEN OLD.{i} = NEW.{i} AND
        (NEW.{c} NOTNULL AND NOT ST_IsEmpty(NEW.{c})) AND
        (OLD.{c} NOTNULL AND NOT ST_IsEmpty(OLD.{c}))
 BEGIN
-  UPDATE rtree_{t}_{c} SET
+  UPDATE {rtree} SET
     minx = ST_MinX(NEW.{c}),
     maxx = ST_MaxX(NEW.{c}),
     miny = ST_MinY(NEW.{c}),
@@ -360,26 +522,34 @@ BEGIN
   WHERE id = NEW.{i};
 END;
 
-CREATE TRIGGER rtree_{t}_{c}_update7 AFTER UPDATE OF {c} ON {t}
+CREATE TRIGGER {update7} AFTER UPDATE OF {c} ON {t}
   WHEN OLD.{i} = NEW.{i} AND
        (NEW.{c} NOTNULL AND NOT ST_IsEmpty(NEW.{c})) AND
        (OLD.{c} ISNULL OR ST_IsEmpty(OLD.{c}))
 BEGIN
-  INSERT INTO rtree_{t}_{c} VALUES (
+  INSERT INTO {rtree} VALUES (
     NEW.{i},
     ST_MinX(NEW.{c}), ST_MaxX(NEW.{c}),
     ST_MinY(NEW.{c}), ST_MaxY(NEW.{c})
   );
 END;
 
-CREATE TRIGGER rtree_{t}_{c}_delete AFTER DELETE ON {t}
+CREATE TRIGGER {delete} AFTER DELETE ON {t}
   WHEN old.{c} NOT NULL
 BEGIN
-  DELETE FROM rtree_{t}_{c} WHERE id = OLD.{i};
+  DELETE FROM {rtree} WHERE id = OLD.{i};
 END;",
-        t = table,
-        c = geom_column,
-        i = id_column
+        rtree = rtree_identifier(table, geom_column, ""),
+        insert = rtree_identifier(table, geom_column, "_insert"),
+        update2 = rtree_identifier(table, geom_column, "_update2"),
+        update4 = rtree_identifier(table, geom_column, "_update4"),
+        update5 = rtree_identifier(table, geom_column, "_update5"),
+        update6 = rtree_identifier(table, geom_column, "_update6"),
+        update7 = rtree_identifier(table, geom_column, "_update7"),
+        delete = rtree_identifier(table, geom_column, "_delete"),
+        t = quote_identifier(table),
+        c = quote_identifier(geom_column),
+        i = quote_identifier(id_column),
     )
 }
 
