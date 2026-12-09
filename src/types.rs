@@ -87,17 +87,20 @@ impl TileMatrixSet {
     /// square.
     ///
     /// The highest zoom level has the raster's own resolution, so that is the
-    /// zoom level to put the tiles at
-    /// (`tile_matrix_set.matrices.last()`). Each lower zoom level halves the
-    /// resolution, down to zoom level 0, which is a single tile. The lower
-    /// zoom levels are for overviews and can stay empty; tools such as
-    /// `gdaladdo` can fill them later, which needs them to be declared.
+    /// zoom level to put the tiles at (`tile_matrix_set.matrices.last()`).
+    /// Each lower zoom level halves the resolution, down to zoom level 0, a
+    /// single tile. The lower levels are overviews: they can stay empty and be
+    /// filled later, for example by `gdaladdo`, which fails when no lower
+    /// level is declared.
     ///
     /// Zoom level `z` has `2^z` by `2^z` tiles. The bounding box starts at the
     /// upper-left corner of the raster and is as large as these tiles, so it
-    /// usually extends beyond the raster to the right and downwards. Record
-    /// the raster's own extent with [`GpkgTilePyramid::set_extent`], which is
-    /// what GDAL and QGIS use to clip the tiles.
+    /// usually extends beyond the raster to the right and downwards.
+    ///
+    /// After [`Gpkg::create_tile_pyramid`], call
+    /// [`GpkgTilePyramid::set_extent`] with the same `extent`. Otherwise the
+    /// recorded extent stays the bounding box, and GDAL, which clips the tiles
+    /// to that extent, shows the padding as part of the raster.
     ///
     /// Returns [`GpkgError::InvalidTileMatrixSet`] if a size is 0, if the
     /// extent is not finite or is empty, or if the raster needs more than
@@ -114,10 +117,12 @@ impl TileMatrixSet {
     /// assert_eq!(tile_matrix_set.matrices.len(), 3);
     ///
     /// let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+    /// // Record the image's own extent: the bounding box is larger.
     /// pyramid.set_extent(extent)?;
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     ///
+    /// [`Gpkg::create_tile_pyramid`]: crate::Gpkg::create_tile_pyramid
     /// [`GpkgTilePyramid::set_extent`]: crate::GpkgTilePyramid::set_extent
     pub fn for_raster(
         srs_id: i32,
@@ -155,16 +160,18 @@ impl TileMatrixSet {
                     "a raster of {width} x {height} pixels needs too many tiles of {tile_size} pixels"
                 ))
             })?;
-        let max_zoom = tiles.trailing_zeros();
+        let max_zoom = tiles.ilog2();
 
-        let pixels = tiles as f64 * tile_size as f64;
+        // The size of the area that the tiles cover, which is the raster
+        // padded to a whole number of tiles.
+        let padded_pixels = tiles as f64 * tile_size as f64;
+        let padded_width = (max_x - min_x) / width as f64 * padded_pixels;
+        let padded_height = (max_y - min_y) / height as f64 * padded_pixels;
+
         Ok(Self::doubling(
             srs_id,
             (min_x, max_y),
-            (
-                (max_x - min_x) / width as f64 * pixels,
-                (max_y - min_y) / height as f64 * pixels,
-            ),
+            (padded_width, padded_height),
             0..=max_zoom,
             tile_size,
         ))
@@ -180,6 +187,11 @@ impl TileMatrixSet {
     ///
     /// The `srs_id` is 3857, which must be registered with
     /// [`Gpkg::register_srs`] before the tile pyramid is created.
+    ///
+    /// The bounding box is the whole world. If the tiles cover only a part of
+    /// it, record that area with [`GpkgTilePyramid::set_extent`] (for MBTiles,
+    /// the `bounds` metadata converted to EPSG:3857). Otherwise GDAL treats
+    /// the raster as covering the world.
     ///
     /// Tile rows are counted from the top, as in XYZ tiles. MBTiles counts
     /// them from the bottom, so the tile at `tile_row` of zoom level `z` in an
@@ -203,14 +215,14 @@ impl TileMatrixSet {
     /// ```
     ///
     /// [`Gpkg::register_srs`]: crate::Gpkg::register_srs
+    /// [`GpkgTilePyramid::set_extent`]: crate::GpkgTilePyramid::set_extent
     pub fn web_mercator(
         zoom_levels: RangeInclusive<u32>,
         tile_size: u32,
     ) -> crate::error::Result<Self> {
-        // Half of the equator's length on the sphere that EPSG:3857 uses
-        // (pi * 6378137 m): the world spans this far from the origin in all
-        // four directions.
-        const HALF_WORLD: f64 = 20037508.342789244;
+        // Half of the equator's length on the sphere that EPSG:3857 uses:
+        // the world spans this far from the origin in all four directions.
+        const HALF_WORLD: f64 = std::f64::consts::PI * 6_378_137.0;
 
         let invalid = |reason: String| GpkgError::InvalidTileMatrixSet { reason };
         if tile_size == 0 {
@@ -233,8 +245,11 @@ impl TileMatrixSet {
     }
 
     // A tile matrix set whose zoom level `z` has `2^z` by `2^z` square tiles,
-    // covering an area of `size` (width and height in the units of the spatial
-    // reference system) from its upper-left corner.
+    // covering `width` by `height` (in the units of the spatial reference
+    // system) from the upper-left corner `(min_x, max_y)`.
+    //
+    // The callers make sure that `tile_size` is not 0 and that no zoom level
+    // is greater than 31.
     fn doubling(
         srs_id: i32,
         (min_x, max_y): (f64, f64),
@@ -877,7 +892,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{GpkgError, Value};
+    use super::{GpkgError, TileMatrix, TileMatrixSet, Value};
 
     #[test]
     fn option_try_from_value_null_is_none() -> Result<(), GpkgError> {
@@ -901,5 +916,137 @@ mod tests {
         let parsed: Option<i64> = (&value).try_into()?;
         assert_eq!(parsed, Some(42));
         Ok(())
+    }
+
+    // A zoom level of `tiles` x `tiles` square tiles.
+    fn square_matrix(zoom_level: u32, tiles: u32, tile_size: u32, pixel_size: f64) -> TileMatrix {
+        TileMatrix {
+            zoom_level,
+            matrix_width: tiles,
+            matrix_height: tiles,
+            tile_width: tile_size,
+            tile_height: tile_size,
+            pixel_x_size: pixel_size,
+            pixel_y_size: pixel_size,
+        }
+    }
+
+    fn is_invalid_tile_matrix_set(result: Result<TileMatrixSet, GpkgError>) -> bool {
+        matches!(result, Err(GpkgError::InvalidTileMatrixSet { .. }))
+    }
+
+    #[test]
+    fn for_raster_declares_every_zoom_level_down_to_one_tile() -> Result<(), GpkgError> {
+        let tile_matrix_set =
+            TileMatrixSet::for_raster(4326, [139.0, 35.0, 140.0, 36.0], (512, 512), 256)?;
+        assert_eq!(
+            tile_matrix_set,
+            TileMatrixSet {
+                srs_id: 4326,
+                min_x: 139.0,
+                min_y: 35.0,
+                max_x: 140.0,
+                max_y: 36.0,
+                matrices: vec![
+                    square_matrix(0, 1, 256, 1.0 / 256.0),
+                    square_matrix(1, 2, 256, 1.0 / 512.0),
+                ],
+            }
+        );
+        Ok(())
+    }
+
+    // The expected values are the rows that `gdal_translate -of GPKG` of
+    // GDAL 3.13.3 writes for this raster.
+    #[test]
+    fn for_raster_pads_the_bounding_box_as_gdal_does() -> Result<(), GpkgError> {
+        let tile_matrix_set =
+            TileMatrixSet::for_raster(4326, [139.0, 35.21875, 140.171875, 36.0], (600, 400), 256)?;
+        assert_eq!(
+            tile_matrix_set,
+            TileMatrixSet {
+                srs_id: 4326,
+                min_x: 139.0,
+                min_y: 34.0,
+                max_x: 141.0,
+                max_y: 36.0,
+                matrices: vec![
+                    square_matrix(0, 1, 256, 0.0078125),
+                    square_matrix(1, 2, 256, 0.00390625),
+                    square_matrix(2, 4, 256, 0.001953125),
+                ],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn for_raster_uses_one_zoom_level_for_a_raster_within_one_tile() -> Result<(), GpkgError> {
+        let exactly_one_tile =
+            TileMatrixSet::for_raster(4326, [139.0, 35.5, 139.5, 36.0], (256, 256), 256)?;
+        assert_eq!(
+            exactly_one_tile.matrices,
+            vec![square_matrix(0, 1, 256, 1.0 / 512.0)]
+        );
+
+        let smaller_than_one_tile = TileMatrixSet::for_raster(
+            4326,
+            [139.0, 35.501953125, 139.498046875, 36.0],
+            (255, 255),
+            256,
+        )?;
+        assert_eq!(
+            smaller_than_one_tile.matrices,
+            vec![square_matrix(0, 1, 256, 1.0 / 512.0)]
+        );
+        Ok(())
+    }
+
+    // GDAL declares only zoom levels 0 and 1 for this raster, whose 512
+    // pixels do not cover its 513 columns.
+    #[test]
+    fn for_raster_covers_a_raster_just_wider_than_a_power_of_two() -> Result<(), GpkgError> {
+        let tile_matrix_set = TileMatrixSet::for_raster(
+            4326,
+            [139.0, 35.8046875, 140.001953125, 36.0],
+            (513, 100),
+            256,
+        )?;
+        let zoom_levels: Vec<u32> = tile_matrix_set
+            .matrices
+            .iter()
+            .map(|m| m.zoom_level)
+            .collect();
+        assert_eq!(zoom_levels, vec![0, 1, 2]);
+
+        let highest = &tile_matrix_set.matrices[2];
+        assert_eq!((highest.matrix_width, highest.matrix_height), (4, 4));
+        assert!(highest.matrix_width * highest.tile_width >= 513);
+        Ok(())
+    }
+
+    #[test]
+    fn for_raster_rejects_empty_sizes_and_extents() {
+        let extent = [139.0, 35.0, 140.0, 36.0];
+        let rejects = |extent, raster_size, tile_size| {
+            is_invalid_tile_matrix_set(TileMatrixSet::for_raster(
+                4326,
+                extent,
+                raster_size,
+                tile_size,
+            ))
+        };
+
+        assert!(rejects(extent, (0, 10), 256));
+        assert!(rejects(extent, (10, 0), 256));
+        assert!(rejects(extent, (10, 10), 0));
+        assert!(rejects([139.0, 35.0, f64::NAN, 36.0], (10, 10), 256));
+        assert!(rejects([139.0, 35.0, 139.0, 36.0], (10, 10), 256));
+    }
+
+    #[test]
+    fn for_raster_rejects_a_raster_that_needs_too_many_tiles() {
+        let result = TileMatrixSet::for_raster(4326, [139.0, 35.0, 140.0, 36.0], (u32::MAX, 1), 1);
+        assert!(is_invalid_tile_matrix_set(result));
     }
 }

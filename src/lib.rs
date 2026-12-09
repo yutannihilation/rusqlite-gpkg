@@ -163,6 +163,7 @@
 //! let extent = [139.0, 35.0, 140.0, 36.0];
 //! let tile_matrix_set = TileMatrixSet::for_raster(4326, extent, (512, 512), 256)?;
 //! let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+//! // Record the image's own extent: the bounding box can be larger.
 //! pyramid.set_extent(extent)?;
 //!
 //! // The highest zoom level (1 here) has the image's own resolution.
