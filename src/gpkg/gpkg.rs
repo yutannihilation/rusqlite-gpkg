@@ -18,6 +18,7 @@ use crate::types::{ColumnSpec, GpkgLayerMetadata, TileMatrix, TileMatrixSet};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::vfs::HybridVfsBuilder;
 use rusqlite::OpenFlags;
+use rusqlite::OptionalExtension;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use std::io::{Seek, Write};
 use std::path::Path;
@@ -761,18 +762,22 @@ impl Gpkg {
     pub fn get_tile_pyramid(&self, table_name: &str) -> Result<GpkgTilePyramid> {
         self.ensure_tile_pyramid(table_name)?;
 
-        let mut tile_matrix_set =
-            self.conn
-                .query_one(SQL_SELECT_GPKG_TILE_MATRIX_SET, [table_name], |row| {
-                    Ok(TileMatrixSet {
-                        srs_id: row.get(0)?,
-                        min_x: row.get(1)?,
-                        min_y: row.get(2)?,
-                        max_x: row.get(3)?,
-                        max_y: row.get(4)?,
-                        matrices: Vec::new(),
-                    })
-                })?;
+        let mut tile_matrix_set = self
+            .conn
+            .query_one(SQL_SELECT_GPKG_TILE_MATRIX_SET, [table_name], |row| {
+                Ok(TileMatrixSet {
+                    srs_id: row.get(0)?,
+                    min_x: row.get(1)?,
+                    min_y: row.get(2)?,
+                    max_x: row.get(3)?,
+                    max_y: row.get(4)?,
+                    matrices: Vec::new(),
+                })
+            })
+            .optional()?
+            .ok_or_else(|| GpkgError::InvalidTileMatrixSet {
+                reason: format!("table '{table_name}' has no row in gpkg_tile_matrix_set"),
+            })?;
 
         let mut stmt = self.conn.prepare(SQL_SELECT_GPKG_TILE_MATRIX)?;
         tile_matrix_set.matrices = stmt

@@ -130,6 +130,19 @@ impl TileFormat {
         }
     }
 
+    /// Reads the size of an encoded image in pixels, as `(width, height)`, from
+    /// its header. `data` must be in this format; the image is not decoded.
+    ///
+    /// Returns `None` if the header is cut short or malformed, and for TIFF.
+    pub(crate) fn image_size(self, data: &[u8]) -> Option<(u32, u32)> {
+        match self {
+            Self::Png => png_size(data),
+            Self::Jpeg => jpeg_size(data),
+            Self::Webp => webp_size(data),
+            Self::Tiff => None,
+        }
+    }
+
     /// The MIME type that the GeoPackage spec uses for this format.
     pub fn mime_type(self) -> &'static str {
         match self {
@@ -138,6 +151,111 @@ impl TileFormat {
             Self::Webp => "image/x-webp",
             Self::Tiff => "image/tiff",
         }
+    }
+}
+
+// The `N` bytes that start at `at`, or `None` if `data` is too short.
+fn bytes_at<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
+    data.get(at..)?.first_chunk().copied()
+}
+
+// The IHDR chunk always comes first: the signature (8 bytes), the chunk
+// length (4), "IHDR" (4), and then the width and the height.
+//
+// cf. https://www.w3.org/TR/png-3/#11IHDR
+fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    if bytes_at(data, 12)? != *b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes_at(data, 16)?);
+    let height = u32::from_be_bytes(bytes_at(data, 20)?);
+    Some((width, height))
+}
+
+// The size is in the frame header (SOFn), which follows a variable number of
+// other segments, for example Exif data or quantization tables. Each segment
+// is a marker (0xFF and a marker byte) and, for most markers, a length that
+// counts itself and the payload.
+//
+// cf. https://www.w3.org/Graphics/JPEG/itu-t81.pdf (B.1.1 and B.2.2)
+fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    let u16_at = |at: usize| Some(u16::from_be_bytes(bytes_at(data, at)?));
+
+    let mut at = 2; // after the start-of-image marker
+    loop {
+        // Bytes that belong to no segment are skipped, as libjpeg (and so
+        // GDAL) does with a warning.
+        if *data.get(at)? != 0xFF {
+            at += 1;
+            continue;
+        }
+        match *data.get(at + 1)? {
+            // A marker may be preceded by any number of fill bytes.
+            0xFF => at += 1,
+            // Not a marker (0x00), which libjpeg skips too, and the markers
+            // without a length: TEM and RSTn.
+            0x00 | 0x01 | 0xD0..=0xD7 => at += 2,
+            // A second start of image (SOI), which libjpeg refuses, or the
+            // end (EOI) or the image data (SOS) before a frame header.
+            0xD8..=0xDA => return None,
+            // SOFn. The others in this range are DHT (0xC4), JPG (0xC8), and
+            // DAC (0xCC). The payload is the sample precision (1 byte), the
+            // height, and then the width.
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                let height = u16_at(at + 5)?;
+                let width = u16_at(at + 7)?;
+                return Some((width.into(), height.into()));
+            }
+            _ => {
+                let length = usize::from(u16_at(at + 2)?);
+                if length < 2 {
+                    return None;
+                }
+                at += 2 + length;
+            }
+        }
+    }
+}
+
+// After "RIFF", the file size, and "WEBP" (12 bytes), the first chunk is one
+// of three kinds. Each starts with its name and its size (8 bytes), so its
+// payload is at byte 20.
+//
+// cf. https://developers.google.com/speed/webp/docs/riff_container
+fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
+    match &bytes_at(data, 12)? {
+        // Lossy: a frame tag (3 bytes), a start code (3 bytes), and then the
+        // width and the height in 14 bits each; the upper 2 bits are a scale.
+        // cf. https://datatracker.ietf.org/doc/html/rfc6386#section-9.1
+        b"VP8 " => {
+            if bytes_at(data, 23)? != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            let width = u16::from_le_bytes(bytes_at(data, 26)?) & 0x3FFF;
+            let height = u16::from_le_bytes(bytes_at(data, 28)?) & 0x3FFF;
+            Some((width.into(), height.into()))
+        }
+        // Lossless: a signature byte, and then the width minus 1 and the
+        // height minus 1 in 14 bits each.
+        // cf. https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification
+        b"VP8L" => {
+            if *data.get(20)? != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes(bytes_at(data, 21)?);
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        // Extended, which a lossy image with transparency uses: flags
+        // (4 bytes), and then the width minus 1 and the height minus 1 in
+        // 3 bytes each.
+        b"VP8X" => {
+            let u24_at = |at: usize| {
+                let [b0, b1, b2] = bytes_at(data, at)?;
+                Some(u32::from_le_bytes([b0, b1, b2, 0]))
+            };
+            Some((u24_at(24)? + 1, u24_at(27)? + 1))
+        }
+        _ => None,
     }
 }
 

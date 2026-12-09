@@ -99,7 +99,8 @@ pub enum GpkgError {
         layer_name: String,
         data_type: String,
     },
-    /// A tile matrix set does not satisfy the constraints of the GeoPackage spec.
+    /// A tile matrix set does not satisfy the constraints of the GeoPackage spec, or a tile
+    /// pyramid has no tile matrix set.
     InvalidTileMatrixSet {
         reason: String,
     },
@@ -115,7 +116,15 @@ pub enum GpkgError {
         tile_column: u32,
         tile_row: u32,
     },
-    /// An extent whose values are not finite, or whose minimum is greater than its maximum.
+    /// A tile image is not of the size that the tile matrix of the zoom level declares. Sizes
+    /// are `(width, height)` in pixels. `actual` is `None` when the size could not be read
+    /// from the header of the image.
+    TileSizeMismatch {
+        zoom_level: u32,
+        expected: (u32, u32),
+        actual: Option<(u32, u32)>,
+    },
+    /// An extent whose values are not finite, or whose minimum is not less than its maximum.
     InvalidExtent {
         extent: [f64; 4],
     },
@@ -250,6 +259,20 @@ impl fmt::Display for GpkgError {
                     "tile (zoom_level {zoom_level}, tile_column {tile_column}, tile_row {tile_row}) is outside the tile matrix set"
                 )
             }
+            Self::TileSizeMismatch {
+                zoom_level,
+                expected: (expected_width, expected_height),
+                actual,
+            } => match actual {
+                Some((width, height)) => write!(
+                    f,
+                    "tile image is {width} x {height} pixels, but the tiles of zoom level {zoom_level} are {expected_width} x {expected_height} pixels"
+                ),
+                None => write!(
+                    f,
+                    "the size of the tile image cannot be read from its header (the tiles of zoom level {zoom_level} are {expected_width} x {expected_height} pixels)"
+                ),
+            },
             Self::InvalidExtent { extent } => {
                 write!(f, "invalid extent [min_x, min_y, max_x, max_y]: {extent:?}")
             }

@@ -180,10 +180,13 @@ impl GpkgTilePyramid {
 
     /// Set the extent of the content in `gpkg_contents`, as
     /// `[min_x, min_y, max_x, max_y]`. See [`GpkgTilePyramid::extent`].
+    ///
+    /// The extent must have a width and a height greater than 0; GDAL ignores
+    /// one that does not.
     pub fn set_extent(&self, extent: [f64; 4]) -> Result<()> {
         self.ensure_writable()?;
         let [min_x, min_y, max_x, max_y] = extent;
-        if !extent.iter().all(|v| v.is_finite()) || min_x > max_x || min_y > max_y {
+        if !extent.iter().all(|v| v.is_finite()) || min_x >= max_x || min_y >= max_y {
             return Err(GpkgError::InvalidExtent { extent });
         }
         let updated = self.conn.execute(
@@ -231,10 +234,12 @@ impl GpkgTilePyramid {
 
     /// Store the encoded image of a tile, replacing the tile if it exists.
     ///
-    /// The data must be a PNG, JPEG, or WebP image. Only the first bytes are
-    /// checked; the image is not decoded, so it is the caller's responsibility
-    /// that its size in pixels matches the tile matrix. Storing a WebP image
-    /// declares the `gpkg_webp` extension on this table.
+    /// The data must be a PNG, JPEG, or WebP image; otherwise this returns
+    /// [`GpkgError::UnsupportedTileFormat`]. Its size in pixels must be the
+    /// tile size that the tile matrix of the zoom level declares. If it is
+    /// not, or if the size cannot be read from the header of the image, this
+    /// returns [`GpkgError::TileSizeMismatch`]. The image is not decoded.
+    /// Storing a WebP image declares the `gpkg_webp` extension on this table.
     pub fn put_tile(
         &self,
         zoom_level: u32,
@@ -244,25 +249,31 @@ impl GpkgTilePyramid {
     ) -> Result<()> {
         self.ensure_writable()?;
 
-        let format = TileFormat::detect(data);
-        let is_webp = match format {
-            Some(TileFormat::Png | TileFormat::Jpeg) => false,
-            Some(TileFormat::Webp) => true,
-            Some(TileFormat::Tiff) | None => {
+        let format = match TileFormat::detect(data) {
+            Some(format @ (TileFormat::Png | TileFormat::Jpeg | TileFormat::Webp)) => format,
+            format @ (Some(TileFormat::Tiff) | None) => {
                 return Err(GpkgError::UnsupportedTileFormat { format });
             }
         };
 
         // The triggers on the table check this as well, but a table created by
         // another tool might not have them.
-        if self
-            .matrix_containing(zoom_level, tile_column, tile_row)
-            .is_none()
-        {
+        let Some(matrix) = self.matrix_containing(zoom_level, tile_column, tile_row) else {
             return Err(GpkgError::TileOutOfRange {
                 zoom_level,
                 tile_column,
                 tile_row,
+            });
+        };
+
+        // GDAL fails to read a tile pyramid that has a tile of another size.
+        let expected = (matrix.tile_width, matrix.tile_height);
+        let actual = format.image_size(data);
+        if actual != Some(expected) {
+            return Err(GpkgError::TileSizeMismatch {
+                zoom_level,
+                expected,
+                actual,
             });
         }
 
@@ -281,7 +292,7 @@ impl GpkgTilePyramid {
             Ok(())
         };
 
-        if is_webp {
+        if format == TileFormat::Webp {
             // The extension row and the tile must be written together.
             let tx = self.conn.unchecked_transaction()?;
             let (extension_name, definition) = EXTENSION_WEBP;
