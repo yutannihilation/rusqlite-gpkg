@@ -285,38 +285,35 @@ the zoom levels. A tile is addressed by `(zoom_level, tile_column, tile_row)`,
 counted from the upper-left corner. Any tile may be absent.
 
 ```rs
-use rusqlite_gpkg::{Gpkg, TileMatrix, TileMatrixSet};
+use rusqlite_gpkg::{Gpkg, TileMatrixSet};
 
 let gpkg = Gpkg::open_in_memory()?;
 
 // A 512 x 512 pixel image in EPSG:4326, split into four 256 x 256 tiles.
-let tile_matrix_set = TileMatrixSet {
-    srs_id: 4326,
-    min_x: 139.0,
-    min_y: 35.0,
-    max_x: 140.0,
-    max_y: 36.0,
-    matrices: vec![TileMatrix {
-        zoom_level: 0,
-        matrix_width: 2,
-        matrix_height: 2,
-        tile_width: 256,
-        tile_height: 256,
-        pixel_x_size: 1.0 / 512.0,
-        pixel_y_size: 1.0 / 512.0,
-    }],
-};
+let extent = [139.0, 35.0, 140.0, 36.0];
+let tile_matrix_set = TileMatrixSet::for_raster(4326, extent, (512, 512), 256)?;
 let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+// Record the image's own extent: the bounding box can be larger.
+pyramid.set_extent(extent)?;
 
+// The highest zoom level (1 here) has the image's own resolution.
+// Zoom level 0 is a single tile, for an overview.
 let png: Vec<u8> = std::fs::read("tile_0_0.png").expect("a 256 x 256 PNG image");
-pyramid.put_tile(0, 0, 0, &png)?;
+pyramid.put_tile(1, 0, 0, &png)?;
 
-assert_eq!(pyramid.tile(0, 0, 0)?, Some(png));
-assert_eq!(pyramid.tile(0, 1, 1)?, None);
-assert_eq!(pyramid.tile_indices(0)?, vec![(0, 0)]);
-assert_eq!(pyramid.tile_bounds(0, 0, 0), Some([139.0, 35.5, 139.5, 36.0]));
+assert_eq!(pyramid.tile(1, 0, 0)?, Some(png));
+assert_eq!(pyramid.tile(1, 1, 1)?, None);
+assert_eq!(pyramid.tile_indices(1)?, vec![(0, 0)]);
+assert_eq!(pyramid.tile_bounds(1, 0, 0), Some([139.0, 35.5, 139.5, 36.0]));
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
+
+`TileMatrixSet::for_raster()` lays out the zoom levels the way GDAL does: the
+highest zoom level has the raster's own resolution, and each lower one halves
+it, down to a single tile. For web map tiles (XYZ tiles, MBTiles), use
+`TileMatrixSet::web_mercator(zoom_levels, tile_size)`; its SRS, EPSG:3857, has
+to be registered with `register_srs()` first. For any other layout, fill in the
+fields of `TileMatrixSet` and `TileMatrix` yourself.
 
 The bounding box of a `TileMatrixSet` must be as large as the tile matrix of
 every zoom level (`matrix_width * tile_width * pixel_x_size` wide; a relative

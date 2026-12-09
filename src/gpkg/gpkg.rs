@@ -820,30 +820,19 @@ impl Gpkg {
     /// matrix set. Use [`GpkgTilePyramid::set_extent`] to narrow it.
     ///
     /// Example: a 512 x 512 pixel image in EPSG:4326, split into four tiles.
+    /// See [`TileMatrixSet::for_raster`] for the zoom levels it declares.
     /// ```no_run
-    /// use rusqlite_gpkg::{Gpkg, TileMatrix, TileMatrixSet};
+    /// use rusqlite_gpkg::{Gpkg, TileMatrixSet};
     ///
     /// let gpkg = Gpkg::open_in_memory()?;
-    /// let tile_matrix_set = TileMatrixSet {
-    ///     srs_id: 4326,
-    ///     min_x: 139.0,
-    ///     min_y: 35.0,
-    ///     max_x: 140.0,
-    ///     max_y: 36.0,
-    ///     matrices: vec![TileMatrix {
-    ///         zoom_level: 0,
-    ///         matrix_width: 2,
-    ///         matrix_height: 2,
-    ///         tile_width: 256,
-    ///         tile_height: 256,
-    ///         pixel_x_size: 1.0 / 512.0,
-    ///         pixel_y_size: 1.0 / 512.0,
-    ///     }],
-    /// };
+    /// let extent = [139.0, 35.0, 140.0, 36.0];
+    /// let tile_matrix_set = TileMatrixSet::for_raster(4326, extent, (512, 512), 256)?;
     /// let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+    /// // Record the image's own extent: the bounding box can be larger.
+    /// pyramid.set_extent(extent)?;
     ///
     /// let png: Vec<u8> = std::fs::read("tile_0_0.png").expect("a 256 x 256 PNG image");
-    /// pyramid.put_tile(0, 0, 0, &png)?;
+    /// pyramid.put_tile(1, 0, 0, &png)?;
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn create_tile_pyramid(
@@ -1170,7 +1159,7 @@ mod tests {
     use super::Gpkg;
     use crate::error::GpkgError;
     use crate::params;
-    use crate::types::{ColumnSpec, ColumnType};
+    use crate::types::{ColumnSpec, ColumnType, TileMatrixSet};
     use geo_types::Point;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1367,6 +1356,15 @@ mod tests {
         assert_eq!(value, 9);
         assert_eq!(features[1].geometry()?.geometry_type(), GeometryType::Point);
 
+        Ok(())
+    }
+
+    #[test]
+    fn create_tile_pyramid_accepts_the_result_of_for_raster() -> Result<(), GpkgError> {
+        let tile_matrix_set =
+            TileMatrixSet::for_raster(4326, [139.0, 35.21875, 140.171875, 36.0], (600, 400), 256)?;
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
         Ok(())
     }
 }
