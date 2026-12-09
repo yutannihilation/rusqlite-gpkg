@@ -1158,7 +1158,7 @@ mod tests {
     use super::Gpkg;
     use crate::error::GpkgError;
     use crate::params;
-    use crate::types::{ColumnSpec, ColumnType};
+    use crate::types::{ColumnSpec, ColumnType, TileMatrixSet};
     use geo_types::Point;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1355,6 +1355,15 @@ mod tests {
         assert_eq!(value, 9);
         assert_eq!(features[1].geometry()?.geometry_type(), GeometryType::Point);
 
+        Ok(())
+    }
+
+    #[test]
+    fn create_tile_pyramid_accepts_the_result_of_for_raster() -> Result<(), GpkgError> {
+        let tile_matrix_set =
+            TileMatrixSet::for_raster(4326, [139.0, 35.21875, 140.171875, 36.0], (600, 400), 256)?;
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
         Ok(())
     }
 }
