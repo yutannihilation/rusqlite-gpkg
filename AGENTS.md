@@ -12,6 +12,7 @@
   - `src/gpkg/layer.rs` models layers and layer-level CRUD.
   - `src/gpkg/feature.rs` models features and feature-level access.
   - `src/gpkg/batch_iterator.rs` provides batched feature iteration.
+  - `src/gpkg/tile_pyramid.rs` models tile pyramids (raster tiles) and tile-level access.
 - `src/arrow/` provides the optional Arrow reader integration (`ArrowGpkgReader`) behind the `arrow` feature.
 - `src/bin/read_gpkg.rs` reads and prints a sample GeoPackage.
 - `src/bin/write_gpkg.rs` writes a sample GeoPackage.

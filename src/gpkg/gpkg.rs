@@ -4,16 +4,21 @@ use crate::conversions::{
 };
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
-    SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
-    SQL_SELECT_DATA_TYPE, SQL_SELECT_GEOMETRY_COLUMN_META, execute_rtree_sqls, gpkg_rtree_drop_sql,
-    initialize_gpkg, sql_create_table, sql_drop_table, sql_table_columns,
+    EXTENSION_ZOOM_OTHER, SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
+    SQL_INSERT_GPKG_CONTENTS_TILES, SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_INSERT_GPKG_TILE_MATRIX,
+    SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
+    SQL_LIST_TILE_PYRAMIDS, SQL_SELECT_DATA_TYPE, SQL_SELECT_GEOMETRY_COLUMN_META,
+    SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, ensure_tile_metadata_tables,
+    execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg, register_tile_extension,
+    sql_create_table, sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers,
+    sql_drop_table, sql_drop_tile_pyramid_table, sql_table_columns, table_exists,
 };
 use crate::sql_functions::register_spatial_functions;
-use crate::types::{ColumnSpec, GpkgLayerMetadata};
+use crate::types::{ColumnSpec, GpkgLayerMetadata, TileMatrix, TileMatrixSet};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::vfs::HybridVfsBuilder;
 use rusqlite::OpenFlags;
+use rusqlite::OptionalExtension;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use std::io::{Seek, Write};
 use std::path::Path;
@@ -21,6 +26,7 @@ use std::rc::Rc;
 
 use super::attribute_table::GpkgAttributeTable;
 use super::layer::GpkgLayer;
+use super::tile_pyramid::{GpkgTilePyramid, has_other_zoom_intervals, validate_tile_matrix_set};
 
 #[derive(Debug)]
 /// GeoPackage connection wrapper for reading (and later writing) layers.
@@ -720,6 +726,277 @@ impl Gpkg {
             rusqlite::params![table_name],
         )?;
         Ok(())
+    }
+
+    /// List the names of the tile pyramids (tables with `data_type = 'tiles'`).
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let pyramids = gpkg.list_tile_pyramids()?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn list_tile_pyramids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(SQL_LIST_TILE_PYRAMIDS)?;
+        let tables = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(tables)
+    }
+
+    /// Load a tile pyramid and its tile matrix set by name.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let pyramid = gpkg.get_tile_pyramid("imagery")?;
+    /// for matrix in &pyramid.tile_matrix_set().matrices {
+    ///     let _tiles = pyramid.tile_indices(matrix.zoom_level)?;
+    /// }
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn get_tile_pyramid(&self, table_name: &str) -> Result<GpkgTilePyramid> {
+        self.ensure_tile_pyramid(table_name)?;
+
+        let mut tile_matrix_set = self
+            .conn
+            .query_one(SQL_SELECT_GPKG_TILE_MATRIX_SET, [table_name], |row| {
+                Ok(TileMatrixSet {
+                    srs_id: row.get(0)?,
+                    min_x: row.get(1)?,
+                    min_y: row.get(2)?,
+                    max_x: row.get(3)?,
+                    max_y: row.get(4)?,
+                    matrices: Vec::new(),
+                })
+            })
+            .optional()?
+            .ok_or_else(|| GpkgError::InvalidTileMatrixSet {
+                reason: format!("table '{table_name}' has no row in gpkg_tile_matrix_set"),
+            })?;
+
+        let mut stmt = self.conn.prepare(SQL_SELECT_GPKG_TILE_MATRIX)?;
+        tile_matrix_set.matrices = stmt
+            .query_map([table_name], |row| {
+                Ok(TileMatrix {
+                    zoom_level: row.get(0)?,
+                    matrix_width: row.get(1)?,
+                    matrix_height: row.get(2)?,
+                    tile_width: row.get(3)?,
+                    tile_height: row.get(4)?,
+                    pixel_x_size: row.get(5)?,
+                    pixel_y_size: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<TileMatrix>>>()?;
+
+        Ok(GpkgTilePyramid {
+            conn: self.conn.clone(),
+            is_read_only: self.read_only,
+            table_name: table_name.to_string(),
+            tile_matrix_set,
+        })
+    }
+
+    /// Create a new, empty tile pyramid.
+    ///
+    /// The tile matrix set must satisfy the constraints of the GeoPackage spec
+    /// (see [`TileMatrixSet`]); otherwise this returns
+    /// [`GpkgError::InvalidTileMatrixSet`] without changing the GeoPackage.
+    /// If the pixel sizes of adjacent zoom levels differ by a factor other
+    /// than 2, the `gpkg_zoom_other` extension is declared on the table.
+    ///
+    /// The `srs_id` must exist in `gpkg_spatial_ref_sys` (see
+    /// [`Gpkg::register_srs`]). Otherwise this returns
+    /// [`GpkgError::MissingSpatialRefSysId`], or, because that error cannot
+    /// hold a negative number, [`GpkgError::InvalidTileMatrixSet`] for a
+    /// negative `srs_id`.
+    ///
+    /// The extent in `gpkg_contents` is set to the bounding box of the tile
+    /// matrix set. Use [`GpkgTilePyramid::set_extent`] to narrow it.
+    ///
+    /// Example: a 512 x 512 pixel image in EPSG:4326, split into four tiles.
+    /// ```no_run
+    /// use rusqlite_gpkg::{Gpkg, TileMatrix, TileMatrixSet};
+    ///
+    /// let gpkg = Gpkg::open_in_memory()?;
+    /// let tile_matrix_set = TileMatrixSet {
+    ///     srs_id: 4326,
+    ///     min_x: 139.0,
+    ///     min_y: 35.0,
+    ///     max_x: 140.0,
+    ///     max_y: 36.0,
+    ///     matrices: vec![TileMatrix {
+    ///         zoom_level: 0,
+    ///         matrix_width: 2,
+    ///         matrix_height: 2,
+    ///         tile_width: 256,
+    ///         tile_height: 256,
+    ///         pixel_x_size: 1.0 / 512.0,
+    ///         pixel_y_size: 1.0 / 512.0,
+    ///     }],
+    /// };
+    /// let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+    ///
+    /// let png: Vec<u8> = std::fs::read("tile_0_0.png").expect("a 256 x 256 PNG image");
+    /// pyramid.put_tile(0, 0, 0, &png)?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn create_tile_pyramid(
+        &self,
+        table_name: &str,
+        tile_matrix_set: &TileMatrixSet,
+    ) -> Result<GpkgTilePyramid> {
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
+
+        if self.table_exists_in_contents(table_name)? {
+            return Err(GpkgError::LayerAlreadyExists {
+                layer_name: table_name.to_string(),
+            });
+        }
+
+        let srs_id = tile_matrix_set.srs_id;
+        let srs_exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM gpkg_spatial_ref_sys WHERE srs_id = ?1)",
+            rusqlite::params![srs_id],
+            |row| row.get(0),
+        )?;
+        if srs_exists == 0 {
+            // `MissingSpatialRefSysId` holds a `u32`, as feature layers use,
+            // so it cannot report a negative `srs_id`.
+            return Err(match u32::try_from(srs_id) {
+                Ok(srs_id) => GpkgError::MissingSpatialRefSysId { srs_id },
+                Err(_) => GpkgError::InvalidTileMatrixSet {
+                    reason: format!("srs_id {srs_id} does not exist in gpkg_spatial_ref_sys"),
+                },
+            });
+        }
+
+        let &TileMatrixSet {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            ..
+        } = tile_matrix_set;
+        let tile_matrix_set = TileMatrixSet {
+            srs_id,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            matrices: validate_tile_matrix_set(tile_matrix_set)?,
+        };
+
+        // All or nothing: a failure in the middle must not leave a table
+        // without its metadata, or the other way around.
+        let tx = self.conn.unchecked_transaction()?;
+
+        ensure_tile_metadata_tables(&tx)?;
+        tx.execute_batch(&sql_create_tile_pyramid_table(table_name))?;
+        tx.execute(
+            SQL_INSERT_GPKG_CONTENTS_TILES,
+            rusqlite::params![table_name, table_name, min_x, min_y, max_x, max_y, srs_id],
+        )?;
+        tx.execute(
+            SQL_INSERT_GPKG_TILE_MATRIX_SET,
+            rusqlite::params![table_name, srs_id, min_x, min_y, max_x, max_y],
+        )?;
+        for m in &tile_matrix_set.matrices {
+            tx.execute(
+                SQL_INSERT_GPKG_TILE_MATRIX,
+                rusqlite::params![
+                    table_name,
+                    m.zoom_level,
+                    m.matrix_width,
+                    m.matrix_height,
+                    m.tile_width,
+                    m.tile_height,
+                    m.pixel_x_size,
+                    m.pixel_y_size
+                ],
+            )?;
+        }
+        tx.execute_batch(&sql_create_tile_pyramid_triggers(table_name))?;
+        if has_other_zoom_intervals(&tile_matrix_set.matrices) {
+            let (extension_name, definition) = EXTENSION_ZOOM_OTHER;
+            register_tile_extension(&tx, table_name, extension_name, definition)?;
+        }
+
+        tx.commit()?;
+
+        Ok(GpkgTilePyramid {
+            conn: self.conn.clone(),
+            is_read_only: self.read_only,
+            table_name: table_name.to_string(),
+            tile_matrix_set,
+        })
+    }
+
+    /// Delete a tile pyramid: its table, its tile matrix set, and the rows
+    /// that refer to it in `gpkg_contents`, `gpkg_extensions`, and
+    /// `gpkg_metadata_reference`.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// gpkg.delete_tile_pyramid("imagery")?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn delete_tile_pyramid(&self, table_name: &str) -> Result<()> {
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
+
+        self.ensure_tile_pyramid(table_name)?;
+
+        let tx = self.conn.unchecked_transaction()?;
+
+        tx.execute_batch(&sql_drop_tile_pyramid_table(table_name))?;
+        // gpkg_contents comes last because the other tables refer to it.
+        // gpkg_extensions and gpkg_metadata_reference are optional in a
+        // GeoPackage, so they may not exist.
+        for (metadata_table, is_optional) in [
+            ("gpkg_tile_matrix", false),
+            ("gpkg_tile_matrix_set", false),
+            ("gpkg_extensions", true),
+            ("gpkg_metadata_reference", true),
+            ("gpkg_contents", false),
+        ] {
+            if is_optional && !table_exists(&tx, metadata_table)? {
+                continue;
+            }
+            tx.execute(
+                &format!("DELETE FROM {metadata_table} WHERE table_name = ?1"),
+                [table_name],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Check that a table is registered in `gpkg_contents` as a tile pyramid.
+    fn ensure_tile_pyramid(&self, table_name: &str) -> Result<()> {
+        let data_type = self.get_data_type(table_name)?;
+        match data_type.as_str() {
+            "tiles" => Ok(()),
+            "features" | "attributes" => Err(GpkgError::NotATilePyramid {
+                table_name: table_name.to_string(),
+            }),
+            _ => Err(GpkgError::UnsupportedDataType {
+                layer_name: table_name.to_string(),
+                data_type,
+            }),
+        }
     }
 
     /// Check whether a table name already exists in `gpkg_contents` (any data_type).
