@@ -87,17 +87,20 @@ impl TileMatrixSet {
     /// square.
     ///
     /// The highest zoom level has the raster's own resolution, so that is the
-    /// zoom level to put the tiles at
-    /// (`tile_matrix_set.matrices.last()`). Each lower zoom level halves the
-    /// resolution, down to zoom level 0, which is a single tile. The lower
-    /// zoom levels are for overviews and can stay empty; tools such as
-    /// `gdaladdo` can fill them later, which needs them to be declared.
+    /// zoom level to put the tiles at (`tile_matrix_set.matrices.last()`).
+    /// Each lower zoom level halves the resolution, down to zoom level 0, a
+    /// single tile. The lower levels are overviews: they can stay empty and be
+    /// filled later, for example by `gdaladdo`, which fails when no lower
+    /// level is declared.
     ///
     /// Zoom level `z` has `2^z` by `2^z` tiles. The bounding box starts at the
     /// upper-left corner of the raster and is as large as these tiles, so it
-    /// usually extends beyond the raster to the right and downwards. Record
-    /// the raster's own extent with [`GpkgTilePyramid::set_extent`], which is
-    /// what GDAL and QGIS use to clip the tiles.
+    /// usually extends beyond the raster to the right and downwards.
+    ///
+    /// After [`Gpkg::create_tile_pyramid`], call
+    /// [`GpkgTilePyramid::set_extent`] with the same `extent`. Otherwise the
+    /// recorded extent stays the bounding box, and GDAL, which clips the tiles
+    /// to that extent, shows the padding as part of the raster.
     ///
     /// Returns [`GpkgError::InvalidTileMatrixSet`] if a size is 0, if the
     /// extent is not finite or is empty, or if the raster needs more than
@@ -114,10 +117,12 @@ impl TileMatrixSet {
     /// assert_eq!(tile_matrix_set.matrices.len(), 3);
     ///
     /// let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+    /// // Record the image's own extent: the bounding box is larger.
     /// pyramid.set_extent(extent)?;
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     ///
+    /// [`Gpkg::create_tile_pyramid`]: crate::Gpkg::create_tile_pyramid
     /// [`GpkgTilePyramid::set_extent`]: crate::GpkgTilePyramid::set_extent
     pub fn for_raster(
         srs_id: i32,
@@ -155,16 +160,18 @@ impl TileMatrixSet {
                     "a raster of {width} x {height} pixels needs too many tiles of {tile_size} pixels"
                 ))
             })?;
-        let max_zoom = tiles.trailing_zeros();
+        let max_zoom = tiles.ilog2();
 
-        let pixels = tiles as f64 * tile_size as f64;
+        // The size of the area that the tiles cover, which is the raster
+        // padded to a whole number of tiles.
+        let padded_pixels = tiles as f64 * tile_size as f64;
+        let padded_width = (max_x - min_x) / width as f64 * padded_pixels;
+        let padded_height = (max_y - min_y) / height as f64 * padded_pixels;
+
         Ok(Self::doubling(
             srs_id,
             (min_x, max_y),
-            (
-                (max_x - min_x) / width as f64 * pixels,
-                (max_y - min_y) / height as f64 * pixels,
-            ),
+            (padded_width, padded_height),
             0..=max_zoom,
             tile_size,
         ))
@@ -180,6 +187,11 @@ impl TileMatrixSet {
     ///
     /// The `srs_id` is 3857, which must be registered with
     /// [`Gpkg::register_srs`] before the tile pyramid is created.
+    ///
+    /// The bounding box is the whole world. If the tiles cover only a part of
+    /// it, record that area with [`GpkgTilePyramid::set_extent`] (for MBTiles,
+    /// the `bounds` metadata converted to EPSG:3857). Otherwise GDAL treats
+    /// the raster as covering the world.
     ///
     /// Tile rows are counted from the top, as in XYZ tiles. MBTiles counts
     /// them from the bottom, so the tile at `tile_row` of zoom level `z` in an
@@ -203,14 +215,14 @@ impl TileMatrixSet {
     /// ```
     ///
     /// [`Gpkg::register_srs`]: crate::Gpkg::register_srs
+    /// [`GpkgTilePyramid::set_extent`]: crate::GpkgTilePyramid::set_extent
     pub fn web_mercator(
         zoom_levels: RangeInclusive<u32>,
         tile_size: u32,
     ) -> crate::error::Result<Self> {
-        // Half of the equator's length on the sphere that EPSG:3857 uses
-        // (pi * 6378137 m): the world spans this far from the origin in all
-        // four directions.
-        const HALF_WORLD: f64 = 20037508.342789244;
+        // Half of the equator's length on the sphere that EPSG:3857 uses:
+        // the world spans this far from the origin in all four directions.
+        const HALF_WORLD: f64 = std::f64::consts::PI * 6_378_137.0;
 
         let invalid = |reason: String| GpkgError::InvalidTileMatrixSet { reason };
         if tile_size == 0 {
@@ -233,8 +245,11 @@ impl TileMatrixSet {
     }
 
     // A tile matrix set whose zoom level `z` has `2^z` by `2^z` square tiles,
-    // covering an area of `size` (width and height in the units of the spatial
-    // reference system) from its upper-left corner.
+    // covering `width` by `height` (in the units of the spatial reference
+    // system) from the upper-left corner `(min_x, max_y)`.
+    //
+    // The callers make sure that `tile_size` is not 0 and that no zoom level
+    // is greater than 31.
     fn doubling(
         srs_id: i32,
         (min_x, max_y): (f64, f64),
