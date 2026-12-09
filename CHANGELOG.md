@@ -12,6 +12,7 @@
   - New `GpkgError` variants: `NotATilePyramid`, `NotATable`, `InvalidTileMatrixSet`, `UnsupportedTileFormat`, `TileOutOfRange`, `TileSizeMismatch`, `InvalidExtent`.
   - `GpkgTilePyramid::table_name()` returns the name of the tile pyramid's table.
   - `delete_tile_pyramid()` does not delete a tile pyramid defined as an SQL view; it returns `NotATable` and leaves the GeoPackage unchanged.
+  - `TileMatrixSet::for_raster()` builds the tile matrix set of a raster from its extent, its size in pixels, and the tile size, laid out the way GDAL does. `TileMatrixSet::web_mercator()` builds the tile matrix set of web map tiles (XYZ tiles, MBTiles).
   - `put_tile()` rejects an image whose size in pixels differs from the tile size of the zoom level. The size is read from the image header; the image is not decoded.
   - The `gpkg_webp` extension is declared when a WebP tile is stored, and the `gpkg_zoom_other` extension when zoom levels differ by a factor other than 2.
 
