@@ -367,27 +367,16 @@ macro_rules! params {
     };
 }
 
-#[inline]
-fn value_to_sql_output(value: &Value) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-    use rusqlite::types::{ToSqlOutput, ValueRef};
-
-    let output = match value {
-        Value::Null => ToSqlOutput::Borrowed(ValueRef::Null),
-        Value::Integer(v) => ToSqlOutput::Borrowed(ValueRef::Integer(*v)),
-        Value::Real(v) => ToSqlOutput::Borrowed(ValueRef::Real(*v)),
-        Value::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
-        Value::Blob(items) | Value::Geometry(items) => {
-            ToSqlOutput::Borrowed(ValueRef::Blob(items.as_slice()))
-        }
-    };
-
-    Ok(output)
-}
-
 impl rusqlite::ToSql for Value {
     #[inline]
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        value_to_sql_output(self)
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+        match self {
+            Value::Null => a.assign_null(),
+            Value::Integer(v) => a.assign_int(*v),
+            Value::Real(v) => a.assign_real(*v),
+            Value::Text(s) => a.assign_transient_text(s),
+            Value::Blob(items) | Value::Geometry(items) => a.assign_transient_blob(items),
+        }
     }
 }
 
@@ -661,10 +650,10 @@ enum SqlParam<'a> {
 
 impl<'a> rusqlite::ToSql for SqlParam<'a> {
     #[inline]
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
         match self {
-            SqlParam::Owned(value) => value.to_sql(),
-            SqlParam::Borrowed(value) => value.to_sql(),
+            SqlParam::Owned(value) => value.to_sql(a),
+            SqlParam::Borrowed(value) => value.to_sql(a),
         }
     }
 }
