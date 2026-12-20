@@ -4,7 +4,7 @@
 //!
 //! - **Feature layers** ([`GpkgLayer`] / [`GpkgFeature`]): tables with a geometry column and spatial index.
 //! - **Attribute tables** ([`GpkgAttributeTable`] / [`GpkgAttributeRow`]): non-spatial tables with no geometry column.
-//! - **Tile pyramids** ([`GpkgTilePyramid`]): tables of image tiles at one or more zoom levels.
+//! - **Tile pyramids** ([`GpkgTilePyramid`] / [`GpkgTile`]): tables of image tiles at one or more zoom levels.
 //!
 //! [`Gpkg`] is the connection entry point for all of them.
 
@@ -14,6 +14,7 @@ mod batch_iterator;
 mod feature;
 mod gpkg;
 mod layer;
+mod tile;
 mod tile_pyramid;
 
 pub use attribute_row::GpkgAttributeRow;
@@ -22,6 +23,7 @@ pub use batch_iterator::GpkgFeatureBatchIterator;
 pub use feature::GpkgFeature;
 pub use gpkg::Gpkg;
 pub use layer::GpkgLayer;
+pub use tile::GpkgTile;
 pub use tile_pyramid::GpkgTilePyramid;
 
 #[cfg(feature = "arrow")]

@@ -1,3 +1,4 @@
+use super::tile::GpkgTile;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     EXTENSION_WEBP, SQL_SELECT_GPKG_CONTENTS_EXTENT, SQL_UPDATE_GPKG_CONTENTS_EXTENT,
@@ -201,16 +202,18 @@ impl GpkgTilePyramid {
         Ok(())
     }
 
-    /// Return the encoded image of a tile, or `None` if the tile is absent.
+    /// Return a tile with its encoded image bytes, or `None` if the tile is
+    /// absent.
     ///
     /// Example:
     /// ```no_run
-    /// use rusqlite_gpkg::{Gpkg, TileFormat};
+    /// use rusqlite_gpkg::Gpkg;
     ///
     /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
     /// let pyramid = gpkg.get_tile_pyramid("imagery")?;
-    /// if let Some(data) = pyramid.tile(0, 0, 0)? {
-    ///     let _format = TileFormat::detect(&data);
+    /// if let Some(tile) = pyramid.tile(0, 0, 0)? {
+    ///     let _format = tile.format();
+    ///     let _bytes: &[u8] = tile.data();
     /// }
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
@@ -219,7 +222,7 @@ impl GpkgTilePyramid {
         zoom_level: u32,
         tile_column: u32,
         tile_row: u32,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<GpkgTile>> {
         let mut stmt = self
             .conn
             .prepare_cached(&sql_select_tile(&self.table_name))?;
@@ -229,7 +232,7 @@ impl GpkgTilePyramid {
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?;
-        Ok(data)
+        Ok(data.map(|data| GpkgTile { data }))
     }
 
     /// Store the encoded image of a tile, replacing the tile if it exists.
@@ -365,6 +368,116 @@ impl GpkgTilePyramid {
         if self.is_read_only {
             return Err(GpkgError::ReadOnly);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Gpkg, Result, TileFormat, TileMatrix, TileMatrixSet};
+
+    // Minimal valid PNG header with width x height in the IHDR chunk.
+    fn fake_png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        bytes
+    }
+
+    // Minimal valid JPEG header with SOF0 frame dimensions.
+    fn fake_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+        bytes
+    }
+
+    // Minimal valid extended WebP (VP8X) header with width x height.
+    fn fake_webp(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&22u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8X");
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 0]); // flags
+        let w = (width - 1).to_le_bytes();
+        let h = (height - 1).to_le_bytes();
+        bytes.extend_from_slice(&w[..3]);
+        bytes.extend_from_slice(&h[..3]);
+        bytes
+    }
+
+    fn sample_matrix_set() -> TileMatrixSet {
+        TileMatrixSet {
+            srs_id: 4326,
+            min_x: 139.0,
+            min_y: 35.0,
+            max_x: 140.0,
+            max_y: 36.0,
+            matrices: vec![TileMatrix {
+                zoom_level: 0,
+                matrix_width: 2,
+                matrix_height: 2,
+                tile_width: 256,
+                tile_height: 256,
+                pixel_x_size: 1.0 / 512.0,
+                pixel_y_size: 1.0 / 512.0,
+            }],
+        }
+    }
+
+    #[test]
+    fn tile_returns_metadata_and_bytes() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid("imagery", &sample_matrix_set())?;
+
+        let png = fake_png(256, 256);
+        pyramid.put_tile(0, 1, 0, &png)?;
+
+        let tile = pyramid.tile(0, 1, 0)?.expect("tile should exist");
+        assert_eq!(tile.format(), Some(TileFormat::Png));
+        assert_eq!(tile.mime_type(), Some("image/png"));
+        assert_eq!(tile.dimensions(), Some((256, 256)));
+        assert_eq!(tile.data(), png.as_slice());
+        assert_eq!(tile.as_ref(), png.as_slice());
+
+        let debug = format!("{tile:?}");
+        assert!(debug.contains("data_len"));
+
+        let cloned = tile.clone();
+        assert_eq!(tile, cloned);
+        assert_eq!(tile.into_bytes(), png);
+        assert_eq!(Vec::from(cloned), png);
+
+        assert_eq!(pyramid.tile(0, 0, 1)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn put_tile_updates_existing_tile() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid("imagery", &sample_matrix_set())?;
+
+        let jpeg = fake_jpeg(256, 256);
+        pyramid.put_tile(0, 0, 0, &jpeg)?;
+        let first = pyramid.tile(0, 0, 0)?.expect("first tile");
+        assert_eq!(first.format(), Some(TileFormat::Jpeg));
+        assert_eq!(first.mime_type(), Some("image/jpeg"));
+        assert_eq!(first.dimensions(), Some((256, 256)));
+
+        let webp = fake_webp(256, 256);
+        pyramid.put_tile(0, 0, 0, &webp)?;
+        let updated = pyramid.tile(0, 0, 0)?.expect("updated tile");
+        assert_eq!(updated.format(), Some(TileFormat::Webp));
+        assert_eq!(updated.mime_type(), Some("image/x-webp"));
+        assert_eq!(updated.dimensions(), Some((256, 256)));
+        assert_eq!(updated.data(), webp.as_slice());
         Ok(())
     }
 }

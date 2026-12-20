@@ -7,7 +7,7 @@
 
 - Support tile pyramids, i.e. raster data stored as image tiles (`data_type = 'tiles'` in `gpkg_contents`, GeoPackage spec Section 2.2).
   Tiles are read and written as encoded images (PNG, JPEG, or WebP); decoding and encoding them is up to the caller (#23).
-  - New types: `GpkgTilePyramid`, `TileMatrixSet`, `TileMatrix`, `TileFormat`.
+  - New types: `GpkgTilePyramid`, `GpkgTile`, `TileMatrixSet`, `TileMatrix`, `TileFormat`.
   - New `Gpkg` methods: `create_tile_pyramid()`, `get_tile_pyramid()`, `delete_tile_pyramid()`, `list_tile_pyramids()`.
   - New `GpkgError` variants: `NotATilePyramid`, `InvalidTileMatrixSet`, `UnsupportedTileFormat`, `TileOutOfRange`, `TileSizeMismatch`, `InvalidExtent`.
   - `put_tile()` rejects an image whose size in pixels differs from the tile size of the zoom level. The size is read from the image header; the image is not decoded.

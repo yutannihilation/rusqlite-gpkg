@@ -30,6 +30,7 @@ See `web/README.md` for implementation details and design notes.
 
 **Tile pyramids** (raster data as image tiles):
 - `GpkgTilePyramid` represents a single tile pyramid (table of PNG, JPEG, or WebP tiles).
+- `GpkgTile` represents a single tile (encoded image bytes with format and dimension helpers).
 - `TileMatrixSet` and `TileMatrix` describe its extent and zoom levels.
 
 `Value` represents a single property value in feature layers and attribute tables.
@@ -311,7 +312,8 @@ let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
 let png: Vec<u8> = std::fs::read("tile_0_0.png").expect("a 256 x 256 PNG image");
 pyramid.put_tile(0, 0, 0, &png)?;
 
-assert_eq!(pyramid.tile(0, 0, 0)?, Some(png));
+let tile = pyramid.tile(0, 0, 0)?.expect("tile exists");
+assert_eq!(tile.data(), png.as_slice());
 assert_eq!(pyramid.tile(0, 1, 1)?, None);
 assert_eq!(pyramid.tile_indices(0)?, vec![(0, 0)]);
 assert_eq!(pyramid.tile_bounds(0, 0, 0), Some([139.0, 35.5, 139.5, 36.0]));
