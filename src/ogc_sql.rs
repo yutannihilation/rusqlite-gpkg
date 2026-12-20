@@ -492,7 +492,10 @@ END;\n",
         ("tile_column", "matrix_width"),
         ("tile_row", "matrix_height"),
     ] {
-        let update_event = format!("UPDATE OF {column}");
+        // Unlike the triggers in the spec, these fire on a change of
+        // zoom_level too, which can move a tile outside the smaller matrix
+        // of another zoom level without changing its column or row.
+        let update_event = format!("UPDATE OF {column}, zoom_level");
         for (event, verb) in [("INSERT", "insert"), (update_event.as_str(), "update")] {
             sql.push_str(&format!(
                 "CREATE TRIGGER {name} BEFORE {event} ON {t} FOR EACH ROW BEGIN \

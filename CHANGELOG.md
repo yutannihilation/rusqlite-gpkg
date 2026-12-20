@@ -10,6 +10,7 @@
   - New types: `GpkgTilePyramid`, `GpkgTile`, `TileMatrixSet`, `TileMatrix`, `TileFormat`.
   - New `Gpkg` methods: `create_tile_pyramid()`, `get_tile_pyramid()`, `delete_tile_pyramid()`, `list_tile_pyramids()`.
   - New `GpkgError` variants: `NotATilePyramid`, `InvalidTileMatrixSet`, `UnsupportedTileFormat`, `TileOutOfRange`, `TileSizeMismatch`, `InvalidExtent`.
+  - `GpkgTilePyramid::table_name()` returns the name of the tile pyramid's table.
   - `put_tile()` rejects an image whose size in pixels differs from the tile size of the zoom level. The size is read from the image header; the image is not decoded.
   - The `gpkg_webp` extension is declared when a WebP tile is stored, and the `gpkg_zoom_other` extension when zoom levels differ by a factor other than 2.
 

@@ -148,11 +148,19 @@ pub(super) fn has_other_zoom_intervals(matrices: &[TileMatrix]) -> bool {
 pub struct GpkgTilePyramid {
     pub(super) conn: Rc<rusqlite::Connection>,
     pub(super) is_read_only: bool,
-    pub table_name: String,
+    // Not public: the tile matrix set below was read for this table, so
+    // pointing the handle at another table would check tiles against the
+    // wrong zoom levels.
+    pub(super) table_name: String,
     pub(super) tile_matrix_set: TileMatrixSet,
 }
 
 impl GpkgTilePyramid {
+    /// The name of the table that holds the tiles.
+    pub fn table_name(&self) -> &str {
+        &self.table_name
+    }
+
     /// The tiling structure of this tile pyramid.
     pub fn tile_matrix_set(&self) -> &TileMatrixSet {
         &self.tile_matrix_set
@@ -374,7 +382,505 @@ impl GpkgTilePyramid {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Gpkg, Result, TileFormat, TileMatrix, TileMatrixSet};
+    use super::GpkgTile;
+    use crate::Gpkg;
+    use crate::error::GpkgError;
+    use crate::types::{TileFormat, TileMatrix, TileMatrixSet};
+
+    const TABLE: &str = "tiles";
+
+    // A 4 x 4 square in EPSG:4326: one 4 x 4 pixel tile at zoom level 0, and
+    // 2 x 2 tiles of the same pixel size at zoom level 1.
+    fn tile_matrix_set() -> TileMatrixSet {
+        TileMatrixSet {
+            srs_id: 4326,
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 4.0,
+            max_y: 4.0,
+            matrices: vec![
+                // In reverse order, to check that they are sorted.
+                matrix(1, 2, 0.5),
+                matrix(0, 1, 1.0),
+            ],
+        }
+    }
+
+    fn matrix(zoom_level: u32, matrix_size: u32, pixel_size: f64) -> TileMatrix {
+        TileMatrix {
+            zoom_level,
+            matrix_width: matrix_size,
+            matrix_height: matrix_size,
+            tile_width: 4,
+            tile_height: 4,
+            pixel_x_size: pixel_size,
+            pixel_y_size: pixel_size,
+        }
+    }
+
+    // Only the headers that `put_tile()` reads. `fill` makes the data differ
+    // between tiles of the same size.
+    fn png(width: u32, height: u32, fill: u8) -> Vec<u8> {
+        let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&[8, 6, 0, 0, 0, fill]);
+        data
+    }
+
+    fn jpeg(width: u16, height: u16) -> Vec<u8> {
+        // Start of image, then a baseline frame header (SOF0).
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        data.extend_from_slice(&height.to_be_bytes());
+        data.extend_from_slice(&width.to_be_bytes());
+        data.push(0x03);
+        data
+    }
+
+    // A lossless WebP header.
+    fn webp(width: u32, height: u32, fill: u8) -> Vec<u8> {
+        let mut data = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0".to_vec();
+        data.push(0x2F);
+        data.extend_from_slice(&((width - 1) | ((height - 1) << 14)).to_le_bytes());
+        data.push(fill);
+        data
+    }
+
+    fn count(gpkg: &Gpkg, sql: &str) -> i64 {
+        gpkg.conn
+            .query_row(sql, [], |row| row.get(0))
+            .expect("count query")
+    }
+
+    fn extension_count(gpkg: &Gpkg, extension_name: &str) -> i64 {
+        count(
+            gpkg,
+            &format!(
+                "SELECT COUNT(*) FROM gpkg_extensions \
+                 WHERE table_name = '{TABLE}' AND column_name = 'tile_data' AND extension_name = '{extension_name}'"
+            ),
+        )
+    }
+
+    fn schema_and_contents(gpkg: &Gpkg) -> (Vec<(String, String)>, i64) {
+        let mut stmt = gpkg
+            .conn
+            .prepare("SELECT type, name FROM sqlite_master ORDER BY type, name")
+            .expect("prepare");
+        let schema = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()
+            .expect("collect");
+        (schema, count(gpkg, "SELECT COUNT(*) FROM gpkg_contents"))
+    }
+
+    #[test]
+    fn creates_lists_gets_and_deletes_tile_pyramid() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        assert!(gpkg.list_tile_pyramids()?.is_empty());
+
+        let created = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+        assert_eq!(created.table_name(), TABLE);
+        let zoom_levels: Vec<u32> = created
+            .tile_matrix_set()
+            .matrices
+            .iter()
+            .map(|m| m.zoom_level)
+            .collect();
+        assert_eq!(zoom_levels, vec![0, 1]);
+
+        assert_eq!(gpkg.list_tile_pyramids()?, vec![TABLE.to_string()]);
+
+        let loaded = gpkg.get_tile_pyramid(TABLE)?;
+        assert_eq!(loaded.table_name(), TABLE);
+        assert_eq!(loaded.tile_matrix_set(), created.tile_matrix_set());
+
+        loaded.put_tile(0, 0, 0, &webp(4, 4, 0))?;
+        gpkg.delete_tile_pyramid(TABLE)?;
+
+        assert!(gpkg.list_tile_pyramids()?.is_empty());
+        assert!(matches!(
+            gpkg.get_tile_pyramid(TABLE),
+            Err(GpkgError::Sql(rusqlite::Error::QueryReturnedNoRows))
+        ));
+        assert_eq!(
+            count(
+                &gpkg,
+                &format!("SELECT COUNT(*) FROM sqlite_master WHERE tbl_name = '{TABLE}'")
+            ),
+            0
+        );
+        for metadata_table in [
+            "gpkg_contents",
+            "gpkg_tile_matrix_set",
+            "gpkg_tile_matrix",
+            "gpkg_extensions",
+        ] {
+            assert_eq!(
+                count(
+                    &gpkg,
+                    &format!("SELECT COUNT(*) FROM {metadata_table} WHERE table_name = '{TABLE}'")
+                ),
+                0,
+                "{metadata_table}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn writes_reads_replaces_and_deletes_tiles() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+
+        let first = png(4, 4, 1);
+        let jpeg_tile = jpeg(4, 4);
+        pyramid.put_tile(1, 1, 0, &first)?;
+        pyramid.put_tile(1, 0, 1, &jpeg_tile)?;
+        assert_eq!(
+            pyramid.tile(1, 1, 0)?.map(GpkgTile::into_bytes),
+            Some(first)
+        );
+        assert_eq!(
+            pyramid.tile(1, 0, 1)?.map(GpkgTile::into_bytes),
+            Some(jpeg_tile)
+        );
+        assert_eq!(pyramid.tile(1, 0, 0)?, None);
+        assert_eq!(pyramid.tile_indices(1)?, vec![(1, 0), (0, 1)]);
+        assert!(pyramid.tile_indices(0)?.is_empty());
+
+        let replacement = png(4, 4, 2);
+        pyramid.put_tile(1, 1, 0, &replacement)?;
+        assert_eq!(
+            pyramid.tile(1, 1, 0)?.map(GpkgTile::into_bytes),
+            Some(replacement)
+        );
+        assert_eq!(pyramid.tile_indices(1)?, vec![(1, 0), (0, 1)]);
+
+        assert!(pyramid.delete_tile(1, 1, 0)?);
+        assert!(!pyramid.delete_tile(1, 1, 0)?);
+        assert_eq!(pyramid.tile(1, 1, 0)?, None);
+        assert_eq!(pyramid.tile_indices(1)?, vec![(0, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_tile_keeps_its_id() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+        let id_sql = format!(
+            "SELECT id FROM {TABLE} WHERE zoom_level = 1 AND tile_column = 1 AND tile_row = 1"
+        );
+
+        pyramid.put_tile(1, 0, 0, &png(4, 4, 0))?;
+        pyramid.put_tile(1, 1, 1, &png(4, 4, 1))?;
+        let id = count(&gpkg, &id_sql);
+
+        pyramid.put_tile(1, 1, 1, &png(4, 4, 2))?;
+        assert_eq!(count(&gpkg, &id_sql), id);
+        assert_eq!(count(&gpkg, &format!("SELECT COUNT(*) FROM {TABLE}")), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_out_of_range_tiles_and_undeclared_zoom_levels() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+        let data = png(4, 4, 0);
+
+        for (zoom_level, tile_column, tile_row) in
+            [(0, 1, 0), (0, 0, 1), (1, 2, 0), (1, 0, 2), (2, 0, 0)]
+        {
+            let err = pyramid
+                .put_tile(zoom_level, tile_column, tile_row, &data)
+                .expect_err("out of range");
+            assert!(
+                matches!(
+                    err,
+                    GpkgError::TileOutOfRange { zoom_level: z, tile_column: c, tile_row: r }
+                        if (z, c, r) == (zoom_level, tile_column, tile_row)
+                ),
+                "{err:?}"
+            );
+        }
+        assert_eq!(count(&gpkg, &format!("SELECT COUNT(*) FROM {TABLE}")), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_formats_and_mismatched_sizes() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+
+        let tiff = b"II*\0\x08\0\0\0".to_vec();
+        assert!(matches!(
+            pyramid.put_tile(1, 0, 0, &tiff),
+            Err(GpkgError::UnsupportedTileFormat {
+                format: Some(TileFormat::Tiff)
+            })
+        ));
+        assert!(matches!(
+            pyramid.put_tile(1, 0, 0, b"GIF89a\x04\0\x04\0"),
+            Err(GpkgError::UnsupportedTileFormat { format: None })
+        ));
+
+        for (data, actual) in [
+            (png(8, 4, 0), Some((8, 4))),
+            (jpeg(4, 3), Some((4, 3))),
+            (webp(2, 2, 0), Some((2, 2))),
+            // The header is cut short, so the size cannot be read.
+            (png(4, 4, 0)[..16].to_vec(), None),
+        ] {
+            let err = pyramid.put_tile(1, 0, 0, &data).expect_err("size mismatch");
+            assert!(
+                matches!(
+                    err,
+                    GpkgError::TileSizeMismatch { zoom_level: 1, expected: (4, 4), actual: a }
+                        if a == actual
+                ),
+                "{err:?}"
+            );
+        }
+
+        assert_eq!(count(&gpkg, &format!("SELECT COUNT(*) FROM {TABLE}")), 0);
+        assert_eq!(extension_count(&gpkg, "gpkg_webp"), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn registers_webp_extension_once() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+
+        pyramid.put_tile(0, 0, 0, &png(4, 4, 0))?;
+        assert_eq!(extension_count(&gpkg, "gpkg_webp"), 0);
+
+        pyramid.put_tile(1, 0, 0, &webp(4, 4, 0))?;
+        pyramid.put_tile(1, 1, 0, &webp(4, 4, 1))?;
+        pyramid.put_tile(1, 0, 0, &webp(4, 4, 2))?;
+        assert_eq!(extension_count(&gpkg, "gpkg_webp"), 1);
+        assert_eq!(
+            pyramid.tile(1, 0, 0)?.map(GpkgTile::into_bytes),
+            Some(webp(4, 4, 2))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn registers_zoom_other_extension_only_for_other_intervals() -> Result<(), GpkgError> {
+        // A factor of 2, including 4 across a missing zoom level.
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+        assert_eq!(extension_count(&gpkg, "gpkg_zoom_other"), 0);
+
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut skipping = tile_matrix_set();
+        skipping.matrices = vec![matrix(0, 1, 1.0), matrix(2, 4, 0.25)];
+        gpkg.create_tile_pyramid(TABLE, &skipping)?;
+        assert_eq!(extension_count(&gpkg, "gpkg_zoom_other"), 0);
+
+        // A factor of 3.
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut other = tile_matrix_set();
+        other.matrices = vec![matrix(0, 1, 1.0), matrix(1, 3, 1.0 / 3.0)];
+        gpkg.create_tile_pyramid(TABLE, &other)?;
+        assert_eq!(extension_count(&gpkg, "gpkg_zoom_other"), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn calculates_tile_bounds() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+
+        assert_eq!(pyramid.tile_bounds(0, 0, 0), Some([0.0, 0.0, 4.0, 4.0]));
+        assert_eq!(pyramid.tile_bounds(1, 0, 0), Some([0.0, 2.0, 2.0, 4.0]));
+        assert_eq!(pyramid.tile_bounds(1, 1, 0), Some([2.0, 2.0, 4.0, 4.0]));
+        assert_eq!(pyramid.tile_bounds(1, 0, 1), Some([0.0, 0.0, 2.0, 2.0]));
+        assert_eq!(pyramid.tile_bounds(1, 2, 0), None);
+        assert_eq!(pyramid.tile_bounds(1, 0, 2), None);
+        assert_eq!(pyramid.tile_bounds(2, 0, 0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn gets_and_sets_extent() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+        assert_eq!(pyramid.extent()?, Some([0.0, 0.0, 4.0, 4.0]));
+
+        pyramid.set_extent([0.5, 1.0, 3.5, 4.0])?;
+        assert_eq!(pyramid.extent()?, Some([0.5, 1.0, 3.5, 4.0]));
+        assert_eq!(
+            gpkg.get_tile_pyramid(TABLE)?.extent()?,
+            Some([0.5, 1.0, 3.5, 4.0])
+        );
+
+        for extent in [
+            [1.0, 0.0, 1.0, 4.0],
+            [0.0, 4.0, 4.0, 0.0],
+            [f64::NAN, 0.0, 4.0, 4.0],
+            [0.0, 0.0, f64::INFINITY, 4.0],
+        ] {
+            assert!(matches!(
+                pyramid.set_extent(extent),
+                Err(GpkgError::InvalidExtent { .. })
+            ));
+        }
+        assert_eq!(pyramid.extent()?, Some([0.5, 1.0, 3.5, 4.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_tile_matrix_sets_without_changes() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let before = schema_and_contents(&gpkg);
+
+        let valid = tile_matrix_set();
+        let cases: Vec<(&str, TileMatrixSet)> = vec![
+            (
+                "the bounding box is empty",
+                TileMatrixSet {
+                    max_x: 0.0,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "the bounding box has a non-finite value",
+                TileMatrixSet {
+                    min_y: f64::NAN,
+                    ..valid.clone()
+                },
+            ),
+            (
+                "at least one zoom level is needed",
+                TileMatrixSet {
+                    matrices: Vec::new(),
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zoom level 0 appears more than once",
+                TileMatrixSet {
+                    matrices: vec![matrix(0, 1, 1.0), matrix(0, 1, 1.0)],
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zoom level 1: matrix_width * tile_width * pixel_x_size is 6",
+                TileMatrixSet {
+                    matrices: vec![matrix(0, 1, 1.0), matrix(1, 3, 0.5)],
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zoom level 0: matrix_width, matrix_height, tile_width, and tile_height must be greater than 0",
+                TileMatrixSet {
+                    matrices: vec![TileMatrix {
+                        tile_width: 0,
+                        ..matrix(0, 1, 1.0)
+                    }],
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zoom level 0: pixel_x_size and pixel_y_size must be greater than 0",
+                TileMatrixSet {
+                    min_x: -4.0,
+                    max_x: 0.0,
+                    matrices: vec![matrix(0, 1, -1.0)],
+                    ..valid.clone()
+                },
+            ),
+            (
+                "zoom level 1 is not finer than zoom level 0",
+                TileMatrixSet {
+                    matrices: vec![
+                        matrix(0, 2, 0.5),
+                        TileMatrix {
+                            tile_width: 8,
+                            tile_height: 8,
+                            ..matrix(1, 1, 0.5)
+                        },
+                    ],
+                    ..valid.clone()
+                },
+            ),
+        ];
+
+        for (expected_reason, tile_matrix_set) in cases {
+            let err = gpkg
+                .create_tile_pyramid(TABLE, &tile_matrix_set)
+                .expect_err(expected_reason);
+            assert!(
+                matches!(&err, GpkgError::InvalidTileMatrixSet { reason } if reason.contains(expected_reason)),
+                "{expected_reason}: {err:?}"
+            );
+            assert_eq!(schema_and_contents(&gpkg), before, "{expected_reason}");
+        }
+        assert!(gpkg.list_tile_pyramids()?.is_empty());
+
+        // The name is still free.
+        gpkg.create_tile_pyramid(TABLE, &valid)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_zoom_level_update_that_moves_tile_out_of_range() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+        let data = png(4, 4, 0);
+        pyramid.put_tile(1, 1, 1, &data)?;
+
+        // (1, 1) is inside the 2 x 2 matrix of zoom level 1, but outside the
+        // 1 x 1 matrix of zoom level 0.
+        let err = gpkg
+            .conn
+            .execute(
+                &format!(
+                    "UPDATE {TABLE} SET zoom_level = 0 \
+                     WHERE zoom_level = 1 AND tile_column = 1 AND tile_row = 1"
+                ),
+                [],
+            )
+            .expect_err("the update must be rejected");
+        // Rejected by the tile_column or tile_row trigger, not by the one
+        // that checks that the zoom level exists.
+        assert!(
+            err.to_string()
+                .contains("specified for table and zoom level in gpkg_tile_matrix"),
+            "{err}"
+        );
+
+        assert_eq!(pyramid.tile(1, 1, 1)?.map(GpkgTile::into_bytes), Some(data));
+        assert!(pyramid.tile_indices(0)?.is_empty());
+        assert_eq!(pyramid.tile_indices(1)?, vec![(1, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn allows_zoom_level_update_within_range() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+        let data = png(4, 4, 0);
+        pyramid.put_tile(1, 0, 0, &data)?;
+
+        let updated = gpkg.conn.execute(
+            &format!(
+                "UPDATE {TABLE} SET zoom_level = 0 \
+                 WHERE zoom_level = 1 AND tile_column = 0 AND tile_row = 0"
+            ),
+            [],
+        )?;
+        assert_eq!(updated, 1);
+
+        assert_eq!(pyramid.tile(0, 0, 0)?.map(GpkgTile::into_bytes), Some(data));
+        assert_eq!(pyramid.tile(1, 0, 0)?, None);
+        Ok(())
+    }
 
     // Minimal valid PNG header with width x height in the IHDR chunk.
     fn fake_png(width: u32, height: u32) -> Vec<u8> {
@@ -433,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_returns_metadata_and_bytes() -> Result<()> {
+    fn tile_returns_metadata_and_bytes() -> Result<(), GpkgError> {
         let gpkg = Gpkg::open_in_memory()?;
         let pyramid = gpkg.create_tile_pyramid("imagery", &sample_matrix_set())?;
 
@@ -460,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn put_tile_updates_existing_tile() -> Result<()> {
+    fn put_tile_updates_existing_tile() -> Result<(), GpkgError> {
         let gpkg = Gpkg::open_in_memory()?;
         let pyramid = gpkg.create_tile_pyramid("imagery", &sample_matrix_set())?;
 
