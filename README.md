@@ -35,7 +35,8 @@ See `web/README.md` for implementation details and design notes.
 
 `Value` represents a single property value in feature layers and attribute tables.
 
-Apache Arrow support is available behind the `arrow` feature flag.
+Apache Arrow support is available behind the `arrow` feature flag, and tile
+image decoding/encoding is available behind the `image` feature flag.
 You can find some example codes in the bottom of this README.
 
 The library focuses on simple, explicit flows. You control how layers are created
@@ -277,9 +278,11 @@ zoom levels. It follows the GeoPackage spec Section 2.2 (`data_type = 'tiles'`
 in `gpkg_contents`).
 
 Tiles are stored and returned as encoded images (PNG, JPEG, or WebP).
-This crate does not decode or encode them yet, so you need an image library
-to get at the pixels. The Tiled Gridded Coverage Data extension (elevation
-and other measured values) is not supported yet either.
+Enable the optional `image` feature to decode and encode `image::DynamicImage`
+values directly with `GpkgTilePyramid::put_image()`,
+`GpkgTilePyramid::decode_tile()`, and `GpkgTile::decode()`. The Tiled Gridded
+Coverage Data extension (elevation and other measured values) is not supported
+yet.
 
 A `TileMatrixSet` defines the spatial reference system, the bounding box, and
 the zoom levels. A tile is addressed by `(zoom_level, tile_column, tile_row)`,

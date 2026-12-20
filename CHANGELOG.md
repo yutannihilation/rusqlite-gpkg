@@ -5,11 +5,11 @@
 
 ### Added
 
-- Support tile pyramids, i.e. raster data stored as image tiles (`data_type = 'tiles'` in `gpkg_contents`, GeoPackage spec Section 2.2).
-  Tiles are read and written as encoded images (PNG, JPEG, or WebP); decoding and encoding them is up to the caller (#23).
+- Support tile pyramids, i.e. raster data stored as image tiles (`data_type = 'tiles'` in `gpkg_contents`, GeoPackage spec Section 2.2) (#23).
   - New types: `GpkgTilePyramid`, `GpkgTile`, `TileMatrixSet`, `TileMatrix`, `TileFormat`.
   - New `Gpkg` methods: `create_tile_pyramid()`, `get_tile_pyramid()`, `delete_tile_pyramid()`, `list_tile_pyramids()`.
-  - New `GpkgError` variants: `NotATilePyramid`, `NotATable`, `InvalidTileMatrixSet`, `UnsupportedTileFormat`, `TileOutOfRange`, `TileSizeMismatch`, `InvalidExtent`.
+  - New `GpkgError` variants: `NotATilePyramid`, `NotATable`, `InvalidTileMatrixSet`, `UnsupportedTileFormat`, `TileOutOfRange`, `TileSizeMismatch`, `InvalidExtent`, and (behind the `image` feature) `Image`.
+  - Optional `image` feature for decoding and encoding tiles as `image::DynamicImage` via `GpkgTile::decode()`, `TryFrom<GpkgTile>` / `TryFrom<&GpkgTile>`, `GpkgTilePyramid::decode_tile()`, and `GpkgTilePyramid::put_image()` (#75).
   - `GpkgTilePyramid::table_name()` returns the name of the tile pyramid's table.
   - `delete_tile_pyramid()` does not delete a tile pyramid defined as an SQL view; it returns `NotATable` and leaves the GeoPackage unchanged.
   - `TileMatrixSet::for_raster()` builds the tile matrix set of a raster from its extent, its size in pixels, and the tile size, laid out the way GDAL does. `TileMatrixSet::web_mercator()` builds the tile matrix set of web map tiles (XYZ tiles, MBTiles).

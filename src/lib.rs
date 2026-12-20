@@ -20,7 +20,9 @@
 //!
 //! [`Value`] represents a single property value in feature layers and attribute tables.
 //!
-//! Apache Arrow support is available behind the `arrow` feature flag.
+//! Apache Arrow support is available behind the `arrow` feature flag, and
+//! image decoding/encoding for tile pyramids is available behind the `image`
+//! feature flag.
 //!
 //! `Gpkg` is the entry point and supports several open modes:
 //! `Gpkg::open_read_only(path)`, `Gpkg::open(path)`, and `Gpkg::open_in_memory()`.
@@ -146,9 +148,11 @@
 //! They follow the GeoPackage spec Section 2.2 (`data_type = 'tiles'` in
 //! `gpkg_contents`).
 //!
-//! Tiles are stored and returned as encoded images (PNG, JPEG, or WebP). This
-//! crate does not decode or encode them yet. The Tiled Gridded Coverage Data
-//! extension (elevation and other measured values) is not supported yet either.
+//! Tiles are stored and returned as encoded images (PNG, JPEG, or WebP). With
+//! the `image` feature enabled, `GpkgTilePyramid::put_image()`,
+//! `GpkgTilePyramid::decode_tile()`, and `GpkgTile::decode()` encode and decode
+//! `image::DynamicImage` values directly. The Tiled Gridded Coverage Data
+//! extension (elevation and other measured values) is not supported yet.
 //!
 //! A [`TileMatrixSet`] defines the spatial reference system, the bounding box,
 //! and the zoom levels. A tile is addressed by
@@ -197,6 +201,8 @@
 //! # #[cfg(not(feature = "arrow"))]
 //! fn main() {}
 //! ```
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod error;
 mod gpkg;
 mod sql_functions;

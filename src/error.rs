@@ -14,6 +14,10 @@ pub enum GpkgError {
     /// Wraps errors returned by GeoArrow APIs as strings.
     #[cfg(feature = "arrow")]
     GeoArrow(String),
+    /// Wraps errors returned by the `image` crate when decoding or encoding tiles.
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    Image(image::ImageError),
     /// A geometry type in metadata could not be mapped to a supported WKB geometry type.
     UnsupportedGeometryType(String),
     /// A column type declared in SQLite metadata is not supported by this crate.
@@ -109,7 +113,7 @@ pub enum GpkgError {
     InvalidTileMatrixSet {
         reason: String,
     },
-    /// Tile data is in a format that the tile pyramid cannot store. `format` is `None` when
+    /// Tile data is in a format that the tile pyramid does not support. `format` is `None` when
     /// the data is not in any image format this crate recognizes.
     UnsupportedTileFormat {
         format: Option<crate::types::TileFormat>,
@@ -155,6 +159,8 @@ impl fmt::Display for GpkgError {
             Self::Arrow(err) => write!(f, "{err}"),
             #[cfg(feature = "arrow")]
             Self::GeoArrow(err) => write!(f, "{err}"),
+            #[cfg(feature = "image")]
+            Self::Image(err) => write!(f, "{err}"),
             Self::UnsupportedGeometryType(ty) => write!(f, "unsupported geometry type: {ty}"),
             Self::UnsupportedColumnType {
                 column,
@@ -252,7 +258,7 @@ impl fmt::Display for GpkgError {
             Self::UnsupportedTileFormat { format } => match format {
                 Some(format) => write!(
                     f,
-                    "tile data of {} cannot be stored in this tile pyramid",
+                    "tile data of {} is not supported in this tile pyramid",
                     format.mime_type()
                 ),
                 None => write!(
@@ -308,6 +314,8 @@ impl Error for GpkgError {
             Self::Wkb(err) => Some(err),
             #[cfg(feature = "arrow")]
             Self::Arrow(err) => Some(err),
+            #[cfg(feature = "image")]
+            Self::Image(err) => Some(err),
             _ => None,
         }
     }
@@ -338,5 +346,13 @@ impl From<GpkgError> for arrow_schema::ArrowError {
 impl From<arrow_schema::ArrowError> for GpkgError {
     fn from(value: arrow_schema::ArrowError) -> Self {
         GpkgError::Arrow(value)
+    }
+}
+
+#[cfg(feature = "image")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+impl From<image::ImageError> for GpkgError {
+    fn from(err: image::ImageError) -> Self {
+        Self::Image(err)
     }
 }
