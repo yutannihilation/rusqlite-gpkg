@@ -41,6 +41,224 @@ pub struct GpkgLayerMetadata {
     pub other_columns: Vec<ColumnSpec>,
 }
 
+/// The tiling structure of a tile pyramid: its spatial reference system, the
+/// bounding box that all zoom levels share, and one [`TileMatrix`] per zoom
+/// level (`gpkg_tile_matrix_set` and `gpkg_tile_matrix` in the GeoPackage spec).
+///
+/// `(min_x, max_y)` is the upper-left corner of tile (0, 0) at every zoom
+/// level. The bounding box must be exact: at each zoom level, its width must
+/// equal `matrix_width * tile_width * pixel_x_size`, and its height must equal
+/// `matrix_height * tile_height * pixel_y_size`. It may be larger than the area
+/// that actually has tiles.
+///
+/// `Gpkg::create_tile_pyramid()` accepts a relative difference of up to 1e-3
+/// in these sizes, the same as GDAL's GeoPackage validator, and needs at least
+/// one zoom level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileMatrixSet {
+    /// The `srs_id` in `gpkg_spatial_ref_sys`. It can be negative: `-1` is the
+    /// undefined Cartesian SRS, which GDAL uses for a raster without a
+    /// coordinate reference system.
+    pub srs_id: i32,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    /// The zoom levels. `Gpkg::create_tile_pyramid()` accepts any order;
+    /// `GpkgTilePyramid::tile_matrix_set()` returns them sorted by `zoom_level`.
+    pub matrices: Vec<TileMatrix>,
+}
+
+impl TileMatrixSet {
+    /// Returns the tile matrix of the given zoom level, if the set has one.
+    pub fn matrix(&self, zoom_level: u32) -> Option<&TileMatrix> {
+        self.matrices.iter().find(|m| m.zoom_level == zoom_level)
+    }
+}
+
+/// The grid of tiles at one zoom level of a tile pyramid (a row of
+/// `gpkg_tile_matrix` in the GeoPackage spec).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileMatrix {
+    pub zoom_level: u32,
+    /// Number of tile columns.
+    pub matrix_width: u32,
+    /// Number of tile rows.
+    pub matrix_height: u32,
+    /// Tile width in pixels.
+    pub tile_width: u32,
+    /// Tile height in pixels.
+    pub tile_height: u32,
+    /// Pixel width in the units of the spatial reference system.
+    pub pixel_x_size: f64,
+    /// Pixel height in the units of the spatial reference system.
+    pub pixel_y_size: f64,
+}
+
+/// Image format of an encoded tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileFormat {
+    Png,
+    Jpeg,
+    /// Requires the `gpkg_webp` extension, which `GpkgTilePyramid::put_tile()`
+    /// declares automatically.
+    Webp,
+    /// Not allowed in a tile pyramid of `data_type = 'tiles'`. The Tiled
+    /// Gridded Coverage Data extension uses it.
+    Tiff,
+}
+
+impl TileFormat {
+    /// Detects the format from the first bytes of an encoded image. This does
+    /// not check that the rest of the data is a valid image.
+    pub fn detect(data: &[u8]) -> Option<Self> {
+        const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF];
+        const TIFF_LITTLE_ENDIAN: &[u8] = &[b'I', b'I', 0x2A, 0x00];
+        const TIFF_BIG_ENDIAN: &[u8] = &[b'M', b'M', 0x00, 0x2A];
+
+        if data.starts_with(PNG) {
+            Some(Self::Png)
+        } else if data.starts_with(JPEG) {
+            Some(Self::Jpeg)
+        } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+            Some(Self::Webp)
+        } else if data.starts_with(TIFF_LITTLE_ENDIAN) || data.starts_with(TIFF_BIG_ENDIAN) {
+            Some(Self::Tiff)
+        } else {
+            None
+        }
+    }
+
+    /// Reads the size of an encoded image in pixels, as `(width, height)`, from
+    /// its header. `data` must be in this format; the image is not decoded.
+    ///
+    /// Returns `None` if the header is cut short or malformed, and for TIFF.
+    pub(crate) fn image_size(self, data: &[u8]) -> Option<(u32, u32)> {
+        match self {
+            Self::Png => png_size(data),
+            Self::Jpeg => jpeg_size(data),
+            Self::Webp => webp_size(data),
+            Self::Tiff => None,
+        }
+    }
+
+    /// The MIME type that the GeoPackage spec uses for this format.
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/x-webp",
+            Self::Tiff => "image/tiff",
+        }
+    }
+}
+
+// The `N` bytes that start at `at`, or `None` if `data` is too short.
+fn bytes_at<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
+    data.get(at..)?.first_chunk().copied()
+}
+
+// The IHDR chunk always comes first: the signature (8 bytes), the chunk
+// length (4), "IHDR" (4), and then the width and the height.
+//
+// cf. https://www.w3.org/TR/png-3/#11IHDR
+fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    if bytes_at(data, 12)? != *b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes_at(data, 16)?);
+    let height = u32::from_be_bytes(bytes_at(data, 20)?);
+    Some((width, height))
+}
+
+// The size is in the frame header (SOFn), which follows a variable number of
+// other segments, for example Exif data or quantization tables. Each segment
+// is a marker (0xFF and a marker byte) and, for most markers, a length that
+// counts itself and the payload.
+//
+// cf. https://www.w3.org/Graphics/JPEG/itu-t81.pdf (B.1.1 and B.2.2)
+fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    let u16_at = |at: usize| Some(u16::from_be_bytes(bytes_at(data, at)?));
+
+    let mut at = 2; // after the start-of-image marker
+    loop {
+        // Bytes that belong to no segment are skipped, as libjpeg (and so
+        // GDAL) does with a warning.
+        if *data.get(at)? != 0xFF {
+            at += 1;
+            continue;
+        }
+        match *data.get(at + 1)? {
+            // A marker may be preceded by any number of fill bytes.
+            0xFF => at += 1,
+            // Not a marker (0x00), which libjpeg skips too, and the markers
+            // without a length: TEM and RSTn.
+            0x00 | 0x01 | 0xD0..=0xD7 => at += 2,
+            // A second start of image (SOI), which libjpeg refuses, or the
+            // end (EOI) or the image data (SOS) before a frame header.
+            0xD8..=0xDA => return None,
+            // SOFn. The others in this range are DHT (0xC4), JPG (0xC8), and
+            // DAC (0xCC). The payload is the sample precision (1 byte), the
+            // height, and then the width.
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                let height = u16_at(at + 5)?;
+                let width = u16_at(at + 7)?;
+                return Some((width.into(), height.into()));
+            }
+            _ => {
+                let length = usize::from(u16_at(at + 2)?);
+                if length < 2 {
+                    return None;
+                }
+                at += 2 + length;
+            }
+        }
+    }
+}
+
+// After "RIFF", the file size, and "WEBP" (12 bytes), the first chunk is one
+// of three kinds. Each starts with its name and its size (8 bytes), so its
+// payload is at byte 20.
+//
+// cf. https://developers.google.com/speed/webp/docs/riff_container
+fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
+    match &bytes_at(data, 12)? {
+        // Lossy: a frame tag (3 bytes), a start code (3 bytes), and then the
+        // width and the height in 14 bits each; the upper 2 bits are a scale.
+        // cf. https://datatracker.ietf.org/doc/html/rfc6386#section-9.1
+        b"VP8 " => {
+            if bytes_at(data, 23)? != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            let width = u16::from_le_bytes(bytes_at(data, 26)?) & 0x3FFF;
+            let height = u16::from_le_bytes(bytes_at(data, 28)?) & 0x3FFF;
+            Some((width.into(), height.into()))
+        }
+        // Lossless: a signature byte, and then the width minus 1 and the
+        // height minus 1 in 14 bits each.
+        // cf. https://developers.google.com/speed/webp/docs/webp_lossless_bitstream_specification
+        b"VP8L" => {
+            if *data.get(20)? != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes(bytes_at(data, 21)?);
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        // Extended, which a lossy image with transparency uses: flags
+        // (4 bytes), and then the width minus 1 and the height minus 1 in
+        // 3 bytes each.
+        b"VP8X" => {
+            let u24_at = |at: usize| {
+                let [b0, b1, b2] = bytes_at(data, at)?;
+                Some(u32::from_le_bytes([b0, b1, b2, 0]))
+            };
+            Some((u24_at(24)? + 1, u24_at(27)? + 1))
+        }
+        _ => None,
+    }
+}
+
 /// Owned dynamic value used for feature properties.
 ///
 /// `Value` mirrors SQLite's dynamic types and is the primary property container
