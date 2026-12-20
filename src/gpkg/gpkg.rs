@@ -9,7 +9,7 @@ use crate::ogc_sql::{
     SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
     SQL_LIST_TILE_PYRAMIDS, SQL_SELECT_DATA_TYPE, SQL_SELECT_GEOMETRY_COLUMN_META,
     SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, ensure_tile_metadata_tables,
-    execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg, register_tile_extension,
+    execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg, is_view, register_tile_extension,
     sql_create_table, sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers,
     sql_drop_table, sql_drop_tile_pyramid_table, sql_table_columns, table_exists,
 };
@@ -943,6 +943,9 @@ impl Gpkg {
     /// that refer to it in `gpkg_contents`, `gpkg_extensions`, and
     /// `gpkg_metadata_reference`.
     ///
+    /// A tile pyramid defined as an SQL view is not deleted: this returns
+    /// [`GpkgError::NotATable`] without changing the GeoPackage.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -957,6 +960,11 @@ impl Gpkg {
         }
 
         self.ensure_tile_pyramid(table_name)?;
+        if is_view(&self.conn, table_name)? {
+            return Err(GpkgError::NotATable {
+                table_name: table_name.to_string(),
+            });
+        }
 
         let tx = self.conn.unchecked_transaction()?;
 

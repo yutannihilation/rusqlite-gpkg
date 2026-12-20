@@ -532,6 +532,55 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_delete_tile_pyramid_defined_as_view() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        // A tile pyramid defined as a view (GeoPackage R153) over a table
+        // that is not registered in gpkg_contents.
+        gpkg.conn.execute_batch(&format!(
+            "CREATE TABLE tiles_data (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               zoom_level INTEGER NOT NULL,
+               tile_column INTEGER NOT NULL,
+               tile_row INTEGER NOT NULL,
+               tile_data BLOB NOT NULL
+             );
+             INSERT INTO tiles_data (zoom_level, tile_column, tile_row, tile_data)
+               VALUES (0, 0, 0, x'00');
+             CREATE VIEW {TABLE} AS SELECT * FROM tiles_data;
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+               VALUES ('{TABLE}', 'tiles', '{TABLE}', 4326);
+             INSERT INTO gpkg_tile_matrix_set (table_name, srs_id, min_x, min_y, max_x, max_y)
+               VALUES ('{TABLE}', 4326, 0, 0, 4, 4);
+             INSERT INTO gpkg_tile_matrix
+               (table_name, zoom_level, matrix_width, matrix_height, tile_width, tile_height, pixel_x_size, pixel_y_size)
+               VALUES ('{TABLE}', 0, 1, 1, 4, 4, 1.0, 1.0);"
+        ))?;
+        let before = schema_and_contents(&gpkg);
+
+        let err = gpkg
+            .delete_tile_pyramid(TABLE)
+            .expect_err("a view must not be deleted");
+        assert!(
+            matches!(&err, GpkgError::NotATable { table_name } if table_name == TABLE),
+            "{err:?}"
+        );
+
+        assert_eq!(schema_and_contents(&gpkg), before);
+        for metadata_table in ["gpkg_tile_matrix_set", "gpkg_tile_matrix"] {
+            assert_eq!(
+                count(
+                    &gpkg,
+                    &format!("SELECT COUNT(*) FROM {metadata_table} WHERE table_name = '{TABLE}'")
+                ),
+                1,
+                "{metadata_table}"
+            );
+        }
+        assert_eq!(count(&gpkg, "SELECT COUNT(*) FROM tiles_data"), 1);
+        Ok(())
+    }
+
+    #[test]
     fn writes_reads_replaces_and_deletes_tiles() -> Result<(), GpkgError> {
         let gpkg = Gpkg::open_in_memory()?;
         let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;

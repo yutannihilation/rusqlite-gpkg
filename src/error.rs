@@ -93,6 +93,11 @@ pub enum GpkgError {
     NotATilePyramid {
         table_name: String,
     },
+    /// The content is an SQL view, but the called method changes tables only (e.g.,
+    /// `delete_tile_pyramid()` on a tile pyramid defined as a view).
+    NotATable {
+        table_name: String,
+    },
     /// Table has a `data_type` in `gpkg_contents` that the called method does not support
     /// (e.g., `get_layer()` on a table of `"tiles"`), or that this crate does not support at all.
     UnsupportedDataType {
@@ -233,6 +238,12 @@ impl fmt::Display for GpkgError {
                 write!(
                     f,
                     "'{table_name}' is not a tile pyramid; use get_layer() or get_attribute_table() instead"
+                )
+            }
+            Self::NotATable { table_name } => {
+                write!(
+                    f,
+                    "'{table_name}' is a view, not a table; this method only changes tile pyramids stored as tables"
                 )
             }
             Self::InvalidTileMatrixSet { reason } => {
