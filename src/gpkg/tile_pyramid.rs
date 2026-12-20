@@ -1,4 +1,6 @@
 use super::tile::GpkgTile;
+#[cfg(feature = "image")]
+use super::tile::decode_tile_bytes;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     EXTENSION_WEBP, SQL_SELECT_GPKG_CONTENTS_EXTENT, SQL_UPDATE_GPKG_CONTENTS_EXTENT,
@@ -137,8 +139,10 @@ pub(super) fn has_other_zoom_intervals(matrices: &[TileMatrix]) -> bool {
 /// A GeoPackage tile pyramid: a table of image tiles (`data_type = 'tiles'` in
 /// `gpkg_contents`, GeoPackage spec Section 2.2).
 ///
-/// Tiles are stored and returned as encoded images (PNG, JPEG, or WebP). This
-/// type does not decode them.
+/// Tiles are stored and returned as encoded images (PNG, JPEG, or WebP). With
+/// the `image` feature enabled, `GpkgTilePyramid::decode_tile()`,
+/// `GpkgTilePyramid::put_image()`, and `GpkgTile::decode()` decode and encode
+/// `image::DynamicImage` values directly.
 ///
 /// A tile is addressed by `(zoom_level, tile_column, tile_row)`. Columns and
 /// rows are counted from the upper-left corner of the tile matrix set's
@@ -243,6 +247,51 @@ impl GpkgTilePyramid {
         Ok(data.map(|data| GpkgTile { data }))
     }
 
+    /// Read and decode a tile into an [`image::DynamicImage`], or `None` if the
+    /// tile is absent.
+    ///
+    /// Unlike calling [`GpkgTilePyramid::tile`] followed by [`GpkgTile::decode`],
+    /// this decodes directly from SQLite's row buffer without copying the
+    /// encoded bytes into an intermediate `Vec<u8>`.
+    ///
+    /// Example:
+    /// ```no_run
+    /// # #[cfg(feature = "image")]
+    /// # fn main() -> rusqlite_gpkg::Result<()> {
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let pyramid = gpkg.get_tile_pyramid("imagery")?;
+    /// if let Some(img) = pyramid.decode_tile(0, 0, 0)? {
+    ///     let _dims = (img.width(), img.height());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "image"))]
+    /// # fn main() {}
+    /// ```
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn decode_tile(
+        &self,
+        zoom_level: u32,
+        tile_column: u32,
+        tile_row: u32,
+    ) -> Result<Option<image::DynamicImage>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(&sql_select_tile(&self.table_name))?;
+        let mut rows = stmt.query(rusqlite::params![zoom_level, tile_column, tile_row])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let value = row.get_ref(0)?;
+        let data = value.as_blob().map_err(|_| {
+            rusqlite::Error::InvalidColumnType(0, "tile_data".into(), value.data_type())
+        })?;
+        decode_tile_bytes(data).map(Some)
+    }
+
     /// Store the encoded image of a tile, replacing the tile if it exists.
     ///
     /// The data must be a PNG, JPEG, or WebP image; otherwise this returns
@@ -288,6 +337,95 @@ impl GpkgTilePyramid {
             });
         }
 
+        self.write_tile(zoom_level, tile_column, tile_row, format, data)
+    }
+
+    /// Encode an [`image::DynamicImage`] in `format` and store it as a tile,
+    /// replacing the tile if it exists.
+    ///
+    /// `format` must be [`TileFormat::Png`], [`TileFormat::Jpeg`], or
+    /// [`TileFormat::Webp`]; [`TileFormat::Tiff`] returns
+    /// [`GpkgError::UnsupportedTileFormat`]. The image dimensions must match
+    /// the tile size declared by the zoom level's [`TileMatrix`]; otherwise
+    /// this returns [`GpkgError::TileSizeMismatch`]. Storing a WebP tile
+    /// declares the `gpkg_webp` extension on this table.
+    ///
+    /// Encoding delegates to [`image::DynamicImage::write_to`], which converts
+    /// the image to a color type supported by the target encoder (for example,
+    /// dropping alpha for JPEG). WebP encoding in the `image` crate is
+    /// lossless.
+    ///
+    /// Example:
+    /// ```no_run
+    /// # #[cfg(feature = "image")]
+    /// # fn main() -> rusqlite_gpkg::Result<()> {
+    /// use image::{DynamicImage, RgbImage};
+    /// use rusqlite_gpkg::{Gpkg, TileFormat, TileMatrixSet};
+    ///
+    /// let gpkg = Gpkg::open_in_memory()?;
+    /// let tms = TileMatrixSet::for_raster(4326, [0.0, 0.0, 1.0, 1.0], (256, 256), 256)?;
+    /// let pyramid = gpkg.create_tile_pyramid("imagery", &tms)?;
+    /// let img = DynamicImage::ImageRgb8(RgbImage::new(256, 256));
+    /// pyramid.put_image(0, 0, 0, &img, TileFormat::Png)?;
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(feature = "image"))]
+    /// # fn main() {}
+    /// ```
+    #[cfg(feature = "image")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
+    pub fn put_image(
+        &self,
+        zoom_level: u32,
+        tile_column: u32,
+        tile_row: u32,
+        image: &image::DynamicImage,
+        format: TileFormat,
+    ) -> Result<()> {
+        self.ensure_writable()?;
+
+        let image_format = match format {
+            TileFormat::Png => image::ImageFormat::Png,
+            TileFormat::Jpeg => image::ImageFormat::Jpeg,
+            TileFormat::Webp => image::ImageFormat::WebP,
+            TileFormat::Tiff => {
+                return Err(GpkgError::UnsupportedTileFormat {
+                    format: Some(format),
+                });
+            }
+        };
+
+        let Some(matrix) = self.matrix_containing(zoom_level, tile_column, tile_row) else {
+            return Err(GpkgError::TileOutOfRange {
+                zoom_level,
+                tile_column,
+                tile_row,
+            });
+        };
+
+        let expected = (matrix.tile_width, matrix.tile_height);
+        let actual = (image.width(), image.height());
+        if actual != expected {
+            return Err(GpkgError::TileSizeMismatch {
+                zoom_level,
+                expected,
+                actual: Some(actual),
+            });
+        }
+
+        let mut data = Vec::new();
+        image.write_to(&mut std::io::Cursor::new(&mut data), image_format)?;
+        self.write_tile(zoom_level, tile_column, tile_row, format, &data)
+    }
+
+    fn write_tile(
+        &self,
+        zoom_level: u32,
+        tile_column: u32,
+        tile_row: u32,
+        format: TileFormat,
+        data: &[u8],
+    ) -> Result<()> {
         // Update first instead of deleting and inserting, so that the id of an
         // existing tile, which other tables may refer to, is kept. This also
         // works on a table that lacks the UNIQUE constraint.
@@ -1034,5 +1172,238 @@ mod tests {
         assert_eq!(updated.dimensions(), Some((256, 256)));
         assert_eq!(updated.data(), webp.as_slice());
         Ok(())
+    }
+
+    #[cfg(feature = "image")]
+    mod image_tests {
+        use super::{TABLE, count, extension_count, tile_matrix_set};
+        use crate::Gpkg;
+        use crate::error::GpkgError;
+        use crate::types::TileFormat;
+        use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
+
+        fn sample_rgba(width: u32, height: u32) -> DynamicImage {
+            let img = RgbaImage::from_fn(width, height, |x, y| {
+                Rgba([
+                    (x * 60) as u8,
+                    (y * 60) as u8,
+                    ((x + y) * 30) as u8,
+                    if (x + y) % 2 == 0 { 255 } else { 128 },
+                ])
+            });
+            DynamicImage::ImageRgba8(img)
+        }
+
+        fn sample_rgb(width: u32, height: u32) -> DynamicImage {
+            let img = RgbImage::from_fn(width, height, |_, _| Rgb([200, 100, 50]));
+            DynamicImage::ImageRgb8(img)
+        }
+
+        #[test]
+        fn put_image_and_decode_roundtrip_png_jpeg_webp() -> Result<(), GpkgError> {
+            let gpkg = Gpkg::open_in_memory()?;
+            let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+
+            // PNG (lossless RGBA)
+            let rgba = sample_rgba(4, 4);
+            pyramid.put_image(1, 0, 0, &rgba, TileFormat::Png)?;
+            assert_eq!(extension_count(&gpkg, "gpkg_webp"), 0);
+
+            let png_tile = pyramid.tile(1, 0, 0)?.expect("png tile");
+            assert_eq!(png_tile.format(), Some(TileFormat::Png));
+            assert_eq!(png_tile.dimensions(), Some((4, 4)));
+            assert_eq!(png_tile.decode()?.to_rgba8(), rgba.to_rgba8());
+            assert_eq!(
+                DynamicImage::try_from(&png_tile)?.to_rgba8(),
+                rgba.to_rgba8()
+            );
+            assert_eq!(
+                DynamicImage::try_from(png_tile)?.to_rgba8(),
+                rgba.to_rgba8()
+            );
+            assert_eq!(
+                pyramid
+                    .decode_tile(1, 0, 0)?
+                    .expect("decoded png")
+                    .to_rgba8(),
+                rgba.to_rgba8()
+            );
+
+            // JPEG (lossy RGB)
+            let rgb = sample_rgb(4, 4);
+            pyramid.put_image(1, 1, 0, &rgb, TileFormat::Jpeg)?;
+            let jpeg_tile = pyramid.tile(1, 1, 0)?.expect("jpeg tile");
+            assert_eq!(jpeg_tile.format(), Some(TileFormat::Jpeg));
+            assert_eq!(jpeg_tile.dimensions(), Some((4, 4)));
+            let decoded_jpeg = pyramid
+                .decode_tile(1, 1, 0)?
+                .expect("decoded jpeg")
+                .to_rgb8();
+            assert_eq!(decoded_jpeg.dimensions(), (4, 4));
+            assert_eq!(jpeg_tile.decode()?.to_rgb8(), decoded_jpeg);
+            let px = decoded_jpeg.get_pixel(0, 0);
+            assert!((px[0] as i16 - 200).abs() <= 5);
+            assert!((px[1] as i16 - 100).abs() <= 5);
+            assert!((px[2] as i16 - 50).abs() <= 5);
+
+            // WebP (lossless RGBA + registers gpkg_webp)
+            pyramid.put_image(1, 0, 1, &rgba, TileFormat::Webp)?;
+            assert_eq!(extension_count(&gpkg, "gpkg_webp"), 1);
+            let webp_tile = pyramid.tile(1, 0, 1)?.expect("webp tile");
+            assert_eq!(webp_tile.format(), Some(TileFormat::Webp));
+            assert_eq!(webp_tile.dimensions(), Some((4, 4)));
+            assert_eq!(webp_tile.decode()?.to_rgba8(), rgba.to_rgba8());
+            assert_eq!(
+                pyramid
+                    .decode_tile(1, 0, 1)?
+                    .expect("decoded webp")
+                    .to_rgba8(),
+                rgba.to_rgba8()
+            );
+
+            // Replace an existing tile with put_image and verify id is preserved
+            let id_sql = format!(
+                "SELECT id FROM {TABLE} WHERE zoom_level = 1 AND tile_column = 0 AND tile_row = 0"
+            );
+            let original_id = count(&gpkg, &id_sql);
+            pyramid.put_image(1, 0, 0, &rgb, TileFormat::Webp)?;
+            assert_eq!(count(&gpkg, &id_sql), original_id);
+            assert_eq!(
+                pyramid
+                    .decode_tile(1, 0, 0)?
+                    .expect("replaced tile")
+                    .to_rgb8(),
+                rgb.to_rgb8()
+            );
+
+            // Absent tile
+            assert!(pyramid.decode_tile(1, 1, 1)?.is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn put_image_validates_format_range_size_and_read_only() -> Result<(), GpkgError> {
+            let gpkg = Gpkg::open_in_memory()?;
+            let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+
+            let valid = sample_rgb(4, 4);
+
+            // Unsupported TIFF format
+            assert!(matches!(
+                pyramid.put_image(1, 0, 0, &valid, TileFormat::Tiff),
+                Err(GpkgError::UnsupportedTileFormat {
+                    format: Some(TileFormat::Tiff)
+                })
+            ));
+
+            // Out of range
+            assert!(matches!(
+                pyramid.put_image(1, 2, 0, &valid, TileFormat::Png),
+                Err(GpkgError::TileOutOfRange {
+                    zoom_level: 1,
+                    tile_column: 2,
+                    tile_row: 0,
+                })
+            ));
+
+            // Wrong dimensions
+            let wrong_size = sample_rgb(8, 4);
+            assert!(matches!(
+                pyramid.put_image(1, 0, 0, &wrong_size, TileFormat::Png),
+                Err(GpkgError::TileSizeMismatch {
+                    zoom_level: 1,
+                    expected: (4, 4),
+                    actual: Some((8, 4)),
+                })
+            ));
+
+            assert_eq!(count(&gpkg, &format!("SELECT COUNT(*) FROM {TABLE}")), 0);
+
+            // Read-only rejection
+            let bytes = gpkg.to_bytes()?;
+            let ro = Gpkg::from_bytes(&bytes)?;
+            let mut ro_pyramid = ro.get_tile_pyramid(TABLE)?;
+            ro_pyramid.is_read_only = true;
+            assert!(matches!(
+                ro_pyramid.put_image(1, 0, 0, &valid, TileFormat::Png),
+                Err(GpkgError::ReadOnly)
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn decode_reports_corrupt_and_unsupported_tile_data() -> Result<(), GpkgError> {
+            let gpkg = Gpkg::open_in_memory()?;
+            let pyramid = gpkg.create_tile_pyramid(TABLE, &tile_matrix_set())?;
+
+            // Corrupt PNG bytes stored directly in the table
+            gpkg.conn.execute(
+                &format!(
+                    "INSERT INTO {TABLE} (zoom_level, tile_column, tile_row, tile_data) VALUES (1, 0, 0, ?1)"
+                ),
+                [b"\x89PNG\r\n\x1a\ncorrupt".as_slice()],
+            )?;
+            let corrupt = pyramid.tile(1, 0, 0)?.expect("corrupt tile");
+            assert!(matches!(corrupt.decode(), Err(GpkgError::Image(_))));
+            assert!(matches!(
+                pyramid.decode_tile(1, 0, 0),
+                Err(GpkgError::Image(_))
+            ));
+
+            // Unrecognized bytes stored directly in the table
+            gpkg.conn.execute(
+                &format!(
+                    "INSERT INTO {TABLE} (zoom_level, tile_column, tile_row, tile_data) VALUES (1, 1, 0, ?1)"
+                ),
+                [b"not an image".as_slice()],
+            )?;
+            let unknown = pyramid.tile(1, 1, 0)?.expect("unknown tile");
+            assert!(matches!(
+                unknown.decode(),
+                Err(GpkgError::UnsupportedTileFormat { format: None })
+            ));
+            assert!(matches!(
+                pyramid.decode_tile(1, 1, 0),
+                Err(GpkgError::UnsupportedTileFormat { format: None })
+            ));
+
+            // TIFF bytes stored directly in the table
+            gpkg.conn.execute(
+                &format!(
+                    "INSERT INTO {TABLE} (zoom_level, tile_column, tile_row, tile_data) VALUES (1, 0, 1, ?1)"
+                ),
+                [b"II*\0\x08\0\0\0".as_slice()],
+            )?;
+            let tiff = pyramid.tile(1, 0, 1)?.expect("tiff tile");
+            assert!(matches!(
+                tiff.decode(),
+                Err(GpkgError::UnsupportedTileFormat {
+                    format: Some(TileFormat::Tiff)
+                })
+            ));
+            assert!(matches!(
+                pyramid.decode_tile(1, 0, 1),
+                Err(GpkgError::UnsupportedTileFormat {
+                    format: Some(TileFormat::Tiff)
+                })
+            ));
+
+            // Non-BLOB value in tile_data reports actual SQLite type
+            gpkg.conn.execute(
+                &format!(
+                    "INSERT INTO {TABLE} (zoom_level, tile_column, tile_row, tile_data) VALUES (1, 1, 1, 'text')"
+                ),
+                [],
+            )?;
+            assert!(matches!(
+                pyramid.decode_tile(1, 1, 1),
+                Err(GpkgError::Sql(rusqlite::Error::InvalidColumnType(
+                    0,
+                    _,
+                    rusqlite::types::Type::Text
+                )))
+            ));
+            Ok(())
+        }
     }
 }
