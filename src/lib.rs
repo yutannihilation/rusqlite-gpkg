@@ -2,7 +2,7 @@
 //!
 //! ## Overview
 //!
-//! The crate supports two GeoPackage content types:
+//! The crate supports three GeoPackage content types:
 //!
 //! **Feature layers** (spatial data with geometry):
 //! - [`Gpkg`] -- the GeoPackage connection.
@@ -13,9 +13,16 @@
 //! - [`GpkgAttributeTable`] -- a single attribute table.
 //! - [`GpkgAttributeRow`] -- a single row (properties only, no geometry).
 //!
-//! [`Value`] represents a single property value in both cases.
+//! **Tile pyramids** (raster data as image tiles):
+//! - [`GpkgTilePyramid`] -- a single tile pyramid (table of PNG, JPEG, or WebP tiles).
+//! - [`GpkgTile`] -- a single tile (encoded image bytes with format and dimension helpers).
+//! - [`TileMatrixSet`] and [`TileMatrix`] -- its extent and zoom levels.
 //!
-//! Apache Arrow support is available behind the `arrow` feature flag.
+//! [`Value`] represents a single property value in feature layers and attribute tables.
+//!
+//! Apache Arrow support is available behind the `arrow` feature flag, and
+//! image decoding/encoding for tile pyramids is available behind the `image`
+//! feature flag.
 //!
 //! `Gpkg` is the entry point and supports several open modes:
 //! `Gpkg::open_read_only(path)`, `Gpkg::open(path)`, and `Gpkg::open_in_memory()`.
@@ -58,6 +65,7 @@
 //!
 //! - `list_layers()` / `get_layer(name)` / `create_layer(...)` for feature layers.
 //! - `list_attribute_tables()` / `get_attribute_table(name)` / `create_attribute_table(...)` for attribute tables.
+//! - `list_tile_pyramids()` / `get_tile_pyramid(name)` / `create_tile_pyramid(...)` for tile pyramids.
 //!
 //! ```no_run
 //! use rusqlite_gpkg::Gpkg;
@@ -134,6 +142,47 @@
 //! # Ok::<(), rusqlite_gpkg::GpkgError>(())
 //! ```
 //!
+//! ## Tile pyramids
+//!
+//! Tile pyramids hold raster data as image tiles at one or more zoom levels.
+//! They follow the GeoPackage spec Section 2.2 (`data_type = 'tiles'` in
+//! `gpkg_contents`).
+//!
+//! Tiles are stored and returned as encoded images (PNG, JPEG, or WebP). With
+//! the `image` feature enabled, `GpkgTilePyramid::put_image()`,
+//! `GpkgTilePyramid::decode_tile()`, and `GpkgTile::decode()` encode and decode
+//! `image::DynamicImage` values directly. The Tiled Gridded Coverage Data
+//! extension (elevation and other measured values) is not supported yet.
+//!
+//! A [`TileMatrixSet`] defines the spatial reference system, the bounding box,
+//! and the zoom levels. A tile is addressed by
+//! `(zoom_level, tile_column, tile_row)`, counted from the upper-left corner.
+//! Any tile may be absent. [`TileMatrixSet::for_raster`] and
+//! [`TileMatrixSet::web_mercator`] build the common layouts.
+//!
+//! ```no_run
+//! use rusqlite_gpkg::{Gpkg, TileMatrixSet};
+//! let gpkg = Gpkg::open_in_memory()?;
+//!
+//! // A 512 x 512 pixel image in EPSG:4326, split into four 256 x 256 tiles.
+//! let extent = [139.0, 35.0, 140.0, 36.0];
+//! let tile_matrix_set = TileMatrixSet::for_raster(4326, extent, (512, 512), 256)?;
+//! let pyramid = gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+//! // Record the image's own extent: the bounding box can be larger.
+//! pyramid.set_extent(extent)?;
+//!
+//! // The highest zoom level (1 here) has the image's own resolution.
+//! // Zoom level 0 is a single tile, for an overview.
+//! let png: Vec<u8> = std::fs::read("tile_0_0.png").expect("a 256 x 256 PNG image");
+//! pyramid.put_tile(1, 0, 0, &png)?;
+//!
+//! let tile = pyramid.tile(1, 0, 0)?.expect("tile exists");
+//! assert_eq!(tile.data(), png.as_slice());
+//! assert_eq!(pyramid.tile(1, 1, 1)?, None);
+//! assert_eq!(pyramid.tile_bounds(1, 0, 0), Some([139.0, 35.5, 139.5, 36.0]));
+//! # Ok::<(), rusqlite_gpkg::GpkgError>(())
+//! ```
+//!
 //! ## Arrow (feature = "arrow")
 //!
 //! The Arrow reader yields `RecordBatch`es for a layer. It borrows the `Gpkg`
@@ -152,6 +201,8 @@
 //! # #[cfg(not(feature = "arrow"))]
 //! fn main() {}
 //! ```
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod error;
 mod gpkg;
 mod sql_functions;
@@ -178,9 +229,12 @@ pub use arrow::writer::ArrowGpkgWriter;
 pub use error::{GpkgError, Result};
 pub use gpkg::{
     Gpkg, GpkgAttributeRow, GpkgAttributeTable, GpkgFeature, GpkgFeatureBatchIterator, GpkgLayer,
+    GpkgTile, GpkgTilePyramid,
 };
 pub use sql_functions::register_spatial_functions;
-pub use types::{ColumnSpec, ColumnType, GpkgLayerMetadata, Value};
+pub use types::{
+    ColumnSpec, ColumnType, GpkgLayerMetadata, TileFormat, TileMatrix, TileMatrixSet, Value,
+};
 
 // Re-export types used in public fields to keep the public API stable.
 pub use wkb::reader::{Dimension, GeometryType};

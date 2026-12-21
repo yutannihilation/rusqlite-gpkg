@@ -3,9 +3,23 @@
 <!-- next-header -->
 ## [Unreleased] (ReleaseDate)
 
+### Added
+
+- Support tile pyramids, i.e. raster data stored as image tiles (`data_type = 'tiles'` in `gpkg_contents`, GeoPackage spec Section 2.2) (#23).
+  - New types: `GpkgTilePyramid`, `GpkgTile`, `TileMatrixSet`, `TileMatrix`, `TileFormat`.
+  - New `Gpkg` methods: `create_tile_pyramid()`, `get_tile_pyramid()`, `delete_tile_pyramid()`, `list_tile_pyramids()`.
+  - New `GpkgError` variants: `NotATilePyramid`, `NotATable`, `InvalidTileMatrixSet`, `UnsupportedTileFormat`, `TileOutOfRange`, `TileSizeMismatch`, `InvalidExtent`, and (behind the `image` feature) `Image`.
+  - Optional `image` feature for decoding and encoding tiles as `image::DynamicImage` via `GpkgTile::decode()`, `TryFrom<GpkgTile>` / `TryFrom<&GpkgTile>`, `GpkgTilePyramid::decode_tile()`, and `GpkgTilePyramid::put_image()` (#75).
+  - `GpkgTilePyramid::table_name()` returns the name of the tile pyramid's table.
+  - `delete_tile_pyramid()` does not delete a tile pyramid defined as an SQL view; it returns `NotATable` and leaves the GeoPackage unchanged.
+  - `TileMatrixSet::for_raster()` builds the tile matrix set of a raster from its extent, its size in pixels, and the tile size, laid out the way GDAL does. `TileMatrixSet::web_mercator()` builds the tile matrix set of web map tiles (XYZ tiles, MBTiles).
+  - `put_tile()` rejects an image whose size in pixels differs from the tile size of the zoom level. The size is read from the image header; the image is not decoded.
+  - The `gpkg_webp` extension is declared when a WebP tile is stored, and the `gpkg_zoom_other` extension when zoom levels differ by a factor other than 2.
+
 ### Changed
 
-- Update `rusqlite` to 0.43 (and `sqlite-wasm-rs` to 0.6 on wasm targets). `GpkgError::Sql` now wraps `rusqlite::Error` of this version.
+- The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
+- Update `rusqlite` to 0.44 (and `sqlite-wasm-rs` to 0.7 on wasm targets). `GpkgError::Sql` now wraps `rusqlite::Error` of this version, and `impl rusqlite::ToSql for Value` follows the new `ToSql::to_sql(&self, Assign)` signature of rusqlite 0.44.
 - On wasm targets, `HybridVfsBuilder::register()` and `register_reusable()` now return an error when the VFS name is empty or already registered (a change in `sqlite-wasm-rs` 0.6). Previously, registering the same name again succeeded.
 
 ### Fixed

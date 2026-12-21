@@ -192,10 +192,10 @@ enum SqlParam<'a> {
 
 impl<'a> rusqlite::ToSql for SqlParam<'a> {
     #[inline]
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
         match self {
-            SqlParam::Owned(value) => value.to_sql(),
-            SqlParam::Borrowed(value) => value.to_sql(),
+            SqlParam::Owned(value) => value.to_sql(a),
+            SqlParam::Borrowed(value) => value.to_sql(a),
         }
     }
 }
