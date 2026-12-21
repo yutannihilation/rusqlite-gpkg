@@ -233,7 +233,8 @@ pub use gpkg::{
 };
 pub use sql_functions::register_spatial_functions;
 pub use types::{
-    ColumnSpec, ColumnType, GpkgLayerMetadata, TileFormat, TileMatrix, TileMatrixSet, Value,
+    AxesSpec, AxisRequirement, ColumnSpec, ColumnType, GpkgLayerMetadata, TileFormat, TileMatrix,
+    TileMatrixSet, Value,
 };
 
 // Re-export types used in public fields to keep the public API stable.

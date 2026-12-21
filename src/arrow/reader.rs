@@ -378,7 +378,7 @@ mod tests {
     use crate::Result;
     use crate::gpkg::Gpkg;
     use crate::params;
-    use crate::types::{ColumnSpec, ColumnType};
+    use crate::types::{AxesSpec, ColumnSpec, ColumnType};
     use arrow_array::{BooleanArray, Float64Array, Int64Array, StringArray};
     use arrow_schema::DataType;
     use geo_types::Point;
@@ -410,7 +410,7 @@ mod tests {
             "arrow_points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            AxesSpec::xy(),
             4326,
             &columns,
         )
@@ -501,7 +501,7 @@ mod tests {
             "arrow_dates",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            AxesSpec::xy(),
             4326,
             &columns,
         )?;
@@ -548,7 +548,7 @@ mod tests {
             "arrow_offsets",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            AxesSpec::xy(),
             4326,
             &columns,
         )?;

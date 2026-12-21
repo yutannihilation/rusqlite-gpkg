@@ -1,4 +1,5 @@
 use crate::error::GpkgError;
+use std::convert::TryFrom;
 use std::ops::RangeInclusive;
 use wkb::reader::{Dimension, GeometryType, Wkb};
 
@@ -31,13 +32,89 @@ pub struct ColumnSpec {
     pub column_type: ColumnType,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AxisRequirement {
+  Prohibited,
+  Mandatory,
+  Optional,
+}
+
+#[derive(Clone, Debug)]
+pub struct AxesSpec {
+  z: AxisRequirement,
+  m: AxisRequirement,
+}
+
+impl AxesSpec {
+  pub fn xy() -> Self {
+    Self { z: AxisRequirement::Prohibited, m: AxisRequirement::Prohibited }
+  }
+
+  pub fn xyz() -> Self {
+    Self { z: AxisRequirement::Mandatory, m: AxisRequirement::Prohibited }
+  }
+
+  pub fn xym() -> Self {
+    Self { z: AxisRequirement::Prohibited, m: AxisRequirement::Mandatory }
+  }
+
+  pub fn xyzm() -> Self {
+    Self { z: AxisRequirement::Mandatory, m: AxisRequirement::Mandatory }
+  }
+
+  pub fn from_zm(z: i8, m: i8) -> Result<Self, GpkgError> {
+    Ok(Self { z: z.try_into()?, m: m.try_into()? })
+  }
+
+  pub fn to_zm(&self) -> (i8, i8) {
+    (self.z.into(), self.m.into())
+  }
+}
+
+impl From<AxisRequirement> for i8 {
+  fn from(value: AxisRequirement) -> i8 {
+    match value {
+      AxisRequirement::Prohibited => 0,
+      AxisRequirement::Mandatory => 1,
+      AxisRequirement::Optional => 2,
+    }
+  }
+}
+
+impl TryFrom<i8> for AxisRequirement {
+  type Error = GpkgError;
+
+  fn try_from(value: i8) -> Result<AxisRequirement, Self::Error> {
+    match value {
+      0 => Ok(AxisRequirement::Prohibited),
+      1 => Ok(AxisRequirement::Mandatory),
+      2 => Ok(AxisRequirement::Optional),
+      _ => Err(GpkgError::InvalidAxisRequirement { value }),
+    }
+  }
+}
+
+impl TryFrom<AxesSpec> for Dimension {
+  type Error = GpkgError;
+
+  fn try_from(value: AxesSpec) -> Result<Dimension, Self::Error> {
+    match (value.z, value.m) {
+      (AxisRequirement::Prohibited, AxisRequirement::Prohibited) => Ok(Dimension::Xy),
+      (AxisRequirement::Mandatory, AxisRequirement::Prohibited) => Ok(Dimension::Xyz),
+      (AxisRequirement::Prohibited, AxisRequirement::Mandatory) => Ok(Dimension::Xym),
+      (AxisRequirement::Mandatory, AxisRequirement::Mandatory) => Ok(Dimension::Xyzm),
+      _ => Err(GpkgError::InvalidDimension { z: value.z.into(), m: value.m.into() })
+    }
+  }
+}
+
 /// Layer-wide metadata and property column definitions.
 #[derive(Clone, Debug)]
 pub struct GpkgLayerMetadata {
     pub primary_key_column: String,
     pub geometry_column: String,
     pub geometry_type: GeometryType,
-    pub geometry_dimension: Dimension,
+    pub geometry_axes: AxesSpec,
     pub srs_id: u32,
     pub other_columns: Vec<ColumnSpec>,
 }

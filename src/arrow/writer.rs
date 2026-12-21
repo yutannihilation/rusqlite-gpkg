@@ -95,7 +95,7 @@ impl<'a> ArrowGpkgWriter<'a> {
             // GeoPackage stores WKB, which carries its own geometry type per row.
             // Use GEOMETRY as the catch-all type.
             wkb::reader::GeometryType::GeometryCollection,
-            wkb::reader::Dimension::Xy,
+            AxesSpec::xy(),
             srs_id,
             &property_columns,
         )?;

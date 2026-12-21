@@ -91,7 +91,7 @@ mod tests {
     use crate::Result;
     use crate::Value;
     use crate::gpkg::Gpkg;
-    use crate::types::ColumnSpec;
+    use crate::types::{AxesSpec, ColumnSpec};
     use geo_types::Point;
     use wkb::reader::GeometryType;
 
@@ -102,7 +102,7 @@ mod tests {
             "batch_points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            AxesSpec::xy(),
             4326,
             &columns,
         )?;

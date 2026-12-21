@@ -48,7 +48,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "stars",
         "geom",
         wkb::reader::GeometryType::Polygon,
-        wkb::reader::Dimension::Xy,
+        AxesSpec::xy(),
         4326,
         &columns,
     )?;
