@@ -1,8 +1,12 @@
 use crate::error::GpkgError;
-use crate::types::ColumnType;
+use crate::types::{ColumnType, GeometryTypeSpec};
 
 #[inline]
-pub(crate) fn geometry_type_to_str(geometry_type: wkb::reader::GeometryType) -> &'static str {
+pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> &'static str {
+    let geometry_type = match geometry_type {
+        GeometryTypeSpec::Any => return "GEOMETRY",
+        GeometryTypeSpec::Only(geometry_type) => geometry_type,
+    };
     match geometry_type {
         wkb::reader::GeometryType::GeometryCollection => "GEOMETRYCOLLECTION",
         wkb::reader::GeometryType::Point => "POINT",
@@ -18,27 +22,30 @@ pub(crate) fn geometry_type_to_str(geometry_type: wkb::reader::GeometryType) -> 
 #[inline]
 pub(crate) fn geometry_type_from_str(
     geometry_type_str: &str,
-) -> Result<wkb::reader::GeometryType, GpkgError> {
+) -> Result<GeometryTypeSpec, GpkgError> {
     let s = geometry_type_str;
-    if s.eq_ignore_ascii_case("GEOMETRY") || s.eq_ignore_ascii_case("GEOMETRYCOLLECTION") {
-        Ok(wkb::reader::GeometryType::GeometryCollection)
+    let geometry_type = if s.eq_ignore_ascii_case("GEOMETRY") {
+        return Ok(GeometryTypeSpec::Any);
+    } else if s.eq_ignore_ascii_case("GEOMETRYCOLLECTION") {
+        wkb::reader::GeometryType::GeometryCollection
     } else if s.eq_ignore_ascii_case("POINT") {
-        Ok(wkb::reader::GeometryType::Point)
+        wkb::reader::GeometryType::Point
     } else if s.eq_ignore_ascii_case("LINESTRING") {
-        Ok(wkb::reader::GeometryType::LineString)
+        wkb::reader::GeometryType::LineString
     } else if s.eq_ignore_ascii_case("POLYGON") {
-        Ok(wkb::reader::GeometryType::Polygon)
+        wkb::reader::GeometryType::Polygon
     } else if s.eq_ignore_ascii_case("MULTIPOINT") {
-        Ok(wkb::reader::GeometryType::MultiPoint)
+        wkb::reader::GeometryType::MultiPoint
     } else if s.eq_ignore_ascii_case("MULTILINESTRING") {
-        Ok(wkb::reader::GeometryType::MultiLineString)
+        wkb::reader::GeometryType::MultiLineString
     } else if s.eq_ignore_ascii_case("MULTIPOLYGON") {
-        Ok(wkb::reader::GeometryType::MultiPolygon)
+        wkb::reader::GeometryType::MultiPolygon
     } else {
-        Err(GpkgError::UnsupportedGeometryType(
+        return Err(GpkgError::UnsupportedGeometryType(
             geometry_type_str.to_string(),
-        ))
-    }
+        ));
+    };
+    Ok(GeometryTypeSpec::Only(geometry_type))
 }
 
 #[inline]

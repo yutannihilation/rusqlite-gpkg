@@ -13,7 +13,9 @@ use crate::ogc_sql::{
     sql_drop_table, sql_drop_tile_pyramid_table, sql_table_columns, table_exists,
 };
 use crate::sql_functions::register_spatial_functions;
-use crate::types::{ColumnSpec, DimensionSpec, GpkgLayerMetadata, TileMatrix, TileMatrixSet};
+use crate::types::{
+    ColumnSpec, DimensionSpec, GeometryTypeSpec, GpkgLayerMetadata, TileMatrix, TileMatrixSet,
+};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::vfs::HybridVfsBuilder;
 use rusqlite::OpenFlags;
@@ -335,11 +337,14 @@ impl Gpkg {
     /// layer.insert(Point::new(1.0, 2.0), params!["alpha"])?;
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
+    ///
+    /// To mix geometries of different types in the layer, use
+    /// [`GeometryTypeSpec::Any`] as `geometry_type`.
     pub fn create_layer(
         &self,
         layer_name: &str,
         geometry_column: &str,
-        geometry_type: wkb::reader::GeometryType,
+        geometry_type: impl Into<GeometryTypeSpec>,
         geometry_dimension: DimensionSpec,
         srs_id: u32,
         other_column_specs: &[ColumnSpec],
@@ -363,6 +368,7 @@ impl Gpkg {
             return Err(GpkgError::MissingSpatialRefSysId { srs_id });
         }
 
+        let geometry_type = geometry_type.into();
         let geometry_type_name = geometry_type_to_str(geometry_type);
         let (z, m) = geometry_dimension.to_zm();
 
@@ -1066,7 +1072,7 @@ impl Gpkg {
         &self,
         layer_name: &str,
         geometry_column: &str,
-        geometry_type: wkb::reader::GeometryType,
+        geometry_type: GeometryTypeSpec,
         geometry_dimension: DimensionSpec,
         srs_id: u32,
     ) -> Result<GpkgLayerMetadata> {
@@ -1135,7 +1141,7 @@ impl Gpkg {
     pub(crate) fn get_geometry_column_and_srs_id(
         &self,
         layer_name: &str,
-    ) -> Result<(String, wkb::reader::GeometryType, DimensionSpec, u32)> {
+    ) -> Result<(String, GeometryTypeSpec, DimensionSpec, u32)> {
         let mut stmt = self.conn.prepare(SQL_SELECT_GEOMETRY_COLUMN_META)?;
 
         let (geometry_column, geometry_type_str, z, m, srs_id) =

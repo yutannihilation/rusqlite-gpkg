@@ -1,7 +1,7 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_feature, sql_select_features};
-use crate::types::{ColumnSpec, DimensionSpec, params_from_geom_and_properties};
+use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use rusqlite::types::Type;
 use std::collections::HashMap;
@@ -20,7 +20,7 @@ pub struct GpkgLayer {
     pub layer_name: String,
     pub geometry_column: String,
     pub primary_key_column: String,
-    pub geometry_type: wkb::reader::GeometryType,
+    pub geometry_type: GeometryTypeSpec,
     pub geometry_dimension: DimensionSpec,
     pub srs_id: u32,
     pub property_columns: Vec<ColumnSpec>,
@@ -501,7 +501,7 @@ mod tests {
 
         assert_eq!(
             geometry_type_name,
-            geometry_type_to_str(GeometryType::Point)
+            geometry_type_to_str(GeometryType::Point.into())
         );
         assert_eq!(srs_id, 4326);
         assert_eq!(z, 0);
