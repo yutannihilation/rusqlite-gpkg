@@ -9,12 +9,15 @@ import init, {
   TileReader,
 } from './pkg/rusqlite_gpkg_web.js';
 
+let ready = false;
+
 // Reads tiles from the last GeoPackage that the raster demo generated.
 let tileReader = null;
 
 async function initialize() {
   // wasm-bindgen init loads/instantiates the .wasm module.
   await init();
+  ready = true;
   // Tell main thread that the generate buttons can be enabled.
   postMessage({ type: 'ready' });
 }
@@ -96,6 +99,11 @@ const handlers = {
 };
 
 self.onmessage = async (event) => {
+  if (!ready) {
+    postMessage({ type: 'error', message: 'Worker is not ready yet.' });
+    return;
+  }
+
   try {
     await handlers[event.data.type](event.data);
   } catch (error) {

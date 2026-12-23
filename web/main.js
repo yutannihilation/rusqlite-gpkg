@@ -25,6 +25,7 @@ const controls = [pointsButton, pointCountSelect, tilesButton, maxZoomSelect];
 // worker, so only one demo runs at a time.
 let activeStatusEl = null;
 let startedAtMs = 0;
+let isInitialized = false;
 
 // The viewer shows the four tiles below this tile.
 let parentTile = { zoom: 0, column: 0, row: 0 };
@@ -43,6 +44,7 @@ function start(statusEl, text, message) {
   startedAtMs = Date.now();
   statusEl.textContent = text;
   setControlsDisabled(true);
+  updateViewer();
   worker.postMessage(message);
 }
 
@@ -50,20 +52,37 @@ function finish(text) {
   activeStatusEl.textContent = text;
   activeStatusEl = null;
   setControlsDisabled(false);
+  updateViewer();
+}
+
+function showInitError(message) {
+  for (const statusEl of [pointsStatusEl, tilesStatusEl]) {
+    statusEl.textContent = `Error: ${message}`;
+  }
 }
 
 function toGpkgUrl(bytes) {
   return URL.createObjectURL(new Blob([bytes], { type: 'application/geopackage+sqlite3' }));
 }
 
-// Load worker as module so it can import wasm-bindgen JS glue. The controls
-// are disabled in index.html until worker+wasm initialization is done.
+// Avoid user interactions until worker+wasm initialization is done. The
+// `disabled` attributes in index.html are not enough: a browser may restore the
+// enabled state from before a reload.
+setControlsDisabled(true);
+
+// Load worker as module so it can import wasm-bindgen JS glue.
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+
+// The worker script, or a module that it imports, could not be loaded.
+worker.onerror = (event) => {
+  showInitError(event.message || 'Failed to load the worker.');
+};
 
 worker.onmessage = (event) => {
   const data = event.data;
 
   if (data.type === 'ready') {
+    isInitialized = true;
     pointsStatusEl.textContent = 'Ready.';
     tilesStatusEl.textContent = 'Ready.';
     setControlsDisabled(false);
@@ -104,10 +123,12 @@ worker.onmessage = (event) => {
   }
 
   if (data.type === 'error') {
-    if (activeStatusEl) {
+    if (!isInitialized) {
+      showInitError(data.message);
+    } else if (activeStatusEl) {
       finish(`Error after ${elapsedSeconds()}s: ${data.message}`);
     } else {
-      // Initialization or reading tiles failed.
+      // Reading tiles failed.
       tilesStatusEl.textContent = `Error: ${data.message}`;
     }
   }
@@ -119,7 +140,6 @@ function requestTiles(parent) {
 
 function showTiles(parent, tiles) {
   parentTile = parent;
-  const canZoomIn = parent.zoom + 1 < maxZoom;
 
   for (const img of tilesEl.querySelectorAll('img')) URL.revokeObjectURL(img.src);
   tilesEl.replaceChildren(
@@ -130,18 +150,33 @@ function showTiles(parent, tiles) {
 
       const button = document.createElement('button');
       button.type = 'button';
-      button.disabled = !canZoomIn;
       button.append(img);
       button.addEventListener('click', () => requestTiles({ zoom, column, row }));
       return button;
     }),
   );
 
-  const { zoom, column, row } = tiles[0];
-  const hint = canZoomIn ? 'Click a tile to zoom in.' : 'This is the highest zoom level.';
-  viewerStatusEl.textContent = `Zoom level ${zoom}, columns ${column}-${column + 1}, rows ${row}-${row + 1}. ${hint}`;
-  zoomOutButton.disabled = parent.zoom === 0;
+  updateViewer();
   viewerEl.hidden = false;
+}
+
+// Enable the controls of the viewer that work now, and describe what it shows.
+function updateViewer() {
+  // The worker cannot read tiles while it generates a GeoPackage.
+  const isBusy = activeStatusEl !== null;
+  const zoom = parentTile.zoom + 1;
+  const column = parentTile.column * 2;
+  const row = parentTile.row * 2;
+  const canZoomIn = zoom < maxZoom;
+
+  for (const button of tilesEl.querySelectorAll('button')) {
+    button.disabled = isBusy || !canZoomIn;
+  }
+  zoomOutButton.disabled = isBusy || parentTile.zoom === 0;
+
+  let hint = canZoomIn ? 'Click a tile to zoom in.' : 'This is the highest zoom level.';
+  if (isBusy) hint = 'Zooming is unavailable while a GeoPackage is being generated.';
+  viewerStatusEl.textContent = `Zoom level ${zoom}, columns ${column}-${column + 1}, rows ${row}-${row + 1}. ${hint}`;
 }
 
 pointsButton.addEventListener('click', () => {
