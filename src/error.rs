@@ -25,7 +25,11 @@ pub enum GpkgError {
         column: String,
         declared_type: String,
     },
-    /// Invalid or mixed `z` / `m` dimension flags in GeoPackage metadata.
+    /// Invalid `z` / `m` dimension flag in GeoPackage metadata.
+    InvalidAxisRequirement {
+        value: i8,
+    },
+    /// A `DimensionSpec` with optional Z or M cannot be converted to a single `Dimension`.
     InvalidDimension {
         z: i8,
         m: i8,
@@ -174,8 +178,14 @@ impl fmt::Display for GpkgError {
                 f,
                 "unsupported column type for column '{column}': {declared_type}"
             ),
+            Self::InvalidAxisRequirement { value } => {
+                write!(f, "invalid axis requirement (value={value})")
+            }
             Self::InvalidDimension { z, m } => {
-                write!(f, "invalid or mixed geometry dimension (z={z}, m={m})")
+                write!(
+                    f,
+                    "geometry dimension cannot be represented as a single `Dimension` (z={z}, m={m})"
+                )
             }
             Self::InvalidPropertyCount { expected, got } => {
                 write!(f, "invalid property count: expected {expected}, got {got}")

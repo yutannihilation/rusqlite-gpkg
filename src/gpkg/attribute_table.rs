@@ -232,7 +232,7 @@ mod tests {
     use crate::Result;
     use crate::gpkg::Gpkg;
     use crate::params;
-    use crate::types::{ColumnSpec, ColumnType};
+    use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
 
     #[test]
     fn create_and_read_attribute_table() -> Result<()> {
@@ -309,7 +309,7 @@ mod tests {
             "points",
             "geom",
             wkb::reader::GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &[],
         )?;
@@ -356,7 +356,7 @@ mod tests {
             "points",
             "geom",
             wkb::reader::GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &[],
         )?;
@@ -540,7 +540,7 @@ mod tests {
             "shared_name",
             "geom",
             wkb::reader::GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &[],
         )?;
