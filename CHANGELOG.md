@@ -26,6 +26,7 @@
 
 ### Fixed
 
+- `Gpkg::get_layer()` and `Gpkg::get_attribute_table()` now return the new `GpkgError::MissingTable` when the table is registered in `gpkg_contents` but does not exist in the database (for example, a layer registered in `gpkg_contents` whose table is missing). Previously, they returned `MissingPrimaryKeyColumn`, which wrongly suggested a table without a primary key. `GpkgError` is not `#[non_exhaustive]`, so the new variant breaks exhaustive `match`es on it.
 - Layers whose Z or M values are optional (`z` or `m` is `2` in `gpkg_geometry_columns`) can now be opened. Previously, `get_layer()` failed with `InvalidDimension`. Use `Wkb::dimension()` to get the dimension of each geometry (#77).
 - A `Gpkg` created by `Gpkg::from_bytes()` can now be written to. Previously, inserting or updating features failed with `no such function: ST_IsEmpty` because the spatial SQL functions were not registered on it (#57).
 - `Gpkg::from_bytes()` now loads GeoPackages saved in WAL mode (for example, files written by GDAL or QGIS, or `to_bytes()` of such a file). Previously, it returned a `Gpkg` on which every query failed with `unable to open database file`. The loaded database uses a rollback journal instead (#57).

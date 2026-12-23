@@ -1029,9 +1029,11 @@ impl Gpkg {
         })?;
 
         let result: std::result::Result<Vec<(String, String, bool)>, _> = column_specs.collect();
+        let result = result?;
+        ensure_table_has_columns(table_name, &result)?;
         let mut primary_key_column: Option<String> = None;
         let mut other_columns = Vec::new();
-        for (name, column_type_str, is_primary_key) in result? {
+        for (name, column_type_str, is_primary_key) in result {
             let column_type = crate::conversions::column_type_from_str(&column_type_str)
                 .ok_or_else(|| GpkgError::UnsupportedColumnType {
                     column: name.clone(),
@@ -1085,8 +1087,10 @@ impl Gpkg {
         })?;
 
         let result: std::result::Result<Vec<(String, String, bool)>, _> = column_specs.collect();
+        let result = result?;
+        ensure_table_has_columns(layer_name, &result)?;
         let mut other_columns = Vec::new();
-        for (name, column_type_str, is_primary_key) in result? {
+        for (name, column_type_str, is_primary_key) in result {
             // cf. https://www.geopackage.org/spec140/index.html#_sqlite_container
             let column_type = column_type_from_str(&column_type_str).ok_or_else(|| {
                 GpkgError::UnsupportedColumnType {
@@ -1154,6 +1158,19 @@ impl Gpkg {
 
         Ok((geometry_column, geometry_type, geometry_dimension, srs_id))
     }
+}
+
+/// `pragma_table_info` returns no rows for a table that does not exist (and a table has at
+/// least one column), so an empty result means the table is missing. Without this check, a
+/// layer that is registered in the metadata but has no table would look like a table without
+/// a primary key.
+fn ensure_table_has_columns<T>(table_name: &str, columns: &[T]) -> Result<()> {
+    if columns.is_empty() {
+        return Err(GpkgError::MissingTable {
+            table_name: table_name.to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1367,6 +1384,61 @@ mod tests {
             TileMatrixSet::for_raster(4326, [139.0, 35.21875, 140.171875, 36.0], (600, 400), 256)?;
         let gpkg = Gpkg::open_in_memory()?;
         gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+        Ok(())
+    }
+
+    /// Register a layer `pts` and an attribute table `attrs` in the metadata only, without
+    /// creating their tables.
+    fn register_without_tables(gpkg: &Gpkg) -> Result<(), GpkgError> {
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326), ('attrs', 'attributes', 'attrs', NULL);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn registered_but_missing_table_is_reported_as_missing() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        register_without_tables(&gpkg)?;
+
+        let err = gpkg.get_layer("pts").expect_err("table does not exist");
+        assert!(
+            matches!(&err, GpkgError::MissingTable { table_name } if table_name == "pts"),
+            "{err:?}"
+        );
+        let err = gpkg
+            .get_attribute_table("attrs")
+            .expect_err("table does not exist");
+        assert!(
+            matches!(&err, GpkgError::MissingTable { table_name } if table_name == "attrs"),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_without_primary_key_is_not_reported_as_missing() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        register_without_tables(&gpkg)?;
+        gpkg.conn.execute_batch(
+            "CREATE TABLE pts (geom POINT, name TEXT);
+             CREATE TABLE attrs (name TEXT);",
+        )?;
+
+        let err = gpkg.get_layer("pts").expect_err("no primary key");
+        assert!(
+            matches!(&err, GpkgError::MissingPrimaryKeyColumn { layer_name } if layer_name == "pts"),
+            "{err:?}"
+        );
+        let err = gpkg
+            .get_attribute_table("attrs")
+            .expect_err("no primary key");
+        assert!(
+            matches!(&err, GpkgError::MissingPrimaryKeyColumn { layer_name } if layer_name == "attrs"),
+            "{err:?}"
+        );
         Ok(())
     }
 }
