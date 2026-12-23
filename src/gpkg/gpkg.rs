@@ -1030,9 +1030,11 @@ impl Gpkg {
         })?;
 
         let result: std::result::Result<Vec<(String, String, bool)>, _> = column_specs.collect();
+        let result = result?;
+        ensure_table_has_columns(table_name, &result)?;
         let mut primary_key_column: Option<String> = None;
         let mut other_columns = Vec::new();
-        for (name, column_type_str, is_primary_key) in result? {
+        for (name, column_type_str, is_primary_key) in result {
             let column_type = crate::conversions::column_type_from_str(&column_type_str)
                 .ok_or_else(|| GpkgError::UnsupportedColumnType {
                     column: name.clone(),
@@ -1086,8 +1088,10 @@ impl Gpkg {
         })?;
 
         let result: std::result::Result<Vec<(String, String, bool)>, _> = column_specs.collect();
+        let result = result?;
+        ensure_table_has_columns(layer_name, &result)?;
         let mut other_columns = Vec::new();
-        for (name, column_type_str, is_primary_key) in result? {
+        for (name, column_type_str, is_primary_key) in result {
             // cf. https://www.geopackage.org/spec140/index.html#_sqlite_container
             let column_type = column_type_from_str(&column_type_str).ok_or_else(|| {
                 GpkgError::UnsupportedColumnType {
@@ -1160,6 +1164,19 @@ impl Gpkg {
 
         Ok((geometry_column, geometry_type, geometry_dimension, srs_id))
     }
+}
+
+/// `pragma_table_info` returns no rows for a table that does not exist (and a table has at
+/// least one column), so an empty result means the table is missing. Without this check, a
+/// layer that is registered in the metadata but has no table would look like a table without
+/// a primary key.
+fn ensure_table_has_columns<T>(table_name: &str, columns: &[T]) -> Result<()> {
+    if columns.is_empty() {
+        return Err(GpkgError::MissingTable {
+            table_name: table_name.to_string(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

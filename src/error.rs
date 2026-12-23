@@ -72,6 +72,11 @@ pub enum GpkgError {
     MissingSpatialRefSysId {
         srs_id: u32,
     },
+    /// The table is registered in the GeoPackage metadata (e.g., `gpkg_contents`) but does not
+    /// exist in the database.
+    MissingTable {
+        table_name: String,
+    },
     /// Layer schema has multiple primary key columns, which is unsupported.
     CompositePrimaryKeyUnsupported {
         layer_name: String,
@@ -209,6 +214,10 @@ impl fmt::Display for GpkgError {
             Self::MissingSpatialRefSysId { srs_id } => {
                 write!(f, "srs_id {srs_id} not found in gpkg_spatial_ref_sys")
             }
+            Self::MissingTable { table_name } => write!(
+                f,
+                "table '{table_name}' is registered in the GeoPackage metadata but does not exist"
+            ),
             Self::CompositePrimaryKeyUnsupported { layer_name } => write!(
                 f,
                 "composite primary keys are not supported yet for layer: {layer_name}"
