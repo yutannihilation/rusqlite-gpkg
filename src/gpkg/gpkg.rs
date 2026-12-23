@@ -280,7 +280,7 @@ impl Gpkg {
             layer_name,
             &geometry_column,
             geometry_type,
-            &geometry_dimension,
+            geometry_dimension,
             srs_id,
         )?;
         let primary_key_column = column_specs.primary_key_column.clone();
@@ -1067,7 +1067,7 @@ impl Gpkg {
         layer_name: &str,
         geometry_column: &str,
         geometry_type: wkb::reader::GeometryType,
-        geometry_dimension: &DimensionSpec,
+        geometry_dimension: DimensionSpec,
         srs_id: u32,
     ) -> Result<GpkgLayerMetadata> {
         let query = sql_table_columns(layer_name);
@@ -1125,7 +1125,7 @@ impl Gpkg {
             primary_key_column,
             geometry_column,
             geometry_type,
-            geometry_dimension: geometry_dimension.clone(),
+            geometry_dimension,
             srs_id,
             other_columns,
         })

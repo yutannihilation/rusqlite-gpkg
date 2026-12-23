@@ -34,7 +34,7 @@ pub struct ColumnSpec {
 
 /// Whether the geometries of a layer have values on an axis (`z` or `m` in
 /// `gpkg_geometry_columns`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AxisRequirement {
     /// No geometry has the value (`0`).
     Prohibited,
@@ -50,7 +50,7 @@ pub enum AxisRequirement {
 /// whole layer, so Z and M can also be optional. In that case, geometries of
 /// different dimensions can be mixed in the layer; use `Wkb::dimension()` to get
 /// the dimension of each geometry.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DimensionSpec {
     z: AxisRequirement,
     m: AxisRequirement,

@@ -385,7 +385,7 @@ mod tests {
             layer_name,
             "geom",
             geometry_type,
-            geometry_dimension.clone(),
+            geometry_dimension,
             4326,
             &columns,
         )?;
