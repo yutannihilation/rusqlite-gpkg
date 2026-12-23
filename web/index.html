@@ -10,20 +10,49 @@
     <main class="container">
       <h1>rusqlite-gpkg Web Demo</h1>
       <!-- This page intentionally keeps UI minimal and moves heavy work to a Worker. -->
-      <p>Generate a GeoPackage with random points in the browser and download it.</p>
+      <p>Generate a GeoPackage in the browser and download it.</p>
       <p>
         API reference:
         <a href="https://docs.rs/rusqlite-gpkg/latest/rusqlite_gpkg/" target="_blank" rel="noopener noreferrer">docs.rs/rusqlite-gpkg</a>
       </p>
-      <!-- The selected value is sent to worker.js and forwarded into Rust/WASM. -->
-      <label for="point-count">Number of points</label>
-      <select id="point-count">
-        <option value="100">100 (tiny)</option>
-        <option value="10000">10k (typically &lt; 1 MB)</option>
-        <option value="1000000">1M (typically around 90 MB)</option>
-      </select>
-      <button id="generate" type="button">Generate a .gpkg and download</button>
-      <p id="status" aria-live="polite">Initializing worker...</p>
+
+      <section>
+        <h2>Vector: random points</h2>
+        <!-- The selected value is sent to worker.js and forwarded into Rust/WASM. -->
+        <label for="point-count">Number of points</label>
+        <select id="point-count" disabled>
+          <option value="100">100 (tiny)</option>
+          <option value="10000">10k (typically &lt; 1 MB)</option>
+          <option value="1000000">1M (typically around 90 MB)</option>
+        </select>
+        <button id="generate-points" type="button" disabled>Generate a .gpkg and download</button>
+        <p id="points-status" class="status" aria-live="polite">Initializing worker...</p>
+      </section>
+
+      <section>
+        <h2>Raster: Mandelbrot tiles</h2>
+        <p>
+          Draw the Mandelbrot set as a pyramid of PNG tiles in Web Mercator, then explore it here
+          with tiles read back from the GeoPackage.
+        </p>
+        <label for="max-zoom">Zoom levels</label>
+        <select id="max-zoom" disabled>
+          <option value="2">0 to 2 (21 tiles)</option>
+          <option value="3" selected>0 to 3 (85 tiles)</option>
+          <option value="4">0 to 4 (341 tiles)</option>
+          <option value="5">0 to 5 (1,365 tiles, slow)</option>
+        </select>
+        <button id="generate-tiles" type="button" disabled>Generate a .gpkg and explore</button>
+        <p id="tiles-status" class="status" aria-live="polite">Initializing worker...</p>
+
+        <div id="viewer" hidden>
+          <!-- Four tiles of one zoom level. Clicking one shows the four tiles below it. -->
+          <div id="tiles" class="tiles"></div>
+          <p id="viewer-status" aria-live="polite"></p>
+          <button id="zoom-out" type="button">Zoom out</button>
+          <a id="download-tiles" class="button">Download the .gpkg</a>
+        </div>
+      </section>
     </main>
 
     <script type="module" src="./main.js"></script>

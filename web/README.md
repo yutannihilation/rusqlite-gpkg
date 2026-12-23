@@ -1,6 +1,11 @@
 # Web Demo
 
-This demo creates a small GeoPackage in a Web Worker, writes it to OPFS, then downloads it.
+This demo creates GeoPackages in a Web Worker, writes them to OPFS, then downloads them.
+
+- **Vector**: random points in a feature layer.
+- **Raster**: the Mandelbrot set as a Web Mercator tile pyramid. The page reads
+  the tiles back from the finished GeoPackage, so you can zoom in and out before
+  downloading it.
 
 ## Local build
 
@@ -21,9 +26,13 @@ integrate `rusqlite-gpkg` in a browser app.
 
 Architecture used by the demo:
 
-- `web/main.js`: main-thread UI only (button/select/status + download trigger).
+- `web/main.js`: main-thread UI only (buttons/selects/status, download trigger,
+  and the tile viewer).
 - `web/worker.js`: runs heavy work off the UI thread and owns OPFS handles.
-- `web/wasm/src/lib.rs`: generates data through `rusqlite-gpkg`.
+- `web/wasm/src/lib.rs`: generates the points through `rusqlite-gpkg`.
+- `web/wasm/src/tiles.rs`: draws the tiles, stores them with
+  `GpkgTilePyramid::put_image()` (the `image` feature), and reads them back
+  (`TileReader`).
 - `web/wasm/src/io.rs`: bridges OPFS `FileSystemSyncAccessHandle` to Rust
   `Read/Write/Seek`.
 
@@ -44,3 +53,6 @@ Implementation hints for your own app:
    transfer `ArrayBuffer` out.
 3. Use small test sizes first, then scale up (100 -> 10k -> 1M) and monitor
    elapsed time in the UI.
+4. To read a GeoPackage, `Gpkg::from_bytes()` is enough if it fits in memory; no
+   OPFS handle is needed. Tiles come back as encoded images, so a `Blob` URL can
+   show them in an `<img>` without decoding them in Rust.

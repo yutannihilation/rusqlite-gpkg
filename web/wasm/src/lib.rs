@@ -1,4 +1,5 @@
 mod io;
+mod tiles;
 
 use geo_types::Point;
 use io::OpfsFile;
