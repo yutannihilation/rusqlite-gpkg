@@ -6,7 +6,7 @@ use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::wkb_to_gpkg_geometry;
-use crate::types::{ColumnSpec, ColumnType};
+use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage layer.
 ///
@@ -95,7 +95,7 @@ impl<'a> ArrowGpkgWriter<'a> {
             // GeoPackage stores WKB, which carries its own geometry type per row.
             // Use GEOMETRY as the catch-all type.
             wkb::reader::GeometryType::GeometryCollection,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             srs_id,
             &property_columns,
         )?;

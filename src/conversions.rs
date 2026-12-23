@@ -42,34 +42,6 @@ pub(crate) fn geometry_type_from_str(
 }
 
 #[inline]
-pub(crate) fn dimension_to_zm(dimension: wkb::reader::Dimension) -> (i8, i8) {
-    match dimension {
-        wkb::reader::Dimension::Xy => (0, 0),
-        wkb::reader::Dimension::Xyz => (1, 0),
-        wkb::reader::Dimension::Xym => (0, 1),
-        wkb::reader::Dimension::Xyzm => (1, 1),
-    }
-}
-
-#[inline]
-pub(crate) fn dimension_from_zm(z: i8, m: i8) -> Result<wkb::reader::Dimension, GpkgError> {
-    match (z, m) {
-        (0, 0) => Ok(wkb::reader::Dimension::Xy),
-        (1, 0) => Ok(wkb::reader::Dimension::Xyz),
-        (0, 1) => Ok(wkb::reader::Dimension::Xym),
-        (1, 1) => Ok(wkb::reader::Dimension::Xyzm),
-        // Note: the spec says z and m are
-        //
-        //   0: z/m values prohibited
-        //   1: z/m values mandatory
-        //   2: z/m values optional
-        //
-        // but I don't know how 2 can be handled, just treat as an invalid value
-        _ => Err(GpkgError::InvalidDimension { z, m }),
-    }
-}
-
-#[inline]
 pub(crate) fn column_type_to_str(column_type: ColumnType) -> &'static str {
     match column_type {
         ColumnType::Integer => "INTEGER",
