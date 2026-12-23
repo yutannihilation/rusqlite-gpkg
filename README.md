@@ -8,8 +8,9 @@ GeoPackage reader/writer built on top of [rusqlite](https://crates.io/crates/rus
 
 ## Web Demo
 
-A simple GitHub Pages demo is available with a button to generate
-and download a `.gpkg` file in the browser using a Web Worker + OPFS.
+A simple GitHub Pages demo is available that generates `.gpkg` files in the
+browser using a Web Worker + OPFS: a vector one (random points) and a raster one
+(the Mandelbrot set as a tile pyramid, which you can explore on the page).
 
 https://yutannihilation.github.io/rusqlite-gpkg/
 
