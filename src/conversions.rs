@@ -130,13 +130,13 @@ pub(crate) fn column_type_from_str(column_type_str: &str) -> Option<ColumnType> 
 
 #[cfg(test)]
 mod tests {
-  use super::{column_type_from_str};
-  use crate::types::ColumnType;
+    use super::column_type_from_str;
+    use crate::types::ColumnType;
 
-  #[test]
-  fn column_type_from_str_ignores_type_arguments() {
-    let column_type_str = "TEXT(120)";
-    let result = column_type_from_str(column_type_str);
-    assert_eq!(result, Some(ColumnType::Varchar));
-  }
+    #[test]
+    fn column_type_from_str_ignores_type_arguments() {
+        let column_type_str = "TEXT(120)";
+        let result = column_type_from_str(column_type_str);
+        assert_eq!(result, Some(ColumnType::Varchar));
+    }
 }
