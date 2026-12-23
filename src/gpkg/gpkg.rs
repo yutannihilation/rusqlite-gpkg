@@ -1392,4 +1392,59 @@ mod tests {
         gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
         Ok(())
     }
+
+    /// Register a layer `pts` and an attribute table `attrs` in the metadata only, without
+    /// creating their tables.
+    fn register_without_tables(gpkg: &Gpkg) -> Result<(), GpkgError> {
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326), ('attrs', 'attributes', 'attrs', NULL);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn registered_but_missing_table_is_reported_as_missing() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        register_without_tables(&gpkg)?;
+
+        let err = gpkg.get_layer("pts").expect_err("table does not exist");
+        assert!(
+            matches!(&err, GpkgError::MissingTable { table_name } if table_name == "pts"),
+            "{err:?}"
+        );
+        let err = gpkg
+            .get_attribute_table("attrs")
+            .expect_err("table does not exist");
+        assert!(
+            matches!(&err, GpkgError::MissingTable { table_name } if table_name == "attrs"),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_without_primary_key_is_not_reported_as_missing() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        register_without_tables(&gpkg)?;
+        gpkg.conn.execute_batch(
+            "CREATE TABLE pts (geom POINT, name TEXT);
+             CREATE TABLE attrs (name TEXT);",
+        )?;
+
+        let err = gpkg.get_layer("pts").expect_err("no primary key");
+        assert!(
+            matches!(&err, GpkgError::MissingPrimaryKeyColumn { layer_name } if layer_name == "pts"),
+            "{err:?}"
+        );
+        let err = gpkg
+            .get_attribute_table("attrs")
+            .expect_err("no primary key");
+        assert!(
+            matches!(&err, GpkgError::MissingPrimaryKeyColumn { layer_name } if layer_name == "attrs"),
+            "{err:?}"
+        );
+        Ok(())
+    }
 }
