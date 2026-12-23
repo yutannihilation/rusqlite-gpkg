@@ -140,12 +140,37 @@ impl TryFrom<DimensionSpec> for Dimension {
     }
 }
 
+/// The geometry type that a layer declares (`geometry_type_name` in
+/// `gpkg_geometry_columns`).
+///
+/// While [`GeometryType`] is the type of a single geometry, this describes the
+/// whole layer, so it can also be any type. In that case, geometries of
+/// different types can be mixed in the layer; use `Wkb::geometry_type()` to get
+/// the type of each geometry.
+///
+/// This crate does not check that the geometries of a layer have the declared
+/// type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeometryTypeSpec {
+    /// Geometries of any type (`GEOMETRY`).
+    Any,
+    /// Geometries of this type. Note that `GeometryType::GeometryCollection`
+    /// means geometry collections (`GEOMETRYCOLLECTION`), not any type.
+    Only(GeometryType),
+}
+
+impl From<GeometryType> for GeometryTypeSpec {
+    fn from(value: GeometryType) -> Self {
+        Self::Only(value)
+    }
+}
+
 /// Layer-wide metadata and property column definitions.
 #[derive(Clone, Debug)]
 pub struct GpkgLayerMetadata {
     pub primary_key_column: String,
     pub geometry_column: String,
-    pub geometry_type: GeometryType,
+    pub geometry_type: GeometryTypeSpec,
     pub geometry_dimension: DimensionSpec,
     pub srs_id: u32,
     pub other_columns: Vec<ColumnSpec>,

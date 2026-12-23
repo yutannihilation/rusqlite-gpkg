@@ -8,7 +8,7 @@ use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::wkb_to_gpkg_geometry;
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
-use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
+use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage layer.
 ///
@@ -102,8 +102,7 @@ impl<'a> ArrowGpkgWriter<'a> {
             &self.layer_name,
             &geom_field_name,
             // GeoPackage stores WKB, which carries its own geometry type per row.
-            // Use GEOMETRY as the catch-all type.
-            wkb::reader::GeometryType::GeometryCollection,
+            GeometryTypeSpec::Any,
             DimensionSpec::xy(),
             srs_id,
             &property_columns,
@@ -490,6 +489,39 @@ mod tests {
             .unwrap();
         assert_eq!(values.value(0), 10);
         assert_eq!(values.value(1), 20);
+
+        Ok(())
+    }
+
+    #[test]
+    fn write_points_declares_geometry_type_as_geometry() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+
+        let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
+        let batch = RecordBatch::try_new(schema, vec![make_wkb_array(&[(1.0, 2.0), (3.0, 4.0)])])
+            .expect("valid batch");
+
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&batch)?;
+
+        // The spec requires these two to be the same.
+        let geometry_type_name: String = gpkg.conn.query_row(
+            "SELECT geometry_type_name FROM gpkg_geometry_columns WHERE table_name = 'points'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(geometry_type_name, "GEOMETRY");
+        let column_type: String = gpkg.conn.query_row(
+            "SELECT type FROM pragma_table_info('points') WHERE name = 'geom'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(column_type, "GEOMETRY");
+
+        assert_eq!(gpkg.get_layer("points")?.features()?.len(), 2);
+
+        let mut reader = ArrowGpkgReader::new(&gpkg, "points", 100)?;
+        assert_eq!(reader.next().unwrap()?.num_rows(), 2);
 
         Ok(())
     }
