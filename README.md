@@ -8,8 +8,9 @@ GeoPackage reader/writer built on top of [rusqlite](https://crates.io/crates/rus
 
 ## Web Demo
 
-A simple GitHub Pages demo is available with a button to generate
-and download a `.gpkg` file in the browser using a Web Worker + OPFS.
+A simple GitHub Pages demo is available that generates `.gpkg` files in the
+browser using a Web Worker + OPFS: a vector one (random points) and a raster one
+(the Mandelbrot set as a tile pyramid, which you can explore on the page).
 
 https://yutannihilation.github.io/rusqlite-gpkg/
 
@@ -121,7 +122,7 @@ in chunks and limit peak memory.
 
 ```rs
 use geo_types::Point;
-use rusqlite_gpkg::{ColumnSpec, ColumnType, Gpkg, params};
+use rusqlite_gpkg::{DimensionSpec, ColumnSpec, ColumnType, Gpkg, params};
 
 let gpkg = Gpkg::new("data/new.gpkg")?;
 let columns = vec![
@@ -132,7 +133,7 @@ let layer = gpkg.create_layer(
     "points",
     "geom".to_string(),
     wkb::reader::GeometryType::Point,
-    wkb::reader::Dimension::Xy,
+    DimensionSpec::xy(),
     4326,
     &columns,
 )?;
@@ -369,7 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rs
 use geo_types::Point;
-use rusqlite_gpkg::{ColumnSpec, ColumnType, Gpkg, params};
+use rusqlite_gpkg::{DimensionSpec, ColumnSpec, ColumnType, Gpkg, params};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gpkg = Gpkg::new("data.gpkg")?;
@@ -389,7 +390,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "points",
         "geom".to_string(),
         wkb::reader::GeometryType::Point,
-        wkb::reader::Dimension::Xy,
+        DimensionSpec::xy(),
         4326,
         &columns,
     )?;

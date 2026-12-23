@@ -1,4 +1,4 @@
-use rusqlite_gpkg::{ColumnSpec, ColumnType, Gpkg, params};
+use rusqlite_gpkg::{ColumnSpec, ColumnType, DimensionSpec, Gpkg, params};
 use std::f64::consts::PI;
 use std::str::FromStr;
 use wkt::Wkt;
@@ -48,7 +48,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "stars",
         "geom",
         wkb::reader::GeometryType::Polygon,
-        wkb::reader::Dimension::Xy,
+        DimensionSpec::xy(),
         4326,
         &columns,
     )?;

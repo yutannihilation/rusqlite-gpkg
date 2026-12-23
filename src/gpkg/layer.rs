@@ -1,7 +1,7 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_features, sql_update_row};
-use crate::types::{ColumnSpec, params_from_geom_and_properties};
+use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use rusqlite::types::Type;
 use std::collections::HashMap;
@@ -20,8 +20,8 @@ pub struct GpkgLayer {
     pub layer_name: String,
     pub geometry_column: String,
     pub primary_key_column: String,
-    pub geometry_type: wkb::reader::GeometryType,
-    pub geometry_dimension: wkb::reader::Dimension,
+    pub geometry_type: GeometryTypeSpec,
+    pub geometry_dimension: DimensionSpec,
     pub srs_id: u32,
     pub property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
@@ -338,14 +338,14 @@ mod tests {
     use crate::conversions::geometry_type_to_str;
     use crate::gpkg::Gpkg;
     use crate::params;
-    use crate::types::{ColumnSpec, ColumnType};
+    use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
     use geo_traits::GeometryTrait;
     use geo_types::{
         Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
         Polygon,
     };
     use std::str::FromStr;
-    use wkb::reader::{GeometryType, Wkb};
+    use wkb::reader::{Dimension, GeometryType, Wkb};
     use wkt::Wkt;
 
     fn generated_gpkg_path() -> &'static str {
@@ -366,7 +366,7 @@ mod tests {
         gpkg: &Gpkg,
         layer_name: &str,
         geometry_type: GeometryType,
-        geometry_dimension: wkb::reader::Dimension,
+        geometry_dimension: DimensionSpec,
         geometry: G,
     ) -> Result<()> {
         let columns: Vec<ColumnSpec> = Vec::new();
@@ -397,7 +397,7 @@ mod tests {
         let feature = features.first().expect("inserted feature");
         let geom = feature.geometry()?;
         assert_eq!(geom.geometry_type(), geometry_type);
-        assert_eq!(geom.dimension(), geometry_dimension);
+        assert_eq!(geom.dimension(), geometry_dimension.try_into()?);
         assert_eq!(geom.buf(), expected_wkb.buf());
 
         Ok(())
@@ -476,7 +476,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -490,7 +490,7 @@ mod tests {
 
         assert_eq!(
             geometry_type_name,
-            geometry_type_to_str(GeometryType::Point)
+            geometry_type_to_str(GeometryType::Point.into())
         );
         assert_eq!(srs_id, 4326);
         assert_eq!(z, 0);
@@ -517,7 +517,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -576,49 +576,49 @@ mod tests {
             &gpkg,
             "rt_points",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             Point::new(1.0, 2.0),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_lines",
             GeometryType::LineString,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             line.clone(),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_polygons",
             GeometryType::Polygon,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             polygon.clone(),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_multi_points",
             GeometryType::MultiPoint,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             MultiPoint::from(vec![Point::new(1.0, 1.0), Point::new(2.0, 2.0)]),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_multi_lines",
             GeometryType::MultiLineString,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             MultiLineString::new(vec![line.clone(), line_b]),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_multi_polygons",
             GeometryType::MultiPolygon,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             MultiPolygon::new(vec![polygon.clone(), polygon_b]),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_geometry_collections",
             GeometryType::GeometryCollection,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             GeometryCollection::from(vec![
                 Geometry::Point(Point::new(-1.0, -2.0)),
                 Geometry::LineString(line),
@@ -644,23 +644,81 @@ mod tests {
             &gpkg,
             "rt_point_z",
             GeometryType::Point,
-            wkb::reader::Dimension::Xyz,
+            DimensionSpec::xyz(),
             point_z,
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_linestring_m",
             GeometryType::LineString,
-            wkb::reader::Dimension::Xym,
+            DimensionSpec::xym(),
             line_m,
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_polygon_zm",
             GeometryType::Polygon,
-            wkb::reader::Dimension::Xyzm,
+            DimensionSpec::xyzm(),
             polygon_zm,
         )?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn reads_mixed_dimensions_from_layer_with_optional_z() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns: Vec<ColumnSpec> = Vec::new();
+        gpkg.create_layer(
+            "mixed",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::from_zm(2, 0)?,
+            4326,
+            &columns,
+        )?;
+
+        // Reopen the layer so that the dimension is read from the metadata.
+        let layer = gpkg.get_layer("mixed")?;
+        assert_eq!(layer.geometry_dimension.to_zm(), (2, 0));
+
+        let point_z = Wkt::<f64>::from_str("POINT Z (1 2 3)")
+            .map_err(|err| GpkgError::UnsupportedGeometryType(err.to_string()))?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        layer.insert(point_z, params![])?;
+
+        let dimensions = layer
+            .features()?
+            .iter()
+            .map(|feature| Ok(feature.geometry()?.dimension()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(dimensions, vec![Dimension::Xy, Dimension::Xyz]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_z_flag() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns: Vec<ColumnSpec> = Vec::new();
+        let layer = gpkg.create_layer(
+            "invalid_z",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        layer.conn.execute(
+            "UPDATE gpkg_geometry_columns SET z = 3 WHERE table_name = 'invalid_z'",
+            [],
+        )?;
+
+        let result = gpkg.get_layer("invalid_z");
+        assert!(matches!(
+            result,
+            Err(GpkgError::InvalidAxisRequirement { value: 3 })
+        ));
 
         Ok(())
     }
@@ -673,7 +731,7 @@ mod tests {
             "rtree_points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -728,7 +786,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -767,7 +825,7 @@ mod tests {
             "dated_points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -816,7 +874,7 @@ mod tests {
             "blob_points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -860,7 +918,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -896,7 +954,7 @@ mod tests {
             "nullable_params",
             "geom",
             GeometryType::Point,
-            wkb::reader::Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;

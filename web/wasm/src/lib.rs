@@ -1,8 +1,9 @@
 mod io;
+mod tiles;
 
 use geo_types::Point;
 use io::OpfsFile;
-use rusqlite_gpkg::{ColumnSpec, ColumnType, Dimension, GeometryType, Gpkg, params};
+use rusqlite_gpkg::{ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg, params};
 use wasm_bindgen::prelude::*;
 
 /// Generate a demo GeoPackage and write it to an OPFS sync access handle.
@@ -32,7 +33,7 @@ pub fn generate_gpkg_to_opfs(
             "points",
             "geom",
             GeometryType::Point,
-            Dimension::Xy,
+            DimensionSpec::xy(),
             4326,
             &columns,
         )

@@ -25,7 +25,11 @@ pub enum GpkgError {
         column: String,
         declared_type: String,
     },
-    /// Invalid or mixed `z` / `m` dimension flags in GeoPackage metadata.
+    /// Invalid `z` / `m` dimension flag in GeoPackage metadata.
+    InvalidAxisRequirement {
+        value: i8,
+    },
+    /// A `DimensionSpec` with optional Z or M cannot be converted to a single `Dimension`.
     InvalidDimension {
         z: i8,
         m: i8,
@@ -71,6 +75,11 @@ pub enum GpkgError {
     /// Referenced `srs_id` does not exist in `gpkg_spatial_ref_sys`.
     MissingSpatialRefSysId {
         srs_id: u32,
+    },
+    /// The table is registered in the GeoPackage metadata (e.g., `gpkg_contents`) but does not
+    /// exist in the database.
+    MissingTable {
+        table_name: String,
     },
     /// Layer schema has multiple primary key columns, which is unsupported.
     CompositePrimaryKeyUnsupported {
@@ -169,8 +178,14 @@ impl fmt::Display for GpkgError {
                 f,
                 "unsupported column type for column '{column}': {declared_type}"
             ),
+            Self::InvalidAxisRequirement { value } => {
+                write!(f, "invalid axis requirement (value={value})")
+            }
             Self::InvalidDimension { z, m } => {
-                write!(f, "invalid or mixed geometry dimension (z={z}, m={m})")
+                write!(
+                    f,
+                    "geometry dimension cannot be represented as a single `Dimension` (z={z}, m={m})"
+                )
             }
             Self::InvalidPropertyCount { expected, got } => {
                 write!(f, "invalid property count: expected {expected}, got {got}")
@@ -209,6 +224,10 @@ impl fmt::Display for GpkgError {
             Self::MissingSpatialRefSysId { srs_id } => {
                 write!(f, "srs_id {srs_id} not found in gpkg_spatial_ref_sys")
             }
+            Self::MissingTable { table_name } => write!(
+                f,
+                "table '{table_name}' is registered in the GeoPackage metadata but does not exist"
+            ),
             Self::CompositePrimaryKeyUnsupported { layer_name } => write!(
                 f,
                 "composite primary keys are not supported yet for layer: {layer_name}"
