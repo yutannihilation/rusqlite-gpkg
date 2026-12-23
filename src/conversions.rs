@@ -85,12 +85,11 @@ pub(crate) fn column_type_to_str(column_type: ColumnType) -> &'static str {
 
 #[inline]
 pub(crate) fn column_type_from_str(column_type_str: &str) -> Option<ColumnType> {
-    let mut s = column_type_str;
-
     // Split off type arguments, if any
-    if let Some((prefix, _)) = s.split_once("(") {
-      s = prefix;
-    }
+    let s = match column_type_str.split_once('(') {
+        Some((prefix, _)) => prefix,
+        None => column_type_str,
+    };
 
     if s.eq_ignore_ascii_case("TINYINT")
         || s.eq_ignore_ascii_case("SMALLINT")
