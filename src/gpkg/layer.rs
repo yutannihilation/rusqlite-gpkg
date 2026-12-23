@@ -1,7 +1,7 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_feature, sql_select_features};
-use crate::types::{AxesSpec, ColumnSpec, params_from_geom_and_properties};
+use crate::types::{ColumnSpec, DimensionSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use rusqlite::types::Type;
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ pub struct GpkgLayer {
     pub geometry_column: String,
     pub primary_key_column: String,
     pub geometry_type: wkb::reader::GeometryType,
-    pub geometry_axes: AxesSpec,
+    pub geometry_dimension: DimensionSpec,
     pub srs_id: u32,
     pub property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
@@ -349,7 +349,7 @@ mod tests {
     use crate::conversions::geometry_type_to_str;
     use crate::gpkg::Gpkg;
     use crate::params;
-    use crate::types::{AxesSpec, ColumnSpec, ColumnType};
+    use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
     use geo_traits::GeometryTrait;
     use geo_types::{
         Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
@@ -377,7 +377,7 @@ mod tests {
         gpkg: &Gpkg,
         layer_name: &str,
         geometry_type: GeometryType,
-        geometry_axes: AxesSpec,
+        geometry_dimension: DimensionSpec,
         geometry: G,
     ) -> Result<()> {
         let columns: Vec<ColumnSpec> = Vec::new();
@@ -385,7 +385,7 @@ mod tests {
             layer_name,
             "geom",
             geometry_type,
-            geometry_axes.clone(),
+            geometry_dimension.clone(),
             4326,
             &columns,
         )?;
@@ -408,7 +408,7 @@ mod tests {
         let feature = features.first().expect("inserted feature");
         let geom = feature.geometry()?;
         assert_eq!(geom.geometry_type(), geometry_type);
-        assert_eq!(geom.dimension(), geometry_axes.try_into()?);
+        assert_eq!(geom.dimension(), geometry_dimension.try_into()?);
         assert_eq!(geom.buf(), expected_wkb.buf());
 
         Ok(())
@@ -487,7 +487,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -528,7 +528,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -587,49 +587,49 @@ mod tests {
             &gpkg,
             "rt_points",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             Point::new(1.0, 2.0),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_lines",
             GeometryType::LineString,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             line.clone(),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_polygons",
             GeometryType::Polygon,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             polygon.clone(),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_multi_points",
             GeometryType::MultiPoint,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             MultiPoint::from(vec![Point::new(1.0, 1.0), Point::new(2.0, 2.0)]),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_multi_lines",
             GeometryType::MultiLineString,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             MultiLineString::new(vec![line.clone(), line_b]),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_multi_polygons",
             GeometryType::MultiPolygon,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             MultiPolygon::new(vec![polygon.clone(), polygon_b]),
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_geometry_collections",
             GeometryType::GeometryCollection,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             GeometryCollection::from(vec![
                 Geometry::Point(Point::new(-1.0, -2.0)),
                 Geometry::LineString(line),
@@ -655,21 +655,21 @@ mod tests {
             &gpkg,
             "rt_point_z",
             GeometryType::Point,
-            AxesSpec::xyz(),
+            DimensionSpec::xyz(),
             point_z,
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_linestring_m",
             GeometryType::LineString,
-            AxesSpec::xym(),
+            DimensionSpec::xym(),
             line_m,
         )?;
         assert_geometry_roundtrip(
             &gpkg,
             "rt_polygon_zm",
             GeometryType::Polygon,
-            AxesSpec::xyzm(),
+            DimensionSpec::xyzm(),
             polygon_zm,
         )?;
 
@@ -684,7 +684,7 @@ mod tests {
             "rtree_points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -739,7 +739,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -778,7 +778,7 @@ mod tests {
             "dated_points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -827,7 +827,7 @@ mod tests {
             "blob_points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -871,7 +871,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -907,7 +907,7 @@ mod tests {
             "nullable_params",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;

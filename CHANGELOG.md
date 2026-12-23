@@ -18,12 +18,15 @@
 
 ### Changed
 
+- **Breaking:** The dimension of a layer is now a `DimensionSpec` instead of `wkb::reader::Dimension`. This affects the `geometry_dimension` argument of `Gpkg::create_layer()` and the `geometry_dimension` field of `GpkgLayer` and `GpkgLayerMetadata`. Replace `Dimension::Xy` with `DimensionSpec::xy()`, and likewise for `xyz()`, `xym()`, and `xyzm()`. To get a `Dimension` from the field, use `Dimension::try_from()`, which returns an error if Z or M is optional (#77).
+- `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
 - Update `rusqlite` to 0.44 (and `sqlite-wasm-rs` to 0.7 on wasm targets). `GpkgError::Sql` now wraps `rusqlite::Error` of this version, and `impl rusqlite::ToSql for Value` follows the new `ToSql::to_sql(&self, Assign)` signature of rusqlite 0.44.
 - On wasm targets, `HybridVfsBuilder::register()` and `register_reusable()` now return an error when the VFS name is empty or already registered (a change in `sqlite-wasm-rs` 0.6). Previously, registering the same name again succeeded.
 
 ### Fixed
 
+- Layers whose Z or M values are optional (`z` or `m` is `2` in `gpkg_geometry_columns`) can now be opened. Previously, `get_layer()` failed with `InvalidDimension`. Use `Wkb::dimension()` to get the dimension of each geometry (#77).
 - A `Gpkg` created by `Gpkg::from_bytes()` can now be written to. Previously, inserting or updating features failed with `no such function: ST_IsEmpty` because the spatial SQL functions were not registered on it (#57).
 - `Gpkg::from_bytes()` now loads GeoPackages saved in WAL mode (for example, files written by GDAL or QGIS, or `to_bytes()` of such a file). Previously, it returned a `Gpkg` on which every query failed with `unable to open database file`. The loaded database uses a rollback journal instead (#57).
 - Building for `wasm32-wasip1` or `wasm32-unknown-emscripten` no longer pulls in `sqlite-wasm-rs`. The wasm-specific API (`vfs`, `HybridVfsBuilder`, `HybridVfsHandle`, `Gpkg::open_with_writer()`) and the `opfs-sahpool` default of `Gpkg::open()` and `Gpkg::open_read_only()` are now enabled only on `wasm32-unknown-unknown`, the target on which `rusqlite` uses `sqlite-wasm-rs`. Previously, these targets compiled a second SQLite alongside `rusqlite`'s, and linking failed on `wasm32-unknown-emscripten` (#62).

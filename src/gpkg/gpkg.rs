@@ -1,6 +1,5 @@
 use crate::conversions::{
-    column_type_from_str, column_type_to_str,
-    geometry_type_from_str, geometry_type_to_str,
+    column_type_from_str, column_type_to_str, geometry_type_from_str, geometry_type_to_str,
 };
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
@@ -14,7 +13,7 @@ use crate::ogc_sql::{
     sql_drop_table, sql_drop_tile_pyramid_table, sql_table_columns, table_exists,
 };
 use crate::sql_functions::register_spatial_functions;
-use crate::types::{AxesSpec, ColumnSpec, GpkgLayerMetadata, TileMatrix, TileMatrixSet};
+use crate::types::{ColumnSpec, DimensionSpec, GpkgLayerMetadata, TileMatrix, TileMatrixSet};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::vfs::HybridVfsBuilder;
 use rusqlite::OpenFlags;
@@ -275,13 +274,13 @@ impl Gpkg {
             });
         }
 
-        let (geometry_column, geometry_type, geometry_axes, srs_id) =
+        let (geometry_column, geometry_type, geometry_dimension, srs_id) =
             self.get_geometry_column_and_srs_id(layer_name)?;
         let column_specs = self.get_column_specs(
             layer_name,
             &geometry_column,
             geometry_type,
-            &geometry_axes,
+            &geometry_dimension,
             srs_id,
         )?;
         let primary_key_column = column_specs.primary_key_column.clone();
@@ -304,7 +303,7 @@ impl Gpkg {
             geometry_column,
             primary_key_column,
             geometry_type,
-            geometry_axes,
+            geometry_dimension,
             srs_id,
             property_columns: other_columns,
             property_index_by_name,
@@ -318,7 +317,7 @@ impl Gpkg {
     /// Example:
     /// ```no_run
     /// use geo_types::Point;
-    /// use rusqlite_gpkg::{AxesSpec, ColumnSpec, ColumnType, Gpkg, params};
+    /// use rusqlite_gpkg::{DimensionSpec, ColumnSpec, ColumnType, Gpkg, params};
     ///
     /// let gpkg = Gpkg::open_in_memory()?;
     /// let columns = vec![ColumnSpec {
@@ -329,7 +328,7 @@ impl Gpkg {
     ///     "points",
     ///     "geom",
     ///     wkb::reader::GeometryType::Point,
-    ///     AxesSpec::xy(),
+    ///     DimensionSpec::xy(),
     ///     4326,
     ///     &columns,
     /// )?;
@@ -341,7 +340,7 @@ impl Gpkg {
         layer_name: &str,
         geometry_column: &str,
         geometry_type: wkb::reader::GeometryType,
-        geometry_axes: AxesSpec,
+        geometry_dimension: DimensionSpec,
         srs_id: u32,
         other_column_specs: &[ColumnSpec],
     ) -> Result<GpkgLayer> {
@@ -365,7 +364,7 @@ impl Gpkg {
         }
 
         let geometry_type_name = geometry_type_to_str(geometry_type);
-        let (z, m) = geometry_axes.to_zm();
+        let (z, m) = geometry_dimension.to_zm();
 
         let mut column_defs = Vec::with_capacity(other_column_specs.len() + 2);
         column_defs.push("fid INTEGER PRIMARY KEY AUTOINCREMENT".to_string());
@@ -410,7 +409,7 @@ impl Gpkg {
             geometry_column: geometry_column.to_string(),
             primary_key_column: "fid".to_string(),
             geometry_type,
-            geometry_axes,
+            geometry_dimension,
             srs_id,
             property_columns: other_column_specs.to_vec(),
             property_index_by_name,
@@ -1068,7 +1067,7 @@ impl Gpkg {
         layer_name: &str,
         geometry_column: &str,
         geometry_type: wkb::reader::GeometryType,
-        geometry_axes: &AxesSpec,
+        geometry_dimension: &DimensionSpec,
         srs_id: u32,
     ) -> Result<GpkgLayerMetadata> {
         let query = sql_table_columns(layer_name);
@@ -1126,7 +1125,7 @@ impl Gpkg {
             primary_key_column,
             geometry_column,
             geometry_type,
-            geometry_axes: geometry_axes.clone(),
+            geometry_dimension: geometry_dimension.clone(),
             srs_id,
             other_columns,
         })
@@ -1136,12 +1135,7 @@ impl Gpkg {
     pub(crate) fn get_geometry_column_and_srs_id(
         &self,
         layer_name: &str,
-    ) -> Result<(
-        String,
-        wkb::reader::GeometryType,
-        AxesSpec,
-        u32,
-    )> {
+    ) -> Result<(String, wkb::reader::GeometryType, DimensionSpec, u32)> {
         let mut stmt = self.conn.prepare(SQL_SELECT_GEOMETRY_COLUMN_META)?;
 
         let (geometry_column, geometry_type_str, z, m, srs_id) =
@@ -1156,9 +1150,9 @@ impl Gpkg {
             })?;
 
         let geometry_type = geometry_type_from_str(&geometry_type_str)?;
-        let geometry_axes = AxesSpec::from_zm(z, m)?;
+        let geometry_dimension = DimensionSpec::from_zm(z, m)?;
 
-        Ok((geometry_column, geometry_type, geometry_axes, srs_id))
+        Ok((geometry_column, geometry_type, geometry_dimension, srs_id))
     }
 }
 
@@ -1167,11 +1161,11 @@ mod tests {
     use super::Gpkg;
     use crate::error::GpkgError;
     use crate::params;
-    use crate::types::{AxesSpec, ColumnSpec, ColumnType, TileMatrixSet};
+    use crate::types::{ColumnSpec, ColumnType, DimensionSpec, TileMatrixSet};
     use geo_types::Point;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use wkb::reader::{GeometryType};
+    use wkb::reader::GeometryType;
 
     #[test]
     fn create_layer_requires_existing_srs() {
@@ -1182,7 +1176,7 @@ mod tests {
                 "missing_srs",
                 "geom",
                 wkb::reader::GeometryType::Point,
-                AxesSpec::xy(),
+                DimensionSpec::xy(),
                 9999,
                 &columns,
             )
@@ -1222,7 +1216,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;
@@ -1307,7 +1301,7 @@ mod tests {
             "points",
             "geom",
             GeometryType::Point,
-            AxesSpec::xy(),
+            DimensionSpec::xy(),
             4326,
             &columns,
         )?;

@@ -29,7 +29,7 @@ pub enum GpkgError {
     InvalidAxisRequirement {
         value: i8,
     },
-    /// Invalid or mixed `z` / `m` dimension flags in GeoPackage metadata.
+    /// A `DimensionSpec` with optional Z or M cannot be converted to a single `Dimension`.
     InvalidDimension {
         z: i8,
         m: i8,
@@ -177,7 +177,10 @@ impl fmt::Display for GpkgError {
                 write!(f, "invalid axis requirement (value={value})")
             }
             Self::InvalidDimension { z, m } => {
-                write!(f, "invalid or mixed geometry dimension (z={z}, m={m})")
+                write!(
+                    f,
+                    "geometry dimension cannot be represented as a single `Dimension` (z={z}, m={m})"
+                )
             }
             Self::InvalidPropertyCount { expected, got } => {
                 write!(f, "invalid property count: expected {expected}, got {got}")
