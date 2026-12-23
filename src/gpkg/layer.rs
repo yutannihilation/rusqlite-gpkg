@@ -356,7 +356,7 @@ mod tests {
         Polygon,
     };
     use std::str::FromStr;
-    use wkb::reader::{GeometryType, Wkb};
+    use wkb::reader::{Dimension, GeometryType, Wkb};
     use wkt::Wkt;
 
     fn generated_gpkg_path() -> &'static str {
@@ -672,6 +672,64 @@ mod tests {
             DimensionSpec::xyzm(),
             polygon_zm,
         )?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn reads_mixed_dimensions_from_layer_with_optional_z() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns: Vec<ColumnSpec> = Vec::new();
+        gpkg.create_layer(
+            "mixed",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::from_zm(2, 0)?,
+            4326,
+            &columns,
+        )?;
+
+        // Reopen the layer so that the dimension is read from the metadata.
+        let layer = gpkg.get_layer("mixed")?;
+        assert_eq!(layer.geometry_dimension.to_zm(), (2, 0));
+
+        let point_z = Wkt::<f64>::from_str("POINT Z (1 2 3)")
+            .map_err(|err| GpkgError::UnsupportedGeometryType(err.to_string()))?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        layer.insert(point_z, params![])?;
+
+        let dimensions = layer
+            .features()?
+            .iter()
+            .map(|feature| Ok(feature.geometry()?.dimension()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(dimensions, vec![Dimension::Xy, Dimension::Xyz]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_z_flag() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns: Vec<ColumnSpec> = Vec::new();
+        let layer = gpkg.create_layer(
+            "invalid_z",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        layer.conn.execute(
+            "UPDATE gpkg_geometry_columns SET z = 3 WHERE table_name = 'invalid_z'",
+            [],
+        )?;
+
+        let result = gpkg.get_layer("invalid_z");
+        assert!(matches!(
+            result,
+            Err(GpkgError::InvalidAxisRequirement { value: 3 })
+        ));
 
         Ok(())
     }
