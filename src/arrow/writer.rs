@@ -1,11 +1,13 @@
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use geoarrow_schema::{CrsType, Metadata};
+use wkb::reader::Dimension;
 
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::wkb_to_gpkg_geometry;
+use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage layer.
@@ -29,6 +31,9 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
 /// currently have a WKT1 source for arbitrary EPSG codes. The default
 /// EPSG:4326 entry (registered at GeoPackage creation) does include a proper
 /// WKT1 definition.
+///
+/// The layer is created with Z and M prohibited. When the first geometry with Z
+/// (or M) is written, Z (or M) of the layer becomes optional.
 ///
 /// ## Example
 ///
@@ -55,6 +60,10 @@ struct WriterState {
     insert_sql: String,
     /// Column indices in the Arrow schema that map to property columns (excludes geometry).
     property_col_indices: Vec<usize>,
+    /// Whether `z` in `gpkg_geometry_columns` has been changed to optional.
+    z_optional: bool,
+    /// Whether `m` in `gpkg_geometry_columns` has been changed to optional.
+    m_optional: bool,
 }
 
 impl<'a> ArrowGpkgWriter<'a> {
@@ -112,6 +121,8 @@ impl<'a> ArrowGpkgWriter<'a> {
             srs_id,
             insert_sql,
             property_col_indices,
+            z_optional: false,
+            m_optional: false,
         });
 
         Ok(())
@@ -142,10 +153,10 @@ impl<'a> ArrowGpkgWriter<'a> {
         Ok(())
     }
 
-    fn write_batch(&self, batch: &RecordBatch) -> Result<()> {
+    fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         let state = self
             .state
-            .as_ref()
+            .as_mut()
             .expect("initialize must be called first");
 
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
@@ -162,6 +173,7 @@ impl<'a> ArrowGpkgWriter<'a> {
             }
             let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
             let wkb = wkb::reader::Wkb::try_new(&wkb_bytes)?;
+            let dimension = wkb.dimension();
             let geom_blob = wkb_to_gpkg_geometry(wkb, state.srs_id)?;
             params.push(rusqlite::types::Value::Blob(geom_blob));
 
@@ -169,6 +181,21 @@ impl<'a> ArrowGpkgWriter<'a> {
             for &col_idx in &state.property_col_indices {
                 let array = batch.column(col_idx);
                 params.push(extract_value(array, row_idx)?);
+            }
+
+            // Update the flags before inserting the row, so that a failure never
+            // leaves a Z or M row in a layer that prohibits it. The opposite, an
+            // optional flag without such a row, is valid.
+            let has_z = matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
+            let has_m = matches!(dimension, Dimension::Xym | Dimension::Xyzm);
+            for (has_value, is_optional, sql) in [
+                (has_z, &mut state.z_optional, SQL_SET_Z_OPTIONAL),
+                (has_m, &mut state.m_optional, SQL_SET_M_OPTIONAL),
+            ] {
+                if has_value && !*is_optional {
+                    self.gpkg.conn.execute(sql, [&self.layer_name])?;
+                    *is_optional = true;
+                }
             }
 
             stmt.execute(rusqlite::params_from_iter(&params))?;
@@ -401,7 +428,10 @@ mod tests {
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema};
     use geoarrow_array::GeoArrowArray;
+    use std::str::FromStr;
     use std::sync::Arc;
+    use wkb::reader::{Dimension, Wkb};
+    use wkt::Wkt;
 
     fn wkb_field_4326() -> Field {
         super::super::wkb_geometry_field("geom", 4326)
@@ -516,5 +546,97 @@ mod tests {
         assert!((score - 3.14).abs() < f64::EPSILON);
 
         Ok(())
+    }
+
+    fn make_wkt_batch(wkts: &[&str]) -> RecordBatch {
+        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len());
+        for wkt in wkts {
+            let geometry = Wkt::<f64>::from_str(wkt).expect("valid WKT");
+            let mut wkb_bytes = Vec::new();
+            wkb::writer::write_geometry(&mut wkb_bytes, &geometry, &Default::default()).unwrap();
+            builder.push_wkb(Some(&wkb_bytes)).unwrap();
+        }
+        let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
+        RecordBatch::try_new(schema, vec![builder.finish().into_array_ref()]).expect("valid batch")
+    }
+
+    /// Check the `z` and `m` flags of the layer, and that each row keeps its own
+    /// dimension when read via `Gpkg::get_layer()` and `ArrowGpkgReader`.
+    fn assert_layer_dimensions(
+        gpkg: &Gpkg,
+        layer_name: &str,
+        expected_zm: (i8, i8),
+        expected_dimensions: &[Dimension],
+    ) -> Result<()> {
+        let layer = gpkg.get_layer(layer_name)?;
+        assert_eq!(layer.geometry_dimension.to_zm(), expected_zm);
+
+        let dimensions = layer
+            .features()?
+            .iter()
+            .map(|feature| Ok(feature.geometry()?.dimension()))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(dimensions, expected_dimensions);
+
+        let mut arrow_dimensions = Vec::new();
+        for batch in ArrowGpkgReader::new(gpkg, layer_name, 100)? {
+            let batch = batch?;
+            let geom_array = batch.column(batch.num_columns() - 1);
+            for row_idx in 0..batch.num_rows() {
+                let wkb_bytes = super::extract_wkb_bytes(geom_array, row_idx)?;
+                arrow_dimensions.push(Wkb::try_new(&wkb_bytes)?.dimension());
+            }
+        }
+        assert_eq!(arrow_dimensions, expected_dimensions);
+
+        Ok(())
+    }
+
+    #[test]
+    fn write_xy_keeps_z_and_m_prohibited() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "xy")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)", "POINT (3 4)"]))?;
+
+        assert_layer_dimensions(&gpkg, "xy", (0, 0), &[Dimension::Xy, Dimension::Xy])
+    }
+
+    #[test]
+    fn write_xyz_makes_z_optional() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "xyz")?;
+        writer.write(&make_wkt_batch(&["POINT Z (1 2 3)", "POINT Z (4 5 6)"]))?;
+
+        assert_layer_dimensions(&gpkg, "xyz", (2, 0), &[Dimension::Xyz, Dimension::Xyz])
+    }
+
+    #[test]
+    fn write_xym_makes_m_optional() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "xym")?;
+        writer.write(&make_wkt_batch(&["POINT M (1 2 3)", "POINT M (4 5 6)"]))?;
+
+        assert_layer_dimensions(&gpkg, "xym", (0, 2), &[Dimension::Xym, Dimension::Xym])
+    }
+
+    #[test]
+    fn write_mixed_xy_and_xyz_in_one_batch_makes_z_optional() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "mixed")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)", "POINT Z (3 4 5)"]))?;
+
+        assert_layer_dimensions(&gpkg, "mixed", (2, 0), &[Dimension::Xy, Dimension::Xyz])
+    }
+
+    #[test]
+    fn write_xyz_in_second_batch_makes_z_optional() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "batches")?;
+
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+        assert_layer_dimensions(&gpkg, "batches", (0, 0), &[Dimension::Xy])?;
+
+        writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+        assert_layer_dimensions(&gpkg, "batches", (2, 0), &[Dimension::Xy, Dimension::Xyz])
     }
 }

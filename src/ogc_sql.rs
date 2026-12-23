@@ -73,6 +73,14 @@ VALUES
   (?1, ?2, ?3, ?4, ?5, ?6)
 ";
 
+#[cfg(feature = "arrow")]
+pub(crate) const SQL_SET_Z_OPTIONAL: &str =
+    "UPDATE gpkg_geometry_columns SET z = 2 WHERE table_name = ?1";
+
+#[cfg(feature = "arrow")]
+pub(crate) const SQL_SET_M_OPTIONAL: &str =
+    "UPDATE gpkg_geometry_columns SET m = 2 WHERE table_name = ?1";
+
 pub(crate) const SQL_SELECT_GEOMETRY_COLUMN_META: &str = "
 SELECT column_name, geometry_type_name, z, m, srs_id
 FROM gpkg_geometry_columns
