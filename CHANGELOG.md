@@ -15,6 +15,9 @@
   - `TileMatrixSet::for_raster()` builds the tile matrix set of a raster from its extent, its size in pixels, and the tile size, laid out the way GDAL does. `TileMatrixSet::web_mercator()` builds the tile matrix set of web map tiles (XYZ tiles, MBTiles).
   - `put_tile()` rejects an image whose size in pixels differs from the tile size of the zoom level. The size is read from the image header; the image is not decoded.
   - The `gpkg_webp` extension is declared when a WebP tile is stored, and the `gpkg_zoom_other` extension when zoom levels differ by a factor other than 2.
+- `GpkgLayer::bulk_write()` runs a closure with the maintenance of the R-tree spatial index put off, for writing many features. The writes of the closure are one transaction, and the index is rebuilt once at the end instead of being updated on every write. If the closure fails, everything is rolled back.
+  - The index is built in Rust and written directly to the tables in which SQLite stores an R-tree, without going through SQLite's R\*Tree module, which can only insert one row at a time. The result is the same index content, packed into fewer nodes.
+  - `GpkgLayer::rebuild_spatial_index()` rebuilds the index of a layer in the same way. It returns the new `GpkgError::MissingSpatialIndex` if the layer has none.
 
 ### Changed
 

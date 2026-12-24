@@ -1,6 +1,7 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_features, sql_update_row};
+use crate::rtree::{DeferredRtree, Savepoint, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use rusqlite::types::Type;
@@ -197,6 +198,104 @@ impl GpkgLayer {
         Ok(())
     }
 
+    /// Run `f` with the maintenance of the spatial index put off until `f`
+    /// returns, and return what `f` returns. Use this to write many features.
+    ///
+    /// Normally, every insertion, update, and deletion updates the R-tree
+    /// spatial index of the layer, which takes much of the time of writing a
+    /// feature. Within `bulk_write()`, the index is left alone while `f` runs.
+    /// It is then rebuilt from the features of the layer all at once, which is
+    /// faster for many features, and makes an index that is more compact and
+    /// faster to query. After that, changes update the index as usual.
+    ///
+    /// Everything `f` does to the GeoPackage and the rebuild of the index are in
+    /// one transaction: if `f` returns an error (or panics), or if the rebuild
+    /// fails, all of it is rolled back and the layer is left as it was. This
+    /// alone makes writes to a file much faster than separate calls of
+    /// [`insert()`][Self::insert], each of which is a transaction of its own.
+    ///
+    /// Notes:
+    ///
+    /// - While `f` runs, the index does not reflect the changes that `f` has
+    ///   made.
+    /// - The rebuild reads every geometry of the layer, not only the ones `f`
+    ///   wrote, and holds about 40 bytes of memory per feature. For a few
+    ///   changes to a large layer, the usual methods are faster.
+    /// - On a layer without a spatial index (e.g. one created by another
+    ///   tool without it), this is only the transaction.
+    /// - Methods that start a transaction of their own, such as
+    ///   [`Gpkg::delete_layer()`][crate::Gpkg::delete_layer], fail within `f`.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use geo_types::Point;
+    /// use rusqlite_gpkg::{Gpkg, params};
+    ///
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    ///
+    /// layer.bulk_write(|| {
+    ///     for i in 0..100_000 {
+    ///         layer.insert(Point::new(i as f64, 0.0), params![format!("point {i}")])?;
+    ///     }
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn bulk_write<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        self.ensure_writable()?;
+        let deferred = DeferredRtree::begin(
+            &self.conn,
+            &self.layer_name,
+            &self.geometry_column,
+            &self.primary_key_column,
+        )?;
+        let value = f()?;
+        deferred.finish()?;
+        Ok(value)
+    }
+
+    /// Rebuild the R-tree spatial index from the features of the layer.
+    ///
+    /// The index is normally kept up to date by itself. This is for a layer
+    /// that was changed in a way that bypassed it, or for making the index
+    /// compact again after many changes: the rebuilt index is packed, which
+    /// makes it smaller and faster to query. [`bulk_write()`][Self::bulk_write]
+    /// does this for you.
+    ///
+    /// The rebuild is one transaction and needs about 40 bytes of memory per
+    /// feature. It fails with [`GpkgError::MissingSpatialIndex`] if the layer
+    /// has no spatial index.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// layer.rebuild_spatial_index()?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn rebuild_spatial_index(&self) -> Result<()> {
+        self.ensure_writable()?;
+        if !has_rtree(&self.conn, &self.layer_name, &self.geometry_column)? {
+            return Err(GpkgError::MissingSpatialIndex {
+                layer_name: self.layer_name.clone(),
+            });
+        }
+        let savepoint = Savepoint::new(&self.conn)?;
+        rebuild_rtree(
+            &self.conn,
+            &self.layer_name,
+            &self.geometry_column,
+            &self.primary_key_column,
+        )?;
+        savepoint.commit()
+    }
+
     fn ensure_writable(&self) -> Result<()> {
         if self.is_read_only {
             return Err(GpkgError::ReadOnly);
@@ -336,9 +435,9 @@ mod tests {
     use crate::Result;
     use crate::Value;
     use crate::conversions::geometry_type_to_str;
-    use crate::gpkg::Gpkg;
+    use crate::gpkg::{Gpkg, GpkgLayer};
     use crate::params;
-    use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
+    use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
     use geo_traits::GeometryTrait;
     use geo_types::{
         Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
@@ -972,6 +1071,492 @@ mod tests {
 
         assert_eq!(a, Some(1.0));
         assert_eq!(b, None);
+
+        Ok(())
+    }
+
+    // Helpers for the tests of the spatial index.
+
+    type RtreeRow = (i64, f64, f64, f64, f64);
+
+    fn create_layer_of_any_geometry(gpkg: &Gpkg, layer_name: &str) -> Result<GpkgLayer> {
+        gpkg.create_layer(
+            layer_name,
+            "geom",
+            GeometryTypeSpec::Any,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )
+    }
+
+    /// Geometries of various types in various places. Some are empty, and most
+    /// of the coordinates cannot be represented exactly in the `f32` of an
+    /// R-tree.
+    fn sample_geometry(i: usize) -> Geometry<f64> {
+        let x = ((i * 37) % 1000) as f64 * 0.1 + 0.05;
+        let y = ((i * 91) % 700) as f64 * 0.1 - 35.0;
+        match i % 4 {
+            0 => Geometry::Point(Point::new(x, y)),
+            1 => Geometry::LineString(LineString::from(vec![(x, y), (x + 0.3, y - 0.7)])),
+            2 => Geometry::Polygon(Polygon::new(
+                LineString::from(vec![(x, y), (x + 1.1, y), (x + 1.1, y + 2.3), (x, y)]),
+                vec![],
+            )),
+            _ if i % 40 == 3 => Geometry::LineString(LineString::new(Vec::new())),
+            _ => Geometry::MultiPoint(MultiPoint::from(vec![
+                Point::new(x, y),
+                Point::new(x - 5.5, y + 0.1),
+            ])),
+        }
+    }
+
+    fn insert_samples(layer: &GpkgLayer, indices: std::ops::Range<usize>) -> Result<()> {
+        for i in indices {
+            layer.insert(sample_geometry(i), params![])?;
+        }
+        Ok(())
+    }
+
+    fn rtree_table(layer: &GpkgLayer) -> String {
+        format!("rtree_{}_{}", layer.layer_name, layer.geometry_column)
+    }
+
+    /// The content of the spatial index as SQLite returns it.
+    fn rtree_rows(layer: &GpkgLayer) -> Result<Vec<RtreeRow>> {
+        let sql = format!(
+            r#"SELECT id, minx, maxx, miny, maxy FROM "{}" ORDER BY id"#,
+            rtree_table(layer).replace('"', "\"\"")
+        );
+        let rows = layer
+            .conn
+            .prepare(&sql)?
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<RtreeRow>>>()?;
+        Ok(rows)
+    }
+
+    /// The ids that the spatial index finds in the window `[minx, maxx, miny, maxy]`.
+    fn rtree_window(layer: &GpkgLayer, window: [f64; 4]) -> Result<Vec<i64>> {
+        let sql = format!(
+            r#"SELECT id FROM "{}"
+               WHERE maxx >= ?1 AND minx <= ?2 AND maxy >= ?3 AND miny <= ?4 ORDER BY id"#,
+            rtree_table(layer).replace('"', "\"\"")
+        );
+        let ids = layer
+            .conn
+            .prepare(&sql)?
+            .query_map(window, |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    }
+
+    /// The verdict of SQLite's own integrity check of the spatial index.
+    fn rtreecheck(layer: &GpkgLayer) -> Result<String> {
+        Ok(layer
+            .conn
+            .query_row("SELECT rtreecheck(?1)", [rtree_table(layer)], |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// The names and the definitions of the triggers on the table of the layer.
+    fn triggers(layer: &GpkgLayer) -> Result<Vec<(String, String)>> {
+        let triggers = layer
+            .conn
+            .prepare(
+                "SELECT name, sql FROM sqlite_master
+                 WHERE type = 'trigger' AND tbl_name = ?1 ORDER BY name",
+            )?
+            .query_map([&layer.layer_name], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        Ok(triggers)
+    }
+
+    fn feature_ids(layer: &GpkgLayer) -> Result<Vec<i64>> {
+        Ok(layer
+            .features()?
+            .iter()
+            .map(|feature| feature.id())
+            .collect())
+    }
+
+    #[test]
+    fn bulk_write_builds_the_same_index_as_separate_inserts() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let one_by_one = create_layer_of_any_geometry(&gpkg, "one_by_one")?;
+        insert_samples(&one_by_one, 0..3000)?;
+
+        let bulk = create_layer_of_any_geometry(&gpkg, "bulk")?;
+        let returned = bulk.bulk_write(|| {
+            insert_samples(&bulk, 0..3000)?;
+            Ok("returned by the closure")
+        })?;
+        assert_eq!(returned, "returned by the closure");
+
+        assert_eq!(feature_ids(&bulk)?, feature_ids(&one_by_one)?);
+        assert_eq!(rtreecheck(&bulk)?, "ok");
+        let rows = rtree_rows(&bulk)?;
+        assert_eq!(rows, rtree_rows(&one_by_one)?);
+        // The empty geometries are not in the index.
+        assert_eq!(rows.len(), 3000 - 75);
+
+        // The index of 2925 rows has 64 leaves, which do not fit in the root.
+        // It finds the rows as the other one does.
+        let depth: i64 = bulk.conn.query_row(
+            "SELECT rtreedepth(data) FROM rtree_bulk_geom_node WHERE nodeno = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(depth, 2);
+        let window = [10.0, 20.0, -5.0, 5.0];
+        let found = rtree_window(&bulk, window)?;
+        assert_eq!(found, rtree_window(&one_by_one, window)?);
+        assert!(found.len() > 10, "{}", found.len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_keeps_the_index_maintained_afterwards() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        let triggers_before = triggers(&layer)?;
+        assert_eq!(triggers_before.len(), 7);
+
+        layer.bulk_write(|| insert_samples(&layer, 0..500))?;
+        // The triggers are back exactly as they were.
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert!(layer.conn.is_autocommit());
+
+        // Changes after the bulk write update the index.
+        layer.insert(Point::new(1000.5, 2000.5), params![])?;
+        let id = layer.conn.last_insert_rowid();
+        assert_eq!(
+            rtree_window(&layer, [1000.0, 1001.0, 2000.0, 2001.0])?,
+            [id]
+        );
+
+        layer.update(Point::new(-1000.5, -2000.5), params![], id)?;
+        assert!(rtree_window(&layer, [1000.0, 1001.0, 2000.0, 2001.0])?.is_empty());
+        assert_eq!(
+            rtree_window(&layer, [-1001.0, -1000.0, -2001.0, -2000.0])?,
+            [id]
+        );
+        assert_eq!(rtreecheck(&layer)?, "ok");
+
+        layer.truncate()?;
+        assert!(rtree_rows(&layer)?.is_empty());
+        assert_eq!(rtreecheck(&layer)?, "ok");
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_indexes_everything_in_the_layer() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        // What the layer should be in the end, written without bulk_write().
+        let expected = create_layer_of_any_geometry(&gpkg, "expected")?;
+        insert_samples(&expected, 0..400)?;
+        expected.update(Point::new(77.7, 7.77), params![], 10)?;
+        expected
+            .conn
+            .execute("DELETE FROM expected WHERE fid % 7 = 0", [])?;
+
+        // The features that were there before are kept in the index, and the
+        // updates and the deletions within bulk_write() are reflected.
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        insert_samples(&layer, 0..100)?;
+        layer.bulk_write(|| {
+            insert_samples(&layer, 100..400)?;
+            layer.update(Point::new(77.7, 7.77), params![], 10)?;
+            layer
+                .conn
+                .execute("DELETE FROM layer WHERE fid % 7 = 0", [])?;
+            Ok(())
+        })?;
+
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(rtree_rows(&layer)?, rtree_rows(&expected)?);
+
+        // Down to an empty index.
+        layer.bulk_write(|| layer.truncate())?;
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert!(rtree_rows(&layer)?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_rolls_back_on_error() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        insert_samples(&layer, 0..100)?;
+        let triggers_before = triggers(&layer)?;
+        let rows_before = rtree_rows(&layer)?;
+        let ids_before = feature_ids(&layer)?;
+
+        let result: Result<()> = layer.bulk_write(|| {
+            insert_samples(&layer, 100..200)?;
+            assert_eq!(feature_ids(&layer)?.len(), 200);
+            Err(GpkgError::NullGeometryValue)
+        });
+        assert!(matches!(result, Err(GpkgError::NullGeometryValue)));
+
+        assert!(layer.conn.is_autocommit());
+        assert_eq!(feature_ids(&layer)?, ids_before);
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert_eq!(rtree_rows(&layer)?, rows_before);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+
+        // A panic rolls back as well.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            layer.bulk_write(|| -> Result<()> {
+                insert_samples(&layer, 100..200)?;
+                panic!("panic in bulk_write");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(layer.conn.is_autocommit());
+        assert_eq!(feature_ids(&layer)?, ids_before);
+        assert_eq!(triggers(&layer)?, triggers_before);
+
+        // The layer still works.
+        insert_samples(&layer, 100..101)?;
+        assert_eq!(rtree_rows(&layer)?.len(), rows_before.len() + 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_rolls_back_if_the_index_cannot_be_rebuilt() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        insert_samples(&layer, 0..100)?;
+        let triggers_before = triggers(&layer)?;
+        let rows_before = rtree_rows(&layer)?;
+
+        // Without bulk_write(), the triggers reject a geometry that is not a
+        // GeoPackage geometry as soon as it is inserted.
+        let insert_invalid_geometry = "INSERT INTO points (geom) VALUES (x'0102')";
+        assert!(layer.conn.execute(insert_invalid_geometry, []).is_err());
+
+        // Within bulk_write(), it is rejected when the index is rebuilt, and
+        // the rows written along with it are gone, too.
+        let result = layer.bulk_write(|| {
+            insert_samples(&layer, 100..200)?;
+            layer.conn.execute(insert_invalid_geometry, [])?;
+            Ok(())
+        });
+        assert!(
+            matches!(
+                result,
+                Err(GpkgError::InvalidGpkgGeometryLength { len: 2, minimum: 8 })
+            ),
+            "{result:?}"
+        );
+
+        assert!(layer.conn.is_autocommit());
+        assert_eq!(feature_ids(&layer)?.len(), 100);
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert_eq!(rtree_rows(&layer)?, rows_before);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_can_be_nested() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let expected = create_layer_of_any_geometry(&gpkg, "expected")?;
+        insert_samples(&expected, 0..100)?;
+        insert_samples(&expected, 200..300)?;
+
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        let other = create_layer_of_any_geometry(&gpkg, "other")?;
+        let triggers_before = triggers(&layer)?;
+
+        layer.bulk_write(|| {
+            insert_samples(&layer, 0..100)?;
+            // Another layer.
+            other.bulk_write(|| insert_samples(&other, 0..50))?;
+            // The same layer, rolled back: only the inner one is undone.
+            let inner: Result<()> = layer.bulk_write(|| {
+                insert_samples(&layer, 100..200)?;
+                Err(GpkgError::NullGeometryValue)
+            });
+            assert!(inner.is_err());
+            // The same layer, kept.
+            layer.bulk_write(|| insert_samples(&layer, 200..300))
+        })?;
+
+        assert!(layer.conn.is_autocommit());
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(rtreecheck(&other)?, "ok");
+        assert_eq!(rtree_rows(&other)?.len(), 50 - 2);
+        // The ids differ from `expected` because of the rolled back rows, so
+        // compare the boxes.
+        let boxes = |layer: &GpkgLayer| -> Result<Vec<[u64; 4]>> {
+            let mut boxes: Vec<[u64; 4]> = rtree_rows(layer)?
+                .into_iter()
+                .map(|(_, minx, maxx, miny, maxy)| [minx, maxx, miny, maxy].map(f64::to_bits))
+                .collect();
+            boxes.sort();
+            Ok(boxes)
+        };
+        assert_eq!(boxes(&layer)?, boxes(&expected)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_works_with_names_that_need_quoting() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            r#"my-"layer""#,
+            "the geom",
+            GeometryTypeSpec::Any,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+        let triggers_before = triggers(&layer)?;
+
+        layer.bulk_write(|| insert_samples(&layer, 0..200))?;
+
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(rtree_rows(&layer)?.len(), 200 - 5);
+
+        layer.insert(Point::new(1000.5, 2000.5), params![])?;
+        assert_eq!(rtree_rows(&layer)?.len(), 200 - 5 + 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_on_geopackage_written_by_gdal() -> Result<()> {
+        let gpkg = Gpkg::from_bytes(std::fs::read(generated_gpkg_path()).expect("read the file"))?;
+        let layer = gpkg.get_layer("points")?;
+        let triggers_before = triggers(&layer)?;
+        let ids_before = feature_ids(&layer)?;
+        assert_eq!(ids_before.len(), 5);
+
+        layer.bulk_write(|| {
+            for i in 0..100 {
+                layer.insert(
+                    Point::new(i as f64, -(i as f64)),
+                    params!["bulk", i as i64, 0.5_f64, true, "note"],
+                )?;
+            }
+            Ok(())
+        })?;
+
+        // The triggers of GDAL are put back, not replaced by the ones of this
+        // crate.
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        let indexed_ids: Vec<i64> = rtree_rows(&layer)?.iter().map(|row| row.0).collect();
+        assert_eq!(indexed_ids, feature_ids(&layer)?);
+        assert_eq!(indexed_ids.len(), 105);
+        // One of the points of the file: POINT (139.7 35.6895).
+        assert_eq!(
+            rtree_window(&layer, [139.699, 139.701, 35.689, 35.69])?,
+            [1]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_spatial_index_restores_the_index() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        insert_samples(&layer, 0..1000)?;
+        let rows = rtree_rows(&layer)?;
+        let triggers_before = triggers(&layer)?;
+
+        // Rebuilding a correct index changes its structure, not its content.
+        layer.rebuild_spatial_index()?;
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(rtree_rows(&layer)?, rows);
+
+        // An index that lost its content gets it back.
+        layer.conn.execute("DELETE FROM rtree_points_geom", [])?;
+        assert!(rtree_rows(&layer)?.is_empty());
+        layer.rebuild_spatial_index()?;
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(rtree_rows(&layer)?, rows);
+
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert!(layer.conn.is_autocommit());
+
+        Ok(())
+    }
+
+    #[test]
+    fn layer_without_spatial_index() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        // Remove the spatial index as another tool would.
+        layer.conn.execute_batch(
+            "DROP TRIGGER rtree_points_geom_insert;
+             DROP TRIGGER rtree_points_geom_update2;
+             DROP TRIGGER rtree_points_geom_update4;
+             DROP TRIGGER rtree_points_geom_update5;
+             DROP TRIGGER rtree_points_geom_update6;
+             DROP TRIGGER rtree_points_geom_update7;
+             DROP TRIGGER rtree_points_geom_delete;
+             DROP TABLE rtree_points_geom;
+             DELETE FROM gpkg_extensions WHERE table_name = 'points';",
+        )?;
+
+        let result = layer.rebuild_spatial_index();
+        assert!(
+            matches!(&result, Err(GpkgError::MissingSpatialIndex { layer_name }) if layer_name == "points"),
+            "{result:?}"
+        );
+
+        // bulk_write() is still a transaction.
+        layer.bulk_write(|| insert_samples(&layer, 0..10))?;
+        assert_eq!(feature_ids(&layer)?.len(), 10);
+        let result: Result<()> = layer.bulk_write(|| {
+            insert_samples(&layer, 10..20)?;
+            Err(GpkgError::NullGeometryValue)
+        });
+        assert!(result.is_err());
+        assert_eq!(feature_ids(&layer)?.len(), 10);
+        assert!(triggers(&layer)?.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_and_rebuild_are_rejected_on_read_only() -> Result<()> {
+        let gpkg = Gpkg::open_read_only(generated_gpkg_path())?;
+        let layer = gpkg.get_layer("points")?;
+
+        let mut called = false;
+        let result = layer.bulk_write(|| {
+            called = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(GpkgError::ReadOnly)));
+        assert!(!called);
+
+        assert!(matches!(
+            layer.rebuild_spatial_index(),
+            Err(GpkgError::ReadOnly)
+        ));
 
         Ok(())
     }

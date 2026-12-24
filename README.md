@@ -188,6 +188,26 @@ let values: Vec<Value> = raw.iter().map(|v| convert_to_value(v)).collect();
 layer.insert(Point::new(1.0, 2.0), values.iter())?;
 ```
 
+To write many features, wrap the writes in `GpkgLayer::bulk_write`. Normally,
+every `insert` is a transaction of its own and updates the R-tree spatial index
+of the layer. Within `bulk_write`, all the writes are one transaction, and the
+spatial index is rebuilt once at the end, which is several times faster and
+makes a more compact index. If the closure returns an error, everything it
+wrote is rolled back.
+
+```rs
+layer.bulk_write(|| {
+    for (i, point) in points.iter().enumerate() {
+        layer.insert(*point, params![format!("point {i}"), i as i64])?;
+    }
+    Ok(())
+})?;
+```
+
+The rebuild reads every geometry of the layer and holds about 40 bytes of
+memory per feature, so `bulk_write` is for many writes, not for a few changes
+to a large layer. `GpkgLayer::rebuild_spatial_index` does the rebuild alone.
+
 ### GpkgFeature
 
 `GpkgFeature` represents one row in a layer. You usually obtain it by iterating
