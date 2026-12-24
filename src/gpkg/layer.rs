@@ -204,8 +204,9 @@ impl GpkgLayer {
     /// Normally, every insertion, update, and deletion updates the R-tree
     /// spatial index of the layer, which takes much of the time of writing a
     /// feature. Within `bulk_write()`, the index is left alone while `f` runs.
-    /// It is then rebuilt from the features of the layer all at once. After
-    /// that, changes update the index as usual.
+    /// It is then rebuilt from the features of the layer all at once, which is
+    /// faster for many features, and makes an index that is more compact and
+    /// faster to query. After that, changes update the index as usual.
     ///
     /// Everything `f` does to the GeoPackage and the rebuild of the index are in
     /// one transaction: if `f` returns an error (or panics), or if the rebuild
@@ -218,8 +219,8 @@ impl GpkgLayer {
     /// - While `f` runs, the index does not reflect the changes that `f` has
     ///   made.
     /// - The rebuild reads every geometry of the layer, not only the ones `f`
-    ///   wrote. For a few changes to a large layer, the usual methods are
-    ///   faster.
+    ///   wrote, and holds about 40 bytes of memory per feature. For a few
+    ///   changes to a large layer, the usual methods are faster.
     /// - On a layer without a spatial index (e.g. one created by another
     ///   tool without it), this is only the transaction.
     /// - Methods that start a transaction of their own, such as
@@ -263,11 +264,14 @@ impl GpkgLayer {
     /// Rebuild the R-tree spatial index from the features of the layer.
     ///
     /// The index is normally kept up to date by itself. This is for a layer
-    /// that was changed in a way that bypassed it.
-    /// [`bulk_write()`][Self::bulk_write] does this for you.
+    /// that was changed in a way that bypassed it, or for making the index
+    /// compact again after many changes: the rebuilt index is packed, which
+    /// makes it smaller and faster to query. [`bulk_write()`][Self::bulk_write]
+    /// does this for you.
     ///
-    /// The rebuild is one transaction. It fails with
-    /// [`GpkgError::MissingSpatialIndex`] if the layer has no spatial index.
+    /// The rebuild is one transaction and needs about 40 bytes of memory per
+    /// feature. It fails with [`GpkgError::MissingSpatialIndex`] if the layer
+    /// has no spatial index.
     ///
     /// Example:
     /// ```no_run
@@ -1355,7 +1359,13 @@ mod tests {
             layer.conn.execute(insert_invalid_geometry, [])?;
             Ok(())
         });
-        assert!(matches!(result, Err(GpkgError::Sql(_))), "{result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(GpkgError::InvalidGpkgGeometryLength { len: 2, minimum: 8 })
+            ),
+            "{result:?}"
+        );
 
         assert!(layer.conn.is_autocommit());
         assert_eq!(feature_ids(&layer)?.len(), 100);
