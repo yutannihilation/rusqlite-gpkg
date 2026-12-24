@@ -227,15 +227,14 @@ mod tests {
     #[test]
     fn unregistered_srs_id_is_an_opaque_srid() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
-        gpkg.register_srs("Web Mercator", 3857, "EPSG", 3857, "undefined", "")?;
-        read_crs(&gpkg, 3857)?;
+        read_crs(&gpkg, 4326)?;
         gpkg.conn.execute_batch(
-            "PRAGMA foreign_keys = OFF; DELETE FROM gpkg_spatial_ref_sys WHERE srs_id = 3857;",
+            "PRAGMA foreign_keys = OFF; DELETE FROM gpkg_spatial_ref_sys WHERE srs_id = 4326;",
         )?;
 
         let schema = ArrowGpkgReader::new(&gpkg, "points", 10)?.schema();
         let metadata = Metadata::try_from(schema.field(0))?;
-        assert_eq!(metadata.crs(), &Crs::from_srid("3857".to_string()));
+        assert_eq!(metadata.crs(), &Crs::from_srid("4326".to_string()));
         Ok(())
     }
 }

@@ -23,7 +23,8 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 /// - **authority:code** strings of the form `EPSG:<code>` are parsed directly.
 /// - **SRID** strings are parsed as plain integers.
 ///
-/// If the EPSG code cannot be resolved, layer creation will fail.
+/// If there is a CRS but its EPSG code cannot be resolved, layer creation will fail.
+/// A geometry column without a CRS gets the srs_id 0 (undefined geographic SRS).
 ///
 /// **Caveat:** When the writer auto-registers a new SRS entry in
 /// `gpkg_spatial_ref_sys`, the `definition` column is set to `"undefined"`.
@@ -221,15 +222,13 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, u32)> {
     ))
 }
 
-/// Convert GeoArrow CRS metadata to an EPSG srs_id. No CRS becomes 0, the undefined geographic
-/// SRS, which `ArrowGpkgReader` in turn reads as no CRS.
+/// Convert GeoArrow CRS metadata to an srs_id: the EPSG code, or 0 if there is no CRS.
 fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<u32> {
-    let (crs_value, crs_type) = match (crs.crs_value(), crs.crs_type()) {
-        (Some(value), crs_type) => (value, crs_type),
-        (None, _) => return Ok(UNDEFINED_GEOGRAPHIC_SRS_ID),
+    let Some(crs_value) = crs.crs_value() else {
+        return Ok(UNDEFINED_GEOGRAPHIC_SRS_ID);
     };
 
-    match crs_type {
+    match crs.crs_type() {
         Some(CrsType::Projjson) => {
             // Extract EPSG code directly from the PROJJSON "id" field:
             // {"id": {"authority": "EPSG", "code": 4326}}
