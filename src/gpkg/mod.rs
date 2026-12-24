@@ -28,4 +28,5 @@ pub use tile_pyramid::GpkgTilePyramid;
 
 #[cfg(feature = "arrow")]
 pub(crate) use feature::gpkg_geometry_to_wkb_bytes;
+pub(crate) use feature::{GpkgHeaderExtent, gpkg_geometry_header_extent};
 pub(crate) use feature::{gpkg_geometry_to_wkb, wkb_to_gpkg_geometry};

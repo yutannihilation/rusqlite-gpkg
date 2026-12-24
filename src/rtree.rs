@@ -60,6 +60,10 @@
 //! - Only the R-tree of the GeoPackage spec is built in this way. For any
 //!   other shape (e.g. `rtree_i32`, or auxiliary columns),
 //!   [`rebuild_rtree()`] falls back to SQL.
+//! - A geometry that this crate can't read (e.g. a curve, which another tool
+//!   can store with the `gpkg_geom_CIRCULARSTRING` extension) is indexed by
+//!   the envelope in its header. If it has none, the row keeps the entry that
+//!   it has in the R-tree. Without either, the rebuild fails.
 //! - The R\*Tree module must not be reading the R-tree while it is replaced,
 //!   i.e. no query on the R-tree may be in progress on the connection. This
 //!   crate never leaves one open.
@@ -67,11 +71,14 @@
 //!   mode (`SQLITE_DBCONFIG_DEFENSIVE`); the rebuild fails with that error.
 
 use crate::error::Result;
+use crate::gpkg::{GpkgHeaderExtent, gpkg_geometry_header_extent};
 use crate::ogc_sql::{
-    SQL_RTREE_COLUMN_COUNTS, SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_RTREE_TRIGGERS,
-    gpkg_rtree_clear_sql, gpkg_rtree_load_sql, rtree_name, sql_drop_trigger,
-    sql_rtree_clear_shadow_tables, sql_rtree_insert_node, sql_rtree_insert_parent,
-    sql_rtree_insert_rowid, sql_rtree_node_size, sql_select_id_and_geometry,
+    SQL_BEGIN_IMMEDIATE, SQL_COMMIT, SQL_RELEASE_SAVEPOINT, SQL_ROLLBACK,
+    SQL_ROLLBACK_TO_SAVEPOINT, SQL_RTREE_COLUMN_COUNTS, SQL_RTREE_TRIGGER_EXISTS, SQL_SAVEPOINT,
+    SQL_SELECT_RTREE_TRIGGERS, gpkg_rtree_clear_sql, gpkg_rtree_load_sql, rtree_name,
+    sql_drop_trigger, sql_rtree_clear_shadow_tables, sql_rtree_insert_node,
+    sql_rtree_insert_parent, sql_rtree_insert_rowid, sql_rtree_node_size,
+    sql_select_id_and_geometry, sql_select_rtree_entry,
 };
 use crate::sql_functions::gpkg_geometry_bounds;
 use rusqlite::Connection;
@@ -455,12 +462,22 @@ fn write_packed_rtree(
 
 /// Read what the R-tree of a geometry column should contain: the bounding box
 /// of every row whose geometry is neither NULL nor empty.
+///
+/// A table written by another tool can have geometries that this crate can't
+/// read, e.g. curves. The triggers only ever read the row that is written, so
+/// such a row is no obstacle to writing other rows, and it must not be one
+/// here. Its bounding box is taken from the header of the geometry or, failing
+/// that, from the entry that the row has in the R-tree now.
 fn read_entries(
     conn: &Connection,
     table: &str,
     geom_column: &str,
     id_column: &str,
 ) -> Result<Vec<Cell>> {
+    let rtree = rtree_name(table, geom_column);
+    // Prepared when the first row needs it, which is rare.
+    let mut current_entry_stmt: Option<rusqlite::Statement> = None;
+
     let mut stmt = conn.prepare(&sql_select_id_and_geometry(table, geom_column, id_column))?;
     let mut rows = stmt.query([])?;
     let mut entries = Vec::new();
@@ -470,22 +487,47 @@ fn read_entries(
         let blob = geometry.as_blob().map_err(|_| {
             rusqlite::Error::InvalidColumnType(1, geom_column.to_string(), geometry.data_type())
         })?;
-        if let Some(bounds) = gpkg_geometry_bounds(blob)? {
-            entries.push(Cell::new(
-                id,
-                bounds.minx,
-                bounds.maxx,
-                bounds.miny,
-                bounds.maxy,
-            ));
-        }
+        let cell = match gpkg_geometry_bounds(blob) {
+            Ok(bounds) => bounds
+                .map(|bounds| Cell::new(id, bounds.minx, bounds.maxx, bounds.miny, bounds.maxy)),
+            Err(error) => match gpkg_geometry_header_extent(blob) {
+                GpkgHeaderExtent::Empty => None,
+                GpkgHeaderExtent::Envelope {
+                    minx,
+                    maxx,
+                    miny,
+                    maxy,
+                } => Some(Cell::new(id, minx, maxx, miny, maxy)),
+                GpkgHeaderExtent::Unknown => {
+                    let stmt = match &mut current_entry_stmt {
+                        Some(stmt) => stmt,
+                        None => current_entry_stmt
+                            .insert(conn.prepare(&sql_select_rtree_entry(&rtree))?),
+                    };
+                    // The `f32`s of the entry come back as they are stored.
+                    let current_entry = stmt
+                        .query_row([id], |row| {
+                            Ok(Cell::new(
+                                id,
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                            ))
+                        })
+                        .optional()?;
+                    Some(current_entry.ok_or(error)?)
+                }
+            },
+        };
+        entries.extend(cell);
     }
     Ok(entries)
 }
 
 /// Rebuild the R-tree of a geometry column from the rows of the feature table.
 ///
-/// The R-tree must exist. Run this in a transaction (e.g. a [`Savepoint`]).
+/// The R-tree must exist. Run this in a [`WriteTransaction`].
 /// It needs about 40 bytes of memory per row.
 pub(crate) fn rebuild_rtree(
     conn: &Connection,
@@ -508,39 +550,62 @@ pub(crate) fn rebuild_rtree(
     }
 }
 
-/// An SQLite savepoint that is rolled back unless it is committed.
+/// A write transaction that is rolled back unless it is committed.
 ///
-/// Unlike a transaction, a savepoint can be opened within a transaction or
-/// another savepoint. Outside of them, it is a transaction of its own.
-pub(crate) struct Savepoint<'a> {
+/// On a connection that is not in a transaction, this is a transaction of its
+/// own. Within a transaction (e.g. another `WriteTransaction`), it is a
+/// savepoint, which is committed for good only when that transaction is.
+pub(crate) struct WriteTransaction<'a> {
     conn: &'a Connection,
+    /// Whether this is a savepoint within a transaction.
+    is_nested: bool,
     is_open: bool,
 }
 
-impl<'a> Savepoint<'a> {
+impl<'a> WriteTransaction<'a> {
     pub(crate) fn new(conn: &'a Connection) -> Result<Self> {
-        conn.execute_batch("SAVEPOINT rusqlite_gpkg")?;
+        let is_nested = !conn.is_autocommit();
+        // IMMEDIATE takes the write lock right away, waiting for it as long as
+        // the busy timeout allows. A transaction that reads first and takes
+        // the lock at its first write fails there with SQLITE_BUSY, without
+        // waiting, if another connection has written in the meantime.
+        conn.execute_batch(if is_nested {
+            SQL_SAVEPOINT
+        } else {
+            SQL_BEGIN_IMMEDIATE
+        })?;
         Ok(Self {
             conn,
+            is_nested,
             is_open: true,
         })
     }
 
     pub(crate) fn commit(mut self) -> Result<()> {
-        // If this fails, the savepoint is rolled back when `self` is dropped.
-        self.conn.execute_batch("RELEASE rusqlite_gpkg")?;
+        // If this fails, it is rolled back when `self` is dropped. A COMMIT
+        // fails with SQLITE_BUSY while another connection is reading, for
+        // example, and leaves the transaction open.
+        self.conn.execute_batch(if self.is_nested {
+            SQL_RELEASE_SAVEPOINT
+        } else {
+            SQL_COMMIT
+        })?;
         self.is_open = false;
         Ok(())
     }
 }
 
-impl Drop for Savepoint<'_> {
+impl Drop for WriteTransaction<'_> {
     fn drop(&mut self) {
         if self.is_open {
-            // ROLLBACK TO undoes the changes but keeps the savepoint open.
-            let _ = self
-                .conn
-                .execute_batch("ROLLBACK TO rusqlite_gpkg; RELEASE rusqlite_gpkg");
+            // A transaction must end with ROLLBACK: unlike releasing a
+            // savepoint that starts a transaction, which is a commit, it
+            // does not fail when the commit did.
+            let _ = self.conn.execute_batch(if self.is_nested {
+                SQL_ROLLBACK_TO_SAVEPOINT
+            } else {
+                SQL_ROLLBACK
+            });
         }
     }
 }
@@ -560,12 +625,12 @@ pub(crate) fn has_rtree(conn: &Connection, table: &str, geom_column: &str) -> Re
 /// [`begin()`][Self::begin] drops the triggers that update the R-tree on every
 /// change of the table, and [`finish()`][Self::finish] rebuilds the R-tree at
 /// once and puts the triggers back as they were. Everything in between,
-/// including the changes of the table, is in one savepoint, which is rolled
+/// including the changes of the table, is in one transaction, which is rolled
 /// back if this is dropped without `finish()`.
 ///
-/// On a table without an R-tree, this is only the savepoint.
+/// On a table without an R-tree, this is only the transaction.
 pub(crate) struct DeferredRtree<'a> {
-    savepoint: Savepoint<'a>,
+    transaction: WriteTransaction<'a>,
     table: &'a str,
     geom_column: &'a str,
     id_column: &'a str,
@@ -580,7 +645,7 @@ impl<'a> DeferredRtree<'a> {
         geom_column: &'a str,
         id_column: &'a str,
     ) -> Result<Self> {
-        let savepoint = Savepoint::new(conn)?;
+        let transaction = WriteTransaction::new(conn)?;
 
         let triggers = conn
             .prepare(SQL_SELECT_RTREE_TRIGGERS)?
@@ -596,7 +661,7 @@ impl<'a> DeferredRtree<'a> {
         }
 
         Ok(Self {
-            savepoint,
+            transaction,
             table,
             geom_column,
             id_column,
@@ -605,14 +670,14 @@ impl<'a> DeferredRtree<'a> {
     }
 
     pub(crate) fn finish(self) -> Result<()> {
-        let conn = self.savepoint.conn;
+        let conn = self.transaction.conn;
         if !self.trigger_sqls.is_empty() {
             rebuild_rtree(conn, self.table, self.geom_column, self.id_column)?;
             for sql in &self.trigger_sqls {
                 conn.execute_batch(sql)?;
             }
         }
-        self.savepoint.commit()
+        self.transaction.commit()
     }
 }
 
@@ -1095,7 +1160,7 @@ mod tests {
     }
 
     #[test]
-    fn savepoint_rolls_back_unless_committed() {
+    fn write_transaction_rolls_back_unless_committed() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE t (x)").unwrap();
         let count = || -> i64 {
@@ -1104,26 +1169,259 @@ mod tests {
         };
 
         {
-            let _savepoint = Savepoint::new(&conn).unwrap();
+            let _transaction = WriteTransaction::new(&conn).unwrap();
             conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
         }
         assert_eq!(count(), 0);
         assert!(conn.is_autocommit());
 
-        let savepoint = Savepoint::new(&conn).unwrap();
+        let transaction = WriteTransaction::new(&conn).unwrap();
+        assert!(!conn.is_autocommit());
         conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
-        savepoint.commit().unwrap();
+        transaction.commit().unwrap();
         assert_eq!(count(), 1);
         assert!(conn.is_autocommit());
 
         // Nested: the inner one is rolled back, the outer one is kept.
-        let outer = Savepoint::new(&conn).unwrap();
+        let outer = WriteTransaction::new(&conn).unwrap();
         conn.execute_batch("INSERT INTO t VALUES (2)").unwrap();
         {
-            let _inner = Savepoint::new(&conn).unwrap();
+            let _inner = WriteTransaction::new(&conn).unwrap();
             conn.execute_batch("INSERT INTO t VALUES (3)").unwrap();
         }
-        outer.commit().unwrap();
         assert_eq!(count(), 2);
+        let inner = WriteTransaction::new(&conn).unwrap();
+        conn.execute_batch("INSERT INTO t VALUES (4)").unwrap();
+        inner.commit().unwrap();
+        // The inner one is not committed for good before the outer one is.
+        assert!(!conn.is_autocommit());
+        outer.commit().unwrap();
+        assert_eq!(count(), 3);
+        assert!(conn.is_autocommit());
+
+        // Nested, with the outer one rolled back: nothing is kept.
+        {
+            let _outer = WriteTransaction::new(&conn).unwrap();
+            let inner = WriteTransaction::new(&conn).unwrap();
+            conn.execute_batch("INSERT INTO t VALUES (5)").unwrap();
+            inner.commit().unwrap();
+        }
+        assert_eq!(count(), 3);
+        assert!(conn.is_autocommit());
+    }
+
+    /// A path of a database file that does not exist yet.
+    fn temporary_database_path(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        std::env::temp_dir().join(format!("rusqlite_gpkg_{name}_{nanos}.sqlite"))
+    }
+
+    #[test]
+    fn write_transaction_ends_even_if_the_commit_fails() {
+        let path = temporary_database_path("commit_fails");
+        let writer = Connection::open(&path).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        writer
+            .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (0)")
+            .unwrap();
+        let count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        // A reader in the middle of a read. With a rollback journal (the
+        // default), nothing can be committed until it is done.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(count(&reader), 1);
+
+        let transaction = WriteTransaction::new(&writer).unwrap();
+        writer.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+        let result = transaction.commit();
+        assert!(
+            matches!(
+                &result,
+                Err(crate::GpkgError::Sql(rusqlite::Error::SqliteFailure(error, _)))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy
+            ),
+            "{result:?}"
+        );
+        // The transaction is over, and its change is undone.
+        assert!(writer.is_autocommit());
+        assert_eq!(count(&writer), 1);
+
+        // Once the reader is done, the connection writes and commits as usual.
+        reader.execute_batch("COMMIT").unwrap();
+        let transaction = WriteTransaction::new(&writer).unwrap();
+        writer.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+        transaction.commit().unwrap();
+        assert!(writer.is_autocommit());
+        assert_eq!(count(&reader), 2);
+
+        drop((writer, reader));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_transaction_takes_the_write_lock_at_once() {
+        let path = temporary_database_path("write_lock");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x)")
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let transaction = WriteTransaction::new(&conn).unwrap();
+        // The transaction reads first, as a rebuild of an R-tree does. If
+        // another connection could write now, the write below would fail
+        // because the transaction would have read an outdated database.
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        let result = other.execute_batch("INSERT INTO t VALUES (1)");
+        assert!(
+            matches!(
+                &result,
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy
+            ),
+            "{result:?}"
+        );
+        conn.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+        transaction.commit().unwrap();
+
+        // The other connection can write again.
+        other.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+
+        drop((conn, other));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// A GeoPackage geometry of a CIRCULARSTRING, which the `wkb` crate can't
+    /// read, with the given envelope in its header.
+    fn circular_string(envelope: Option<[f64; 4]>, is_empty: bool) -> Vec<u8> {
+        let mut flags = 0b0000_0001; // little endian
+        if envelope.is_some() {
+            flags |= 0b0000_0010;
+        }
+        if is_empty {
+            flags |= 0b0001_0000;
+        }
+        let mut blob = vec![b'G', b'P', 0, flags];
+        blob.extend_from_slice(&4326_u32.to_le_bytes());
+        for value in envelope.into_iter().flatten() {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        // CIRCULARSTRING (0 0, 1 1, 2 0), or CIRCULARSTRING EMPTY
+        let coords: &[f64] = if is_empty {
+            &[]
+        } else {
+            &[0.0, 0.0, 1.0, 1.0, 2.0, 0.0]
+        };
+        blob.push(1);
+        blob.extend_from_slice(&8_u32.to_le_bytes());
+        blob.extend_from_slice(&(coords.len() as u32 / 2).to_le_bytes());
+        for value in coords {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        blob
+    }
+
+    /// A feature table and its R-tree, without triggers: the rows are as if
+    /// another tool had written them.
+    fn create_table_with_rtree(conn: &Connection) {
+        conn.execute_batch("CREATE TABLE t (fid INTEGER PRIMARY KEY, geom BLOB)")
+            .unwrap();
+        create_rtree(conn, "rtree_t_geom");
+    }
+
+    #[test]
+    fn rebuild_rtree_indexes_geometries_that_cannot_be_read() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        create_table_with_rtree(&conn);
+        assert!(crate::sql_functions::gpkg_geometry_bounds(&circular_string(None, false)).is_err());
+
+        let mut insert = conn.prepare("INSERT INTO t VALUES (?1, ?2)")?;
+        // By the envelope in the header, whether the R-tree has the row or not.
+        insert.execute((1, circular_string(Some([0.1, 2.1, 0.2, 1.2]), false)))?;
+        insert.execute((2, circular_string(Some([10.0, 12.0, 20.0, 21.0]), false)))?;
+        // By what the R-tree has for the row, if there is no envelope.
+        insert.execute((3, circular_string(None, false)))?;
+        // Not at all if the geometry is empty.
+        insert.execute((4, circular_string(None, true)))?;
+        insert.execute((5, circular_string(Some([f64::NAN; 4]), true)))?;
+        // A geometry that can be read is indexed as ever.
+        let mut wkb = Vec::new();
+        let point = geo_types::Point::new(5.5, 6.5);
+        wkb::writer::write_geometry(&mut wkb, &point, &Default::default())?;
+        let point = crate::gpkg::wkb_to_gpkg_geometry(wkb::reader::Wkb::try_new(&wkb)?, 4326)?;
+        insert.execute((6, point))?;
+        drop(insert);
+        let entries_of_other_tool = [
+            (2, -1.0, 1.0, -1.0, 1.0), // outdated
+            (3, 0.1, 2.1, 0.2, 1.2),
+            (4, 9.0, 9.0, 9.0, 9.0), // outdated
+            (7, 9.0, 9.0, 9.0, 9.0), // of a row that is gone
+        ];
+        insert_rows(&conn, "rtree_t_geom", &entries_of_other_tool);
+        let stored_entry_of_3 = select_rows(&conn, "rtree_t_geom")[1];
+
+        // What SQLite stores for the envelopes and the point.
+        create_rtree(&conn, "expected");
+        let envelopes = [
+            (1, 0.1, 2.1, 0.2, 1.2),
+            (2, 10.0, 12.0, 20.0, 21.0),
+            (6, 5.5, 5.5, 6.5, 6.5),
+        ];
+        insert_rows(&conn, "expected", &envelopes);
+        let expected = select_rows(&conn, "expected");
+
+        for _ in 0..2 {
+            rebuild_rtree(&conn, "t", "geom", "fid")?;
+
+            assert_eq!(rtreecheck(&conn, "rtree_t_geom"), "ok");
+            let rows = select_rows(&conn, "rtree_t_geom");
+            let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
+            assert_eq!(ids, [1, 2, 3, 6]);
+            assert_eq!([rows[0], rows[1], rows[3]], expected[..]);
+            // Kept as it is, also by the second rebuild.
+            assert_eq!(rows[2], stored_entry_of_3);
+        }
+
+        // The R-tree is still one that SQLite can use and modify.
+        conn.execute("DELETE FROM rtree_t_geom WHERE id = 3", [])?;
+        assert_eq!(rtreecheck(&conn, "rtree_t_geom"), "ok");
+        assert_eq!(select_rows(&conn, "rtree_t_geom").len(), 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_rtree_fails_if_nothing_tells_the_bounding_box() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_table_with_rtree(&conn);
+        conn.execute(
+            "INSERT INTO t VALUES (1, ?1)",
+            [circular_string(None, false)],
+        )
+        .unwrap();
+        // The entry of another row is of no use.
+        insert_rows(&conn, "rtree_t_geom", &[(2, 0.0, 1.0, 0.0, 1.0)]);
+
+        let result = rebuild_rtree(&conn, "t", "geom", "fid");
+        assert!(
+            matches!(result, Err(crate::GpkgError::Wkb(_))),
+            "{result:?}"
+        );
     }
 }

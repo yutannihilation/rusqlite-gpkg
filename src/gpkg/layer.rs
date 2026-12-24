@@ -1,7 +1,7 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_features, sql_update_row};
-use crate::rtree::{DeferredRtree, Savepoint, has_rtree, rebuild_rtree};
+use crate::rtree::{DeferredRtree, WriteTransaction, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use rusqlite::types::Type;
@@ -225,6 +225,12 @@ impl GpkgLayer {
     ///   tool without it), this is only the transaction.
     /// - Methods that start a transaction of their own, such as
     ///   [`Gpkg::delete_layer()`][crate::Gpkg::delete_layer], fail within `f`.
+    /// - The transaction takes the write lock of the database before `f` runs
+    ///   and holds it until `bulk_write()` returns. Other connections can read
+    ///   in the meantime, but not write.
+    /// - A geometry that this crate can't read (e.g. a curve written by another
+    ///   tool) is indexed by the envelope in its header. If it has none, the
+    ///   feature keeps the entry that it has in the index.
     ///
     /// Example:
     /// ```no_run
@@ -286,14 +292,14 @@ impl GpkgLayer {
                 layer_name: self.layer_name.clone(),
             });
         }
-        let savepoint = Savepoint::new(&self.conn)?;
+        let transaction = WriteTransaction::new(&self.conn)?;
         rebuild_rtree(
             &self.conn,
             &self.layer_name,
             &self.geometry_column,
             &self.primary_key_column,
         )?;
-        savepoint.commit()
+        transaction.commit()
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -1444,6 +1450,81 @@ mod tests {
     }
 
     #[test]
+    fn bulk_write_on_layer_with_geometry_that_cannot_be_read() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "curves")?;
+        insert_samples(&layer, 0..10)?;
+        let triggers_before = triggers(&layer)?;
+
+        // A CIRCULARSTRING, which the `wkb` crate can't read, with an envelope
+        // far from the samples in its header.
+        let window = [500.0_f64, 502.0, 500.0, 501.0];
+        let mut curve = vec![b'G', b'P', 0, 0b0000_0011];
+        curve.extend_from_slice(&4326_u32.to_le_bytes());
+        for value in window {
+            curve.extend_from_slice(&value.to_le_bytes());
+        }
+        curve.push(1);
+        curve.extend_from_slice(&8_u32.to_le_bytes());
+        curve.extend_from_slice(&3_u32.to_le_bytes());
+        for value in [500.0_f64, 500.0, 501.0, 501.0, 502.0, 500.0] {
+            curve.extend_from_slice(&value.to_le_bytes());
+        }
+        assert!(matches!(
+            crate::gpkg::gpkg_geometry_to_wkb(&curve),
+            Err(GpkgError::Wkb(_))
+        ));
+
+        // Insert it as another tool would have: the triggers of this crate
+        // can't read it, so they are put aside for it.
+        for (name, _) in &triggers_before {
+            layer
+                .conn
+                .execute_batch(&format!(r#"DROP TRIGGER "{name}""#))?;
+        }
+        layer
+            .conn
+            .execute("INSERT INTO curves (fid, geom) VALUES (1000, ?1)", [&curve])?;
+        layer.conn.execute(
+            "INSERT INTO rtree_curves_geom VALUES (1000, 500, 502, 500, 501)",
+            [],
+        )?;
+        for (_, sql) in &triggers_before {
+            layer.conn.execute_batch(sql)?;
+        }
+        let rows_before = rtree_rows(&layer)?;
+        assert_eq!(rows_before.last().map(|row| row.0), Some(1000));
+
+        // Such a row doesn't keep insert() from working, so it must not keep
+        // bulk_write() and rebuild_spatial_index() from working, either.
+        layer.insert(sample_geometry(10), params![])?;
+        layer.bulk_write(|| insert_samples(&layer, 11..20))?;
+        layer.rebuild_spatial_index()?;
+
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert_eq!(feature_ids(&layer)?.len(), 21);
+        assert_eq!(rtree_window(&layer, window)?, [1000]);
+        let (curves, others): (Vec<_>, Vec<_>) = rtree_rows(&layer)?
+            .into_iter()
+            .partition(|row| row.0 == 1000);
+        assert_eq!(curves[..], rows_before[rows_before.len() - 1..]);
+
+        // The rest of the index has the same boxes as if every row had been
+        // inserted one by one. (The ids differ: they go on from 1000.)
+        let expected = create_layer_of_any_geometry(&gpkg, "expected")?;
+        insert_samples(&expected, 0..20)?;
+        let boxes = |rows: Vec<RtreeRow>| -> Vec<_> {
+            rows.into_iter()
+                .map(|row| (row.1, row.2, row.3, row.4))
+                .collect()
+        };
+        assert_eq!(boxes(others), boxes(rtree_rows(&expected)?));
+
+        Ok(())
+    }
+
+    #[test]
     fn bulk_write_on_geopackage_written_by_gdal() -> Result<()> {
         let gpkg = Gpkg::from_bytes(std::fs::read(generated_gpkg_path()).expect("read the file"))?;
         let layer = gpkg.get_layer("points")?;
@@ -1537,6 +1618,70 @@ mod tests {
         assert_eq!(feature_ids(&layer)?.len(), 10);
         assert!(triggers(&layer)?.is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_that_cannot_be_committed_leaves_the_connection_usable() -> Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rusqlite_gpkg_bulk_commit_{nanos}.gpkg"));
+        std::fs::copy(generated_gpkg_path(), &path).expect("copy the file");
+
+        let gpkg = Gpkg::open(&path)?;
+        let layer = gpkg.get_layer("points")?;
+        layer.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let triggers_before = triggers(&layer)?;
+        let rows_before = rtree_rows(&layer)?;
+
+        // Another connection in the middle of a read. With a rollback journal,
+        // nothing can be committed until it is done.
+        let reader = rusqlite::Connection::open(&path)?;
+        let count = |conn: &rusqlite::Connection| -> rusqlite::Result<i64> {
+            conn.query_row("SELECT count(*) FROM points", [], |row| row.get(0))
+        };
+        reader.execute_batch("PRAGMA journal_mode = DELETE; BEGIN")?;
+        assert_eq!(count(&reader)?, 5);
+
+        let insert = || {
+            layer.insert(
+                Point::new(1.0, 2.0),
+                params!["bulk", 1_i64, 0.5_f64, true, "note"],
+            )
+        };
+        let is_busy = |result: &Result<()>| {
+            matches!(
+                result,
+                Err(GpkgError::Sql(rusqlite::Error::SqliteFailure(error, _)))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy
+            )
+        };
+        let result = layer.bulk_write(insert);
+        assert!(is_busy(&result), "{result:?}");
+        let result = layer.rebuild_spatial_index();
+        assert!(is_busy(&result), "{result:?}");
+
+        // The transactions are over, and nothing of them is left.
+        assert!(layer.conn.is_autocommit());
+        assert_eq!(count(&layer.conn)?, 5);
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert_eq!(rtree_rows(&layer)?, rows_before);
+
+        // Once the reader is done, what is written is committed as usual.
+        reader.execute_batch("COMMIT")?;
+        insert()?;
+        assert_eq!(count(&reader)?, 6);
+        layer.bulk_write(insert)?;
+        layer.rebuild_spatial_index()?;
+        assert!(layer.conn.is_autocommit());
+        assert_eq!(count(&reader)?, 7);
+        assert_eq!(rtree_rows(&layer)?.len(), 7);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+
+        drop((layer, gpkg, reader));
+        let _ = std::fs::remove_file(&path);
         Ok(())
     }
 

@@ -74,6 +74,10 @@ VALUES
 ";
 
 #[cfg(feature = "arrow")]
+pub(crate) const SQL_SELECT_Z_AND_M: &str =
+    "SELECT z, m FROM gpkg_geometry_columns WHERE table_name = ?1";
+
+#[cfg(feature = "arrow")]
 pub(crate) const SQL_SET_Z_OPTIONAL: &str =
     "UPDATE gpkg_geometry_columns SET z = 2 WHERE table_name = ?1";
 
@@ -129,6 +133,17 @@ ORDER BY name
 // columns add columns.
 pub(crate) const SQL_RTREE_COLUMN_COUNTS: &str =
     "SELECT count(*), coalesce(sum(type = 'REAL'), 0) FROM pragma_table_info(?1)";
+
+// The transaction of a bulk write (see `WriteTransaction`): a transaction that
+// takes the write lock at once, or a savepoint if it is within a transaction.
+pub(crate) const SQL_BEGIN_IMMEDIATE: &str = "BEGIN IMMEDIATE";
+pub(crate) const SQL_COMMIT: &str = "COMMIT";
+pub(crate) const SQL_ROLLBACK: &str = "ROLLBACK";
+pub(crate) const SQL_SAVEPOINT: &str = "SAVEPOINT rusqlite_gpkg";
+pub(crate) const SQL_RELEASE_SAVEPOINT: &str = "RELEASE rusqlite_gpkg";
+// ROLLBACK TO undoes the changes but keeps the savepoint open.
+pub(crate) const SQL_ROLLBACK_TO_SAVEPOINT: &str =
+    "ROLLBACK TO rusqlite_gpkg; RELEASE rusqlite_gpkg";
 
 pub(crate) const SQL_DELETE_GPKG_CONTENTS: &str = "DELETE FROM gpkg_contents WHERE table_name = ?1";
 
@@ -607,6 +622,15 @@ pub(crate) fn sql_select_id_and_geometry(
         t = quote_identifier(table),
         c = quote_identifier(geom_column),
         i = quote_identifier(id_column),
+    )
+}
+
+/// Select the bounding box that the R-tree named `rtree` (not quoted) has for
+/// the row ?1.
+pub(crate) fn sql_select_rtree_entry(rtree: &str) -> String {
+    format!(
+        "SELECT minx, maxx, miny, maxy FROM {} WHERE id = ?1",
+        quote_identifier(rtree)
     )
 }
 
