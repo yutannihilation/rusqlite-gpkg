@@ -520,7 +520,7 @@ impl GpkgTilePyramid {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::GpkgTile;
     use crate::Gpkg;
     use crate::error::GpkgError;
@@ -579,7 +579,7 @@ mod tests {
     }
 
     // A lossless WebP header.
-    fn webp(width: u32, height: u32, fill: u8) -> Vec<u8> {
+    pub(in crate::gpkg) fn webp(width: u32, height: u32, fill: u8) -> Vec<u8> {
         let mut data = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0".to_vec();
         data.push(0x2F);
         data.extend_from_slice(&((width - 1) | ((height - 1) << 14)).to_le_bytes());

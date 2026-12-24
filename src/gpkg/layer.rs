@@ -8,8 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Wkb;
 
-use super::GpkgFeature;
-use super::feature::{geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
+use super::{GpkgFeature, geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
 
@@ -153,7 +152,7 @@ impl GpkgLayer {
         G: GeometryTrait<T = f64>,
         P: IntoIterator<Item = &'p Value>,
     {
-        self.write_row(&self.insert_sql, properties, None, || {
+        self.write_row(properties, None, || {
             geometry_to_gpkg_geometry(&geometry, self.srs_id)
         })
     }
@@ -186,9 +185,7 @@ impl GpkgLayer {
     where
         P: IntoIterator<Item = &'p Value>,
     {
-        self.write_row(&self.insert_sql, properties, None, || {
-            wkb_to_gpkg_geometry(wkb, self.srs_id)
-        })
+        self.write_row(properties, None, || wkb_to_gpkg_geometry(wkb, self.srs_id))
     }
 
     /// Update the feature with geometry and ordered property values.
@@ -208,7 +205,7 @@ impl GpkgLayer {
         G: GeometryTrait<T = f64>,
         P: IntoIterator<Item = &'p Value>,
     {
-        self.write_row(&self.update_sql, properties, Some(id), || {
+        self.write_row(properties, Some(id), || {
             geometry_to_gpkg_geometry(&geometry, self.srs_id)
         })
     }
@@ -233,16 +230,15 @@ impl GpkgLayer {
     where
         P: IntoIterator<Item = &'p Value>,
     {
-        self.write_row(&self.update_sql, properties, Some(id), || {
+        self.write_row(properties, Some(id), || {
             wkb_to_gpkg_geometry(wkb, self.srs_id)
         })
     }
 
-    /// Run the insert or update statement. `encode_geometry` is called only
-    /// after the other arguments are checked.
+    /// Update the feature if `id` is given; otherwise, insert a new one.
+    /// `encode_geometry` is called only after the other arguments are checked.
     fn write_row<'p, P>(
         &self,
-        sql: &str,
         properties: P,
         id: Option<i64>,
         encode_geometry: impl FnOnce() -> Result<Vec<u8>>,
@@ -259,6 +255,10 @@ impl GpkgLayer {
 
         self.ensure_writable()?;
 
+        let sql = match id {
+            Some(_) => &self.update_sql,
+            None => &self.insert_sql,
+        };
         let params = params_from_geom_and_properties(encode_geometry()?, properties, id);
         let mut stmt = self.conn.prepare_cached(sql)?;
         stmt.execute(params)?;
@@ -385,7 +385,7 @@ pub(crate) fn row_to_feature(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::GpkgError;
     use crate::Result;
     use crate::Value;
@@ -1030,9 +1030,13 @@ mod tests {
         Ok(())
     }
 
-    fn points_layer(gpkg: &Gpkg) -> Result<crate::GpkgLayer> {
+    /// Create a layer of XY points with an integer property `value`.
+    pub(in crate::gpkg) fn create_points(
+        gpkg: &Gpkg,
+        layer_name: &str,
+    ) -> Result<crate::GpkgLayer> {
         gpkg.create_layer(
-            "points",
+            layer_name,
             "geom",
             GeometryType::Point,
             DimensionSpec::xy(),
@@ -1055,7 +1059,7 @@ mod tests {
     #[test]
     fn insert_wkb_and_update_wkb_store_the_same_as_insert() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
-        let layer = points_layer(&gpkg)?;
+        let layer = create_points(&gpkg, "points")?;
 
         let mut buf = Vec::new();
         wkb::writer::write_geometry(&mut buf, &Point::new(1.0, 2.0), &Default::default())?;
@@ -1087,7 +1091,7 @@ mod tests {
     #[test]
     fn insert_wkb_keeps_big_endian_wkb() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
-        let layer = points_layer(&gpkg)?;
+        let layer = create_points(&gpkg, "points")?;
 
         let mut buf = Vec::new();
         let options = wkb::writer::WriteOptions {
@@ -1133,7 +1137,7 @@ mod tests {
                 }
 
                 let gpkg = Gpkg::open_in_memory()?;
-                let layer = points_layer(&gpkg)?;
+                let layer = create_points(&gpkg, "points")?;
                 layer.insert_wkb(&Wkb::try_new(&buf)?, params![1])?;
 
                 let expected = Wkt::<f64>::from_str(expected).expect("valid WKT");
@@ -1154,7 +1158,7 @@ mod tests {
         let wkb = Wkb::try_new(&buf)?;
 
         let gpkg = Gpkg::open_in_memory()?;
-        let layer = points_layer(&gpkg)?;
+        let layer = create_points(&gpkg, "points")?;
         for result in [
             layer.insert_wkb(&wkb, params![1, 2]),
             layer.update_wkb(&wkb, params![1, 2], 1),

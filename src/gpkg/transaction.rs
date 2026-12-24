@@ -14,14 +14,14 @@ use std::ops::Deref;
 /// Nested transactions share a savepoint name; SQLite resolves it to the
 /// innermost one. This relies on them being finished in the reverse order of
 /// their creation, so this type must not be exposed to users.
-pub(crate) struct Transaction<'a> {
+pub(super) struct Transaction<'a> {
     conn: &'a Connection,
     is_nested: bool,
     is_committed: bool,
 }
 
 impl<'a> Transaction<'a> {
-    pub(crate) fn begin(conn: &'a Connection) -> Result<Self> {
+    pub(super) fn begin(conn: &'a Connection) -> Result<Self> {
         let is_nested = !conn.is_autocommit();
         if is_nested {
             conn.execute_batch("SAVEPOINT rusqlite_gpkg")?;
@@ -36,7 +36,7 @@ impl<'a> Transaction<'a> {
     }
 
     /// Commit the changes. If this fails, they are rolled back.
-    pub(crate) fn commit(mut self) -> Result<()> {
+    pub(super) fn commit(mut self) -> Result<()> {
         if self.is_nested {
             self.conn.execute_batch("RELEASE rusqlite_gpkg")?;
         } else {
@@ -75,23 +75,11 @@ impl Drop for Transaction<'_> {
 #[cfg(test)]
 mod tests {
     use crate::gpkg::Gpkg;
-    use crate::types::{ColumnSpec, ColumnType, DimensionSpec, TileFormat, TileMatrixSet};
-    use crate::{GeometryType, GpkgError, GpkgLayer, Result, params};
+    use crate::gpkg::layer::tests::create_points;
+    use crate::gpkg::tile_pyramid::tests::webp;
+    use crate::types::{TileFormat, TileMatrixSet};
+    use crate::{GpkgError, GpkgLayer, Result, params};
     use geo_types::Point;
-
-    fn create_points(gpkg: &Gpkg, layer_name: &str) -> Result<GpkgLayer> {
-        gpkg.create_layer(
-            layer_name,
-            "geom",
-            GeometryType::Point,
-            DimensionSpec::xy(),
-            4326,
-            &[ColumnSpec {
-                name: "value".to_string(),
-                column_type: ColumnType::Integer,
-            }],
-        )
-    }
 
     fn values(layer: &GpkgLayer) -> Result<Vec<i64>> {
         layer
@@ -218,16 +206,12 @@ mod tests {
         create_points(&gpkg, "points")?;
         let extent = [139.0, 35.0, 140.0, 36.0];
         let tile_matrix_set = TileMatrixSet::for_raster(4326, extent, (256, 256), 256)?;
-        // The header of a lossless WebP image of 256 x 256 pixels.
-        let mut webp = b"RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f".to_vec();
-        webp.extend_from_slice(&(255u32 | (255 << 14)).to_le_bytes());
-        webp.push(0);
 
         gpkg.transaction(|| {
             gpkg.create_tile_pyramid("deleted", &tile_matrix_set)?;
             gpkg.delete_tile_pyramid("deleted")?;
             let tiles = gpkg.create_tile_pyramid("tiles", &tile_matrix_set)?;
-            tiles.put_tile(0, 0, 0, &webp)?;
+            tiles.put_tile(0, 0, 0, &webp(256, 256, 0))?;
             gpkg.delete_layer("points")
         })?;
 

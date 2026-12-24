@@ -3,7 +3,7 @@ use arrow_schema::SchemaRef;
 
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
-use crate::gpkg::{GpkgAttributeTable, Transaction};
+use crate::gpkg::GpkgAttributeTable;
 use crate::types::{ColumnSpec, ColumnType};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage attribute table (no geometry).
@@ -55,25 +55,19 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     /// created either. To write multiple batches in one transaction, use
     /// [`Gpkg::transaction`].
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        // Rolled back on drop unless committed.
-        let tx = Transaction::begin(&self.gpkg.conn)?;
-
-        // Keep the new state only after the table creation is committed.
-        let new_state = match self.state {
-            Some(_) => None,
-            None => Some(self.initialize(batch.schema())?),
-        };
-        let state = new_state
-            .as_ref()
-            .or(self.state.as_ref())
-            .expect("either of them must be Some");
-        self.write_batch(state, batch)?;
-
-        tx.commit()?;
-        if new_state.is_some() {
-            self.state = new_state;
+        match &self.state {
+            Some(state) => self.gpkg.transaction(|| self.write_batch(state, batch)),
+            None => {
+                let state = self.gpkg.transaction(|| {
+                    let state = self.initialize(batch.schema())?;
+                    self.write_batch(&state, batch)?;
+                    Ok::<_, GpkgError>(state)
+                })?;
+                // Keep the state only after the table creation is committed.
+                self.state = Some(state);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn initialize(&self, schema: SchemaRef) -> Result<AttributeWriterState> {

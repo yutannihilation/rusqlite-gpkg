@@ -5,7 +5,7 @@ use wkb::reader::Dimension;
 
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
-use crate::gpkg::{GpkgLayer, Transaction, wkb_to_gpkg_geometry};
+use crate::gpkg::{GpkgLayer, wkb_to_gpkg_geometry};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 
@@ -85,25 +85,19 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// created either. To write multiple batches in one transaction, use
     /// [`Gpkg::transaction`].
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        // Rolled back on drop unless committed.
-        let tx = Transaction::begin(&self.gpkg.conn)?;
-
-        // Keep the new state only after the layer creation is committed.
-        let new_state = match self.state {
-            Some(_) => None,
-            None => Some(self.initialize(batch.schema())?),
-        };
-        let state = new_state
-            .as_ref()
-            .or(self.state.as_ref())
-            .expect("either of them must be Some");
-        self.write_batch(state, batch)?;
-
-        tx.commit()?;
-        if new_state.is_some() {
-            self.state = new_state;
+        match &self.state {
+            Some(state) => self.gpkg.transaction(|| self.write_batch(state, batch)),
+            None => {
+                let state = self.gpkg.transaction(|| {
+                    let state = self.initialize(batch.schema())?;
+                    self.write_batch(&state, batch)?;
+                    Ok::<_, GpkgError>(state)
+                })?;
+                // Keep the state only after the layer creation is committed.
+                self.state = Some(state);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn initialize(&self, schema: SchemaRef) -> Result<WriterState> {
@@ -163,15 +157,14 @@ impl<'a> ArrowGpkgWriter<'a> {
         Ok(())
     }
 
+    /// Insert the rows. This must be called in a transaction, so that a failure
+    /// never leaves a Z or M row in a layer that prohibits it.
     fn write_batch(&self, state: &WriterState, batch: &RecordBatch) -> Result<()> {
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
         let num_params = 1 + state.property_col_indices.len();
         let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);
-        // Whether `z` and `m` in `gpkg_geometry_columns` are already changed to
-        // optional. This is not kept across batches, because the change is
-        // reverted if the transaction is rolled back.
-        let mut z_optional = false;
-        let mut m_optional = false;
+        let mut has_z = false;
+        let mut has_m = false;
 
         for row_idx in 0..batch.num_rows() {
             params.clear();
@@ -184,6 +177,8 @@ impl<'a> ArrowGpkgWriter<'a> {
             let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
             let wkb = wkb::reader::Wkb::try_new(wkb_bytes)?;
             let dimension = wkb.dimension();
+            has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
+            has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
             let geom_blob = wkb_to_gpkg_geometry(&wkb, state.srs_id)?;
             params.push(rusqlite::types::Value::Blob(geom_blob));
 
@@ -193,19 +188,13 @@ impl<'a> ArrowGpkgWriter<'a> {
                 params.push(extract_value(array, row_idx)?);
             }
 
-            let has_z = matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
-            let has_m = matches!(dimension, Dimension::Xym | Dimension::Xyzm);
-            for (has_value, is_optional, sql) in [
-                (has_z, &mut z_optional, SQL_SET_Z_OPTIONAL),
-                (has_m, &mut m_optional, SQL_SET_M_OPTIONAL),
-            ] {
-                if has_value && !*is_optional {
-                    self.gpkg.conn.execute(sql, [&self.layer_name])?;
-                    *is_optional = true;
-                }
-            }
-
             stmt.execute(rusqlite::params_from_iter(&params))?;
+        }
+
+        for (has_value, sql) in [(has_z, SQL_SET_Z_OPTIONAL), (has_m, SQL_SET_M_OPTIONAL)] {
+            if has_value {
+                self.gpkg.conn.execute(sql, [&self.layer_name])?;
+            }
         }
         Ok(())
     }
@@ -589,12 +578,24 @@ mod tests {
     }
 
     fn make_wkt_batch(wkts: &[&str]) -> RecordBatch {
-        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len());
+        make_batch(wkts, false)
+    }
+
+    /// A batch whose last geometry is null, which the writer rejects.
+    fn make_failing_batch(wkts: &[&str]) -> RecordBatch {
+        make_batch(wkts, true)
+    }
+
+    fn make_batch(wkts: &[&str], append_null: bool) -> RecordBatch {
+        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len() + 1);
         for wkt in wkts {
             let geometry = Wkt::<f64>::from_str(wkt).expect("valid WKT");
             let mut wkb_bytes = Vec::new();
             wkb::writer::write_geometry(&mut wkb_bytes, &geometry, &Default::default()).unwrap();
             builder.push_wkb(Some(&wkb_bytes)).unwrap();
+        }
+        if append_null {
+            builder.push_wkb(None).unwrap();
         }
         let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
         RecordBatch::try_new(schema, vec![builder.finish().into_array_ref()]).expect("valid batch")
@@ -678,20 +679,6 @@ mod tests {
 
         writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
         assert_layer_dimensions(&gpkg, "batches", (2, 0), &[Dimension::Xy, Dimension::Xyz])
-    }
-
-    /// A batch whose last geometry is null, which the writer rejects.
-    fn make_failing_batch(wkts: &[&str]) -> RecordBatch {
-        let valid = make_wkt_batch(wkts);
-        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len() + 1);
-        let geoms = valid.column(0);
-        for i in 0..valid.num_rows() {
-            let bytes = super::extract_wkb_bytes(geoms, i).expect("WKB");
-            builder.push_wkb(Some(bytes)).unwrap();
-        }
-        builder.push_wkb(None).unwrap();
-        RecordBatch::try_new(valid.schema(), vec![builder.finish().into_array_ref()])
-            .expect("valid batch")
     }
 
     #[test]
