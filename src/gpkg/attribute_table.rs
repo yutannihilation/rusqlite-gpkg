@@ -2,7 +2,6 @@ use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_attribute_rows, sql_update_row};
 use crate::types::ColumnSpec;
-use rusqlite::types::Type;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -31,12 +30,7 @@ impl GpkgAttributeTable {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |row| {
-                row_to_attribute_row(
-                    row,
-                    &self.property_columns,
-                    &self.primary_key_column,
-                    &self.property_index_by_name,
-                )
+                row_to_attribute_row(row, &self.property_columns, &self.property_index_by_name)
             })?
             .collect::<rusqlite::Result<Vec<GpkgAttributeRow>>>()?;
 
@@ -132,40 +126,13 @@ const PRIMARY_INDEX: usize = 0;
 fn row_to_attribute_row(
     row: &rusqlite::Row<'_>,
     property_columns: &[ColumnSpec],
-    primary_key_column: &str,
     property_index_by_name: &Rc<HashMap<String, usize>>,
 ) -> std::result::Result<GpkgAttributeRow, rusqlite::Error> {
-    let mut id: Option<i64> = None;
+    let id = row.get(PRIMARY_INDEX)?;
     let mut properties = Vec::with_capacity(property_columns.len());
-    let row_len = property_columns.len() + 1;
-
-    for idx in 0..row_len {
-        let value_ref = row.get_ref(idx)?;
-        let value = Value::from(value_ref);
-
-        if idx == PRIMARY_INDEX {
-            match &value {
-                Value::Integer(value) => id = Some(*value),
-                _ => {
-                    return Err(rusqlite::Error::InvalidColumnType(
-                        idx,
-                        primary_key_column.to_string(),
-                        value_ref.data_type(),
-                    ));
-                }
-            }
-        } else {
-            properties.push(value);
-        }
+    for i in 0..property_columns.len() {
+        properties.push(row.get(i + 1)?);
     }
-
-    let id = id.ok_or_else(|| {
-        rusqlite::Error::InvalidColumnType(
-            PRIMARY_INDEX,
-            primary_key_column.to_string(),
-            Type::Null,
-        )
-    })?;
 
     Ok(GpkgAttributeRow {
         id,
@@ -413,6 +380,25 @@ mod tests {
         let tables = gpkg.list_attribute_tables()?;
         assert!(tables.is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn returns_error_for_invalid_utf8() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = vec![ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        let table = gpkg.create_attribute_table("observations", &columns)?;
+        table.insert(params!["alpha"])?;
+        gpkg.conn
+            .execute("UPDATE observations SET name = CAST(x'fffe' AS TEXT)", [])?;
+
+        assert!(matches!(
+            table.rows(),
+            Err(GpkgError::Sql(rusqlite::Error::Utf8Error(1, _)))
+        ));
         Ok(())
     }
 

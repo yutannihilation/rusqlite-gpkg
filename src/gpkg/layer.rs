@@ -3,7 +3,6 @@ use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_features, sql_update_row};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
-use rusqlite::types::Type;
 use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Wkb;
@@ -68,13 +67,7 @@ impl GpkgLayer {
         let mut stmt = self.conn.prepare(sql)?;
         let features = stmt
             .query_map([], |row| {
-                row_to_feature(
-                    row,
-                    &self.property_columns,
-                    &self.geometry_column,
-                    &self.primary_key_column,
-                    &self.property_index_by_name,
-                )
+                row_to_feature(row, &self.property_columns, &self.property_index_by_name)
             })?
             .collect::<rusqlite::Result<Vec<GpkgFeature>>>()?;
 
@@ -85,7 +78,8 @@ impl GpkgLayer {
     ///
     /// This is intended for large layers where allocating a single `Vec<GpkgFeature>`
     /// could be expensive. Each iterator item is a `Vec<GpkgFeature>` with up to
-    /// `batch_size` features.
+    /// `batch_size` features. `batch_size` must be greater than zero; otherwise, this
+    /// returns [`GpkgError::InvalidBatchSize`].
     ///
     /// Example:
     /// ```no_run
@@ -103,6 +97,10 @@ impl GpkgLayer {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn features_batch<'a>(&'a self, batch_size: u32) -> Result<GpkgFeatureBatchIterator<'a>> {
+        if batch_size == 0 {
+            return Err(GpkgError::InvalidBatchSize);
+        }
+
         let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
         let sql = sql_select_features(
             &self.layer_name,
@@ -266,61 +264,14 @@ impl GpkgLayer {
 pub(crate) fn row_to_feature(
     row: &rusqlite::Row<'_>,
     property_columns: &[ColumnSpec],
-    geometry_column: &str,
-    primary_key_column: &str,
     property_index_by_name: &Rc<HashMap<String, usize>>,
 ) -> std::result::Result<GpkgFeature, rusqlite::Error> {
-    let mut id: Option<i64> = None;
-    let mut geometry: Option<Vec<u8>> = None;
+    let geometry = row.get(GEOMETRY_INDEX)?;
+    let id = row.get(PRIMARY_INDEX)?;
     let mut properties = Vec::with_capacity(property_columns.len());
-    let row_len = property_columns.len() + 2;
-
-    for idx in 0..row_len {
-        let value_ref = row.get_ref(idx)?;
-        let value = Value::from(value_ref);
-        let name = if idx == GEOMETRY_INDEX {
-            geometry_column
-        } else if idx == PRIMARY_INDEX {
-            primary_key_column
-        } else {
-            property_columns[idx - 2].name.as_str()
-        };
-
-        if idx == GEOMETRY_INDEX {
-            match value {
-                Value::Blob(bytes) => geometry = Some(bytes),
-                Value::Null => geometry = None,
-                _ => {
-                    return Err(rusqlite::Error::InvalidColumnType(
-                        idx,
-                        name.to_string(),
-                        value_ref.data_type(),
-                    ));
-                }
-            }
-        } else if idx == PRIMARY_INDEX {
-            match &value {
-                Value::Integer(value) => id = Some(*value),
-                _ => {
-                    return Err(rusqlite::Error::InvalidColumnType(
-                        idx,
-                        name.to_string(),
-                        value_ref.data_type(),
-                    ));
-                }
-            }
-        } else {
-            properties.push(value);
-        }
+    for i in 0..property_columns.len() {
+        properties.push(row.get(i + 2)?);
     }
-
-    let id = id.ok_or_else(|| {
-        rusqlite::Error::InvalidColumnType(
-            PRIMARY_INDEX,
-            primary_key_column.to_string(),
-            Type::Null,
-        )
-    })?;
 
     Ok(GpkgFeature {
         id,
@@ -897,6 +848,40 @@ mod tests {
             .unwrap();
         assert_eq!(col.column_type, ColumnType::Blob);
 
+        Ok(())
+    }
+
+    #[test]
+    fn returns_error_for_invalid_utf8() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = vec![ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        layer.insert(Point::new(1.0, 2.0), params!["alpha"])?;
+        gpkg.conn
+            .execute("UPDATE points SET name = CAST(x'fffe' AS TEXT)", [])?;
+
+        // Columns are selected as geometry, primary key, and then properties.
+        assert!(matches!(
+            layer.features(),
+            Err(GpkgError::Sql(rusqlite::Error::Utf8Error(2, _)))
+        ));
+
+        let mut batches = layer.features_batch(10)?;
+        assert!(matches!(
+            batches.next(),
+            Some(Err(GpkgError::Sql(rusqlite::Error::Utf8Error(2, _))))
+        ));
+        assert!(batches.next().is_none());
         Ok(())
     }
 

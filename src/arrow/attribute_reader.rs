@@ -24,9 +24,7 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
     /// `batch_size` must be greater than zero.
     pub fn new(gpkg: &'a Gpkg, table_name: &str, batch_size: u32) -> crate::error::Result<Self> {
         if batch_size == 0 {
-            return Err(GpkgError::GeoArrow(
-                "batch_size must be greater than zero".to_string(),
-            ));
+            return Err(GpkgError::InvalidBatchSize);
         }
         let table = gpkg.get_attribute_table(table_name)?;
         let columns = table.property_columns.iter().map(|spec| spec.name.as_str());
@@ -303,11 +301,23 @@ impl AttributeRecordBatchBuilder {
 mod tests {
     use super::ArrowGpkgAttributeReader;
     use crate::Result;
+    use crate::error::GpkgError;
     use crate::gpkg::Gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType};
     use arrow_array::{Int64Array, StringArray};
     use arrow_schema::DataType;
+
+    #[test]
+    fn rejects_zero_batch_size() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_attribute_table("observations", &[])?;
+        assert!(matches!(
+            ArrowGpkgAttributeReader::new(&gpkg, "observations", 0),
+            Err(GpkgError::InvalidBatchSize)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn reads_attribute_table_as_record_batch() -> Result<()> {
