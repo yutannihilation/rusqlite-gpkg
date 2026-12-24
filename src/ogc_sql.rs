@@ -111,6 +111,29 @@ SELECT EXISTS(
 )
 ";
 
+// The names and the CREATE statements of the triggers of the R-tree named ?2
+// on table ?1. See SQL_RTREE_TRIGGER_EXISTS for which triggers these are.
+pub(crate) const SQL_SELECT_RTREE_TRIGGERS: &str = "
+SELECT name, sql FROM sqlite_master
+WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
+  AND name COLLATE NOCASE IN (
+    ?2 || '_insert', ?2 || '_update1', ?2 || '_update2', ?2 || '_update3', ?2 || '_update4',
+    ?2 || '_update5', ?2 || '_update6', ?2 || '_update7', ?2 || '_delete'
+  )
+ORDER BY name
+";
+
+// The transaction of a bulk write (see `WriteTransaction`): a transaction that
+// takes the write lock at once, or a savepoint if it is within a transaction.
+pub(crate) const SQL_BEGIN_IMMEDIATE: &str = "BEGIN IMMEDIATE";
+pub(crate) const SQL_COMMIT: &str = "COMMIT";
+pub(crate) const SQL_ROLLBACK: &str = "ROLLBACK";
+pub(crate) const SQL_SAVEPOINT: &str = "SAVEPOINT rusqlite_gpkg";
+pub(crate) const SQL_RELEASE_SAVEPOINT: &str = "RELEASE rusqlite_gpkg";
+// ROLLBACK TO undoes the changes but keeps the savepoint open.
+pub(crate) const SQL_ROLLBACK_TO_SAVEPOINT: &str =
+    "ROLLBACK TO rusqlite_gpkg; RELEASE rusqlite_gpkg";
+
 pub(crate) const SQL_DELETE_GPKG_CONTENTS: &str = "DELETE FROM gpkg_contents WHERE table_name = ?1";
 
 pub(crate) const SQL_DELETE_GPKG_GEOMETRY_COLUMNS: &str =
@@ -567,6 +590,14 @@ END;",
         c = quote_identifier(geom_column),
         i = quote_identifier(id_column),
     )
+}
+
+pub(crate) fn gpkg_rtree_clear_sql(table: &str, geom_column: &str) -> String {
+    format!("DELETE FROM {};", rtree_identifier(table, geom_column, ""))
+}
+
+pub(crate) fn sql_drop_trigger(trigger_name: &str) -> String {
+    format!("DROP TRIGGER {}", quote_identifier(trigger_name))
 }
 
 pub(crate) fn execute_rtree_sqls(
