@@ -1,7 +1,7 @@
 use super::tile::GpkgTile;
 #[cfg(feature = "image")]
 use super::tile::decode_tile_bytes;
-use super::transaction::Transaction;
+use super::transaction::{GpkgConnection, Transaction};
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     EXTENSION_WEBP, SQL_SELECT_GPKG_CONTENTS_EXTENT, SQL_UPDATE_GPKG_CONTENTS_EXTENT,
@@ -151,7 +151,7 @@ pub(super) fn has_other_zoom_intervals(matrices: &[TileMatrix]) -> bool {
 /// absent.
 #[derive(Debug)]
 pub struct GpkgTilePyramid {
-    pub(super) conn: Rc<rusqlite::Connection>,
+    pub(super) conn: Rc<GpkgConnection>,
     pub(super) is_read_only: bool,
     // Not public: the tile matrix set below was read for this table, so
     // pointing the handle at another table would check tiles against the
@@ -512,10 +512,7 @@ impl GpkgTilePyramid {
     }
 
     fn ensure_writable(&self) -> Result<()> {
-        if self.is_read_only {
-            return Err(GpkgError::ReadOnly);
-        }
-        Ok(())
+        self.conn.ensure_writable(self.is_read_only)
     }
 }
 

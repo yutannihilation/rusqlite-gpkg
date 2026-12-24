@@ -15,8 +15,8 @@
   - `TileMatrixSet::for_raster()` builds the tile matrix set of a raster from its extent, its size in pixels, and the tile size, laid out the way GDAL does. `TileMatrixSet::web_mercator()` builds the tile matrix set of web map tiles (XYZ tiles, MBTiles).
   - `put_tile()` rejects an image whose size in pixels differs from the tile size of the zoom level. The size is read from the image header; the image is not decoded.
   - The `gpkg_webp` extension is declared when a WebP tile is stored, and the `gpkg_zoom_other` extension when zoom levels differ by a factor other than 2.
-- `Gpkg::transaction()` runs a function in a transaction. Writing many rows to a file in one transaction is much faster than committing each row, which is what `insert()` and `update()` do outside a transaction. Transactions can be nested.
-- `GpkgLayer::insert_wkb()` and `GpkgLayer::update_wkb()` store WKB without encoding the geometry again. EWKB is converted to ISO WKB.
+- `Gpkg::transaction()` runs a function in a transaction. Writing many rows to a file in one transaction is much faster than committing each row, which is what `insert()` and `update()` do outside a transaction. Transactions can be nested. If SQLite rolls back the transaction by itself (e.g. because of a full disk), the following writes in it fail with the new `GpkgError::TransactionRolledBack`.
+- `GpkgLayer::insert_wkb()` and `GpkgLayer::update_wkb()` store WKB without encoding the geometry again. EWKB is converted to ISO WKB, and unsupported geometry types, such as curves, are rejected.
 - Re-export `wkb::reader::Wkb`.
 
 ### Changed
@@ -26,7 +26,7 @@
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
 - `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now write each batch in a single transaction, which is much faster on a file. If a batch fails, none of its rows are written, and if it is the first batch, the table is not created. Previously, the rows before the failure were kept.
-- `GpkgLayer::insert()` and `GpkgLayer::update()` no longer parse and copy the encoded geometry.
+- `GpkgLayer::insert()` and `GpkgLayer::update()` no longer copy the encoded geometry.
 - Update `rusqlite` to 0.44 (and `sqlite-wasm-rs` to 0.7 on wasm targets). `GpkgError::Sql` now wraps `rusqlite::Error` of this version, and `impl rusqlite::ToSql for Value` follows the new `ToSql::to_sql(&self, Assign)` signature of rusqlite 0.44.
 - On wasm targets, `HybridVfsBuilder::register()` and `register_reusable()` now return an error when the VFS name is empty or already registered (a change in `sqlite-wasm-rs` 0.6). Previously, registering the same name again succeeded.
 
@@ -39,6 +39,7 @@
 - `ArrowGpkgWriter` now declares the geometry type of the layer as `GEOMETRY`, because the layer can contain geometries of any type. Previously, it was declared as `GEOMETRYCOLLECTION`, even if the layer contained only points, for example.
 - `ArrowGpkgWriter` now sets `z` or `m` in `gpkg_geometry_columns` to `2` (optional) when it writes a geometry with Z or M values. Previously, the layer was always declared as XY, which contradicted such geometries. Layers with only XY geometries are still declared as XY.
 - `ArrowGpkgWriter` now converts EWKB to ISO WKB. Previously, EWKB was stored as it was, which GeoPackage doesn't allow.
+- `ArrowGpkgWriter` now rejects WKB of unsupported geometry types, such as curves, with `GpkgError::UnsupportedGeometryType`. Previously, it could store a truncated geometry without an error.
 - A `Gpkg` created by `Gpkg::from_bytes()` can now be written to. Previously, inserting or updating features failed with `no such function: ST_IsEmpty` because the spatial SQL functions were not registered on it (#57).
 - `Gpkg::from_bytes()` now loads GeoPackages saved in WAL mode (for example, files written by GDAL or QGIS, or `to_bytes()` of such a file). Previously, it returned a `Gpkg` on which every query failed with `unable to open database file`. The loaded database uses a rollback journal instead (#57).
 - Building for `wasm32-wasip1` or `wasm32-unknown-emscripten` no longer pulls in `sqlite-wasm-rs`. The wasm-specific API (`vfs`, `HybridVfsBuilder`, `HybridVfsHandle`, `Gpkg::open_with_writer()`) and the `opfs-sahpool` default of `Gpkg::open()` and `Gpkg::open_read_only()` are now enabled only on `wasm32-unknown-unknown`, the target on which `rusqlite` uses `sqlite-wasm-rs`. Previously, these targets compiled a second SQLite alongside `rusqlite`'s, and linking failed on `wasm32-unknown-emscripten` (#62).
