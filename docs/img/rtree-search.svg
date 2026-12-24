@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 462" width="960" height="462" font-family='system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif' role="img">
+<title>Searching an R-tree</title>
+<desc>22 features in 6 leaf nodes, which are in 2 inner nodes A and B under the root. A query window overlaps the boxes of A and B, then of the leaves A3 and B1, and finds the features 2 and 17.</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.2,5 L0,9.2 z" fill="#666666"/></marker>
+<marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.2,5 L0,9.2 z" fill="#257de0"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="959" height="461" rx="8" fill="#ffffff" stroke="#e7e7e7"/>
+<text x="28.0" y="34.0" font-size="14" fill="#191919" font-weight="600">In space</text>
+<text x="28.0" y="52.0" font-size="12" fill="#666666">Only the nodes whose box overlaps the query window are read.</text>
+<text x="520.0" y="34.0" font-size="14" fill="#191919" font-weight="600">As a tree</text>
+<text x="520.0" y="52.0" font-size="12" fill="#666666">5 of the 9 nodes are read. A3 is read in vain: its box overlaps,</text>
+<text x="520.0" y="68.0" font-size="12" fill="#666666">but no feature in it does.</text>
+<rect x="45.4" y="93.8" width="409.6" height="260.0" fill="none" stroke="#666666" stroke-width="1" rx="3" stroke-dasharray="5 4"/>
+<text x="45.4" y="88.8" font-size="12" fill="#666666">root</text>
+<rect x="49.4" y="102.2" width="194.8" height="238.8" fill="#257de0" stroke="#257de0" stroke-width="2" rx="3" fill-opacity="0.05"/>
+<text x="240.2" y="117.2" font-size="14" fill="#191919" text-anchor="end" font-weight="700">A</text>
+<rect x="269.4" y="97.8" width="181.6" height="252.0" fill="#f47230" stroke="#f47230" stroke-width="2" rx="3" fill-opacity="0.05"/>
+<text x="447.0" y="112.8" font-size="14" fill="#191919" text-anchor="end" font-weight="700">B</text>
+<rect x="63.2" y="107.2" width="83.6" height="74.8" fill="#c2c2c2" stroke="#c2c2c2" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="151.8" y="119.2" font-size="12" fill="#8a8a8a" font-weight="600">A1</text>
+<rect x="63.2" y="129.2" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="76.4" y="143.7" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">3</text>
+<rect x="80.8" y="164.4" width="22.0" height="17.6" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="91.8" y="176.7" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">7</text>
+<rect x="102.8" y="107.2" width="26.4" height="17.6" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="116.0" y="119.5" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">11</text>
+<rect x="120.4" y="142.4" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="133.6" y="156.9" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">19</text>
+<rect x="54.4" y="243.6" width="83.6" height="92.4" fill="#c2c2c2" stroke="#c2c2c2" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="143.0" y="255.6" font-size="12" fill="#8a8a8a" font-weight="600">A2</text>
+<rect x="54.4" y="278.8" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="67.6" y="293.3" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">1</text>
+<rect x="111.6" y="265.6" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="124.8" y="280.1" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">9</text>
+<rect x="94.0" y="314.0" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="107.2" y="328.5" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">14</text>
+<rect x="72.0" y="243.6" width="22.0" height="17.6" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="83.0" y="255.9" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">22</text>
+<rect x="173.2" y="208.4" width="66.0" height="74.8" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.1"/>
+<text x="168.2" y="220.4" font-size="12" fill="#191919" text-anchor="end" font-weight="600">A3</text>
+<rect x="173.2" y="208.4" width="26.4" height="22.0" fill="#666666" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="186.4" y="222.9" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">5</text>
+<rect x="182.0" y="256.8" width="22.0" height="17.6" fill="#666666" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="193.0" y="269.1" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">12</text>
+<rect x="212.8" y="261.2" width="26.4" height="22.0" fill="#666666" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="226.0" y="275.7" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">16</text>
+<rect x="274.4" y="102.8" width="88.0" height="79.2" fill="#f47230" stroke="#f47230" stroke-width="1.25" fill-opacity="0.1"/>
+<text x="367.4" y="114.8" font-size="12" fill="#191919" font-weight="600">B1</text>
+<rect x="274.4" y="129.2" width="26.4" height="22.0" fill="#191919" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="287.6" y="143.7" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">2</text>
+<rect x="309.6" y="102.8" width="26.4" height="22.0" fill="#666666" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="322.8" y="117.3" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">8</text>
+<rect x="292.0" y="164.4" width="26.4" height="17.6" fill="#191919" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="305.2" y="176.7" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">17</text>
+<rect x="336.0" y="138.0" width="26.4" height="22.0" fill="#666666" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="349.2" y="152.5" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">20</text>
+<rect x="380.0" y="199.6" width="66.0" height="83.6" fill="#c2c2c2" stroke="#c2c2c2" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="375.0" y="211.6" font-size="12" fill="#8a8a8a" text-anchor="end" font-weight="600">B2</text>
+<rect x="380.0" y="226.0" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="393.2" y="240.5" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">4</text>
+<rect x="397.6" y="265.6" width="26.4" height="17.6" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="410.8" y="277.9" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">10</text>
+<rect x="415.2" y="199.6" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="428.4" y="214.1" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">13</text>
+<rect x="424.0" y="243.6" width="22.0" height="17.6" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="435.0" y="255.9" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">21</text>
+<rect x="283.2" y="287.6" width="83.6" height="57.2" fill="#c2c2c2" stroke="#c2c2c2" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="371.8" y="299.6" font-size="12" fill="#8a8a8a" font-weight="600">B3</text>
+<rect x="283.2" y="314.0" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="296.4" y="328.5" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">6</text>
+<rect x="318.4" y="287.6" width="26.4" height="17.6" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="331.6" y="299.9" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">15</text>
+<rect x="340.4" y="322.8" width="26.4" height="22.0" fill="#c2c2c2" stroke="#ffffff" stroke-width="1" rx="2"/>
+<text x="353.6" y="337.3" font-size="10" fill="#ffffff" text-anchor="middle" font-weight="600">18</text>
+<rect x="217.2" y="142.4" width="101.2" height="101.2" fill="#191919" stroke="#191919" stroke-width="1.5" stroke-dasharray="6 3" fill-opacity="0.05"/>
+<text x="246.2" y="184.2" font-size="12" fill="#191919" text-anchor="middle" font-style="italic">query</text>
+<text x="246.2" y="198.2" font-size="12" fill="#191919" text-anchor="middle" font-style="italic">window</text>
+<text x="524.0" y="92.0" font-size="12" fill="#666666">root</text>
+<text x="640.0" y="92.0" font-size="12" fill="#666666">inner nodes</text>
+<text x="770.0" y="92.0" font-size="12" fill="#666666">leaf nodes</text>
+<path d="M570.0,222.0 C605.0,222.0 605.0,163.0 638.0,163.0" fill="none" stroke="#666666" stroke-width="1.25"/>
+<path d="M690.0,137.0 C730.0,137.0 730.0,117.0 768.0,117.0" fill="none" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<path d="M690.0,163.0 C730.0,163.0 730.0,163.0 768.0,163.0" fill="none" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<path d="M690.0,189.0 C730.0,189.0 730.0,209.0 768.0,209.0" fill="none" stroke="#666666" stroke-width="1.25"/>
+<path d="M570.0,248.0 C605.0,248.0 605.0,307.0 638.0,307.0" fill="none" stroke="#666666" stroke-width="1.25"/>
+<path d="M690.0,281.0 C730.0,281.0 730.0,261.0 768.0,261.0" fill="none" stroke="#666666" stroke-width="1.25"/>
+<path d="M690.0,307.0 C730.0,307.0 730.0,307.0 768.0,307.0" fill="none" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<path d="M690.0,333.0 C730.0,333.0 730.0,353.0 768.0,353.0" fill="none" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<rect x="524.0" y="209.0" width="46.0" height="26.0" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.3"/>
+<text x="547.0" y="226.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="700">A</text>
+<rect x="640.0" y="124.0" width="50.0" height="26.0" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="665.0" y="141.0" font-size="12" fill="#191919" text-anchor="middle">A1</text>
+<rect x="770.0" y="104.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="785.0" y="121.0" font-size="12" fill="#8a8a8a" text-anchor="middle">3</text>
+<rect x="800.0" y="104.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="815.0" y="121.0" font-size="12" fill="#8a8a8a" text-anchor="middle">7</text>
+<rect x="830.0" y="104.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="845.0" y="121.0" font-size="12" fill="#8a8a8a" text-anchor="middle">11</text>
+<rect x="860.0" y="104.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="875.0" y="121.0" font-size="12" fill="#8a8a8a" text-anchor="middle">19</text>
+<rect x="640.0" y="150.0" width="50.0" height="26.0" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="665.0" y="167.0" font-size="12" fill="#191919" text-anchor="middle">A2</text>
+<rect x="770.0" y="150.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="785.0" y="167.0" font-size="12" fill="#8a8a8a" text-anchor="middle">1</text>
+<rect x="800.0" y="150.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="815.0" y="167.0" font-size="12" fill="#8a8a8a" text-anchor="middle">9</text>
+<rect x="830.0" y="150.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="845.0" y="167.0" font-size="12" fill="#8a8a8a" text-anchor="middle">14</text>
+<rect x="860.0" y="150.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="875.0" y="167.0" font-size="12" fill="#8a8a8a" text-anchor="middle">22</text>
+<rect x="640.0" y="176.0" width="50.0" height="26.0" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.3"/>
+<text x="665.0" y="193.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="700">A3</text>
+<rect x="770.0" y="196.0" width="30.0" height="26.0" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="785.0" y="213.0" font-size="12" fill="#191919" text-anchor="middle">5</text>
+<rect x="800.0" y="196.0" width="30.0" height="26.0" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="815.0" y="213.0" font-size="12" fill="#191919" text-anchor="middle">12</text>
+<rect x="830.0" y="196.0" width="30.0" height="26.0" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="845.0" y="213.0" font-size="12" fill="#191919" text-anchor="middle">16</text>
+<rect x="524.0" y="235.0" width="46.0" height="26.0" fill="#f47230" stroke="#f47230" stroke-width="1.25" fill-opacity="0.3"/>
+<text x="547.0" y="252.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="700">B</text>
+<rect x="640.0" y="268.0" width="50.0" height="26.0" fill="#f47230" stroke="#f47230" stroke-width="1.25" fill-opacity="0.3"/>
+<text x="665.0" y="285.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="700">B1</text>
+<rect x="770.0" y="248.0" width="30.0" height="26.0" fill="#191919" stroke="#191919" stroke-width="1.25"/>
+<text x="785.0" y="265.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">2</text>
+<rect x="800.0" y="248.0" width="30.0" height="26.0" fill="#f47230" stroke="#f47230" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="815.0" y="265.0" font-size="12" fill="#191919" text-anchor="middle">8</text>
+<rect x="830.0" y="248.0" width="30.0" height="26.0" fill="#191919" stroke="#191919" stroke-width="1.25"/>
+<text x="845.0" y="265.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="700">17</text>
+<rect x="860.0" y="248.0" width="30.0" height="26.0" fill="#f47230" stroke="#f47230" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="875.0" y="265.0" font-size="12" fill="#191919" text-anchor="middle">20</text>
+<rect x="640.0" y="294.0" width="50.0" height="26.0" fill="#f47230" stroke="#f47230" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="665.0" y="311.0" font-size="12" fill="#191919" text-anchor="middle">B2</text>
+<rect x="770.0" y="294.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="785.0" y="311.0" font-size="12" fill="#8a8a8a" text-anchor="middle">4</text>
+<rect x="800.0" y="294.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="815.0" y="311.0" font-size="12" fill="#8a8a8a" text-anchor="middle">10</text>
+<rect x="830.0" y="294.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="845.0" y="311.0" font-size="12" fill="#8a8a8a" text-anchor="middle">13</text>
+<rect x="860.0" y="294.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="875.0" y="311.0" font-size="12" fill="#8a8a8a" text-anchor="middle">21</text>
+<rect x="640.0" y="320.0" width="50.0" height="26.0" fill="#f47230" stroke="#f47230" stroke-width="1.25" fill-opacity="0.0"/>
+<text x="665.0" y="337.0" font-size="12" fill="#191919" text-anchor="middle">B3</text>
+<rect x="770.0" y="340.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="785.0" y="357.0" font-size="12" fill="#8a8a8a" text-anchor="middle">6</text>
+<rect x="800.0" y="340.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="815.0" y="357.0" font-size="12" fill="#8a8a8a" text-anchor="middle">15</text>
+<rect x="830.0" y="340.0" width="30.0" height="26.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="845.0" y="357.0" font-size="12" fill="#8a8a8a" text-anchor="middle">18</text>
+<text x="770.0" y="386.0" font-size="12" fill="#666666">The numbers are the rowids</text>
+<text x="770.0" y="402.0" font-size="12" fill="#666666">of the features.</text>
+<rect x="28.0" y="429.0" width="22.0" height="14.0" fill="#257de0" stroke="#257de0" stroke-width="1.25" fill-opacity="0.3"/>
+<text x="58.0" y="440.0" font-size="12" fill="#666666">cell whose box overlaps the query: its node is read next</text>
+<rect x="398.0" y="429.0" width="22.0" height="14.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="428.0" y="440.0" font-size="12" fill="#666666">node that is never read</text>
+<rect x="588.0" y="429.0" width="22.0" height="14.0" fill="#191919" stroke="#191919" stroke-width="1"/>
+<text x="618.0" y="440.0" font-size="12" fill="#666666">feature whose box overlaps the query: a result</text>
+</svg>
