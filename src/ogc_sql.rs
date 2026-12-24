@@ -74,6 +74,10 @@ VALUES
 ";
 
 #[cfg(feature = "arrow")]
+pub(crate) const SQL_SELECT_Z_AND_M: &str =
+    "SELECT z, m FROM gpkg_geometry_columns WHERE table_name = ?1";
+
+#[cfg(feature = "arrow")]
 pub(crate) const SQL_SET_Z_OPTIONAL: &str =
     "UPDATE gpkg_geometry_columns SET z = 2 WHERE table_name = ?1";
 
