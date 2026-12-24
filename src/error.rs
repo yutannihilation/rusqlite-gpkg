@@ -93,6 +93,11 @@ pub enum GpkgError {
     MissingGeometryColumn {
         layer_name: String,
     },
+    /// The layer has no R-tree spatial index (e.g., `rebuild_spatial_index()` on a layer that
+    /// was created without one).
+    MissingSpatialIndex {
+        layer_name: String,
+    },
     /// Attempted to use `get_layer()` on an attribute table (use `get_attribute_table()` instead).
     NotAFeatureLayer {
         layer_name: String,
@@ -237,6 +242,9 @@ impl fmt::Display for GpkgError {
             }
             Self::MissingGeometryColumn { layer_name } => {
                 write!(f, "no geometry column found for layer: {layer_name}")
+            }
+            Self::MissingSpatialIndex { layer_name } => {
+                write!(f, "no R-tree spatial index found for layer: {layer_name}")
             }
             Self::NotAFeatureLayer { layer_name } => {
                 write!(

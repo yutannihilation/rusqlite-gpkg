@@ -87,6 +87,23 @@
 //! # Ok::<(), rusqlite_gpkg::GpkgError>(())
 //! ```
 //!
+//! To write many features, wrap the writes in `GpkgLayer::bulk_write`. The
+//! writes become one transaction, and the R-tree spatial index is rebuilt once
+//! at the end instead of being updated on every write.
+//!
+//! ```no_run
+//! use geo_types::Point;
+//! use rusqlite_gpkg::{Gpkg, params};
+//! let layer = Gpkg::open("data.gpkg")?.get_layer("points")?;
+//! layer.bulk_write(|| {
+//!     for i in 0..100_000_i64 {
+//!         layer.insert(Point::new(i as f64, 0.0), params!["alpha", i])?;
+//!     }
+//!     Ok(())
+//! })?;
+//! # Ok::<(), rusqlite_gpkg::GpkgError>(())
+//! ```
+//!
 //! ## GpkgFeature
 //!
 //! `GpkgFeature` represents one row. You can read the primary key, geometry, and
@@ -212,6 +229,7 @@ mod arrow;
 
 mod conversions;
 mod ogc_sql;
+mod rtree;
 mod types;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
