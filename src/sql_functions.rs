@@ -1,6 +1,6 @@
 use crate::bounds::Bounds;
 use crate::error::Result;
-use crate::gpkg::{gpkg_geometry_envelope, gpkg_geometry_to_wkb};
+use crate::gpkg::gpkg_geometry_bounds;
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Error};
@@ -81,39 +81,26 @@ fn bounds_from_ctx(ctx: &Context<'_>) -> std::result::Result<GeometryBounds, Err
     match ctx.get_raw(0) {
         ValueRef::Null => Ok(GeometryBounds::Null),
         ValueRef::Blob(blob) => {
-            let bounds =
-                bounds_from_blob(blob).map_err(|err| Error::UserFunctionError(Box::new(err)))?;
+            let bounds = gpkg_geometry_bounds(blob)
+                .map_err(|err| Error::UserFunctionError(Box::new(err)))?;
             Ok(bounds.map_or(GeometryBounds::Empty, GeometryBounds::Bounds))
         }
         _ => Err(Error::InvalidParameterType(0, Type::Blob)),
     }
 }
 
-/// Get the bounds from the envelope in the header if available. Otherwise, compute
-/// it from the coordinates.
-fn bounds_from_blob(blob: &[u8]) -> Result<Option<Bounds>> {
-    if let Some(envelope) = gpkg_geometry_envelope(blob)? {
-        return Ok(Some(envelope));
-    }
-    Ok(Bounds::from_geometry(&gpkg_geometry_to_wkb(blob)?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::register_spatial_functions;
-    use crate::gpkg::wkb_to_gpkg_geometry;
+    use crate::gpkg::geometry_to_gpkg_geometry;
     use geo_types::{Geometry, GeometryCollection, MultiLineString, MultiPoint};
     use geo_types::{LineString, Point};
     use rusqlite::{Connection, params};
-    use wkb::reader::Wkb;
 
     fn gpkg_blob_from_geometry<G: geo_traits::GeometryTrait<T = f64>>(
         geometry: G,
     ) -> crate::Result<Vec<u8>> {
-        let mut wkb = Vec::new();
-        wkb::writer::write_geometry(&mut wkb, &geometry, &Default::default())?;
-        let wkb = Wkb::try_new(&wkb)?;
-        wkb_to_gpkg_geometry(wkb, 4326)
+        geometry_to_gpkg_geometry(&geometry, 4326)
     }
 
     #[test]

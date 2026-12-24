@@ -353,7 +353,7 @@ mod tests {
         let mut buf = Vec::new();
         wkb::writer::write_geometry(&mut buf, &geometry, &Default::default())?;
         let wkb = Wkb::try_new(&buf)?;
-        super::super::wkb_to_gpkg_geometry(wkb, srs_id)
+        crate::gpkg::feature::wkb_to_gpkg_geometry(wkb, srs_id)
     }
 
     fn assert_geometry_roundtrip<G: GeometryTrait<T = f64> + Clone>(

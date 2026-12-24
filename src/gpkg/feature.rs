@@ -152,11 +152,22 @@ pub(crate) fn gpkg_geometry_to_wkb<'a>(b: &'a [u8]) -> Result<Wkb<'a>> {
     Ok(Wkb::try_new(gpkg_geometry_to_wkb_bytes(b)?)?)
 }
 
+/// Get the XY bounds from the envelope in the header if available. Otherwise, compute
+/// them from the coordinates.
+///
+/// Returns `None` if the geometry is empty.
+pub(crate) fn gpkg_geometry_bounds(b: &[u8]) -> Result<Option<Bounds>> {
+    if let Some(envelope) = gpkg_geometry_envelope(b)? {
+        return Ok(Some(envelope));
+    }
+    Ok(Bounds::from_geometry(&gpkg_geometry_to_wkb(b)?))
+}
+
 /// Read the XY bounds from the envelope in the header.
 ///
 /// Returns `None` if the bounds need to be computed from the coordinates, i.e. there
 /// is no envelope, the geometry is empty, or the envelope is not valid (e.g. NaN).
-pub(crate) fn gpkg_geometry_envelope(b: &[u8]) -> Result<Option<Bounds>> {
+fn gpkg_geometry_envelope(b: &[u8]) -> Result<Option<Bounds>> {
     let (flags, envelope, _) = split_gpkg_geometry(b)?;
     if envelope.is_empty() || flags & GPKG_FLAG_EMPTY != 0 {
         return Ok(None);
@@ -191,9 +202,12 @@ where
     let wkb_offset = geom.len();
     wkb::writer::write_geometry(&mut geom, geometry, &Default::default())?;
 
-    // `wkb::writer` can generate invalid WKB without an error; it omits the number of
-    // points of a `Rect` (wkb 0.9.3), which can also be in a geometry collection. An
-    // unexpected size is suspicious, too. Parsing the others is not necessary.
+    // `wkb::writer` can generate invalid WKB without an error, so parse the result in
+    // these cases:
+    // - The size is unexpected, e.g. the coordinates of a custom geometry type don't
+    //   have the dimension that the geometry declares.
+    // - There is or can be a `Rect`. wkb 0.9.3 omits its number of points in both the
+    //   output and the size, so the size doesn't tell.
     let written = &geom[wkb_offset..];
     let needs_check = written.len() != wkb_size
         || matches!(

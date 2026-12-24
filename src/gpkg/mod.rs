@@ -26,8 +26,6 @@ pub use layer::GpkgLayer;
 pub use tile::GpkgTile;
 pub use tile_pyramid::GpkgTilePyramid;
 
+pub(crate) use feature::{geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_to_wkb};
 #[cfg(feature = "arrow")]
-pub(crate) use feature::gpkg_geometry_to_wkb_bytes;
-#[cfg(any(feature = "arrow", test))]
-pub(crate) use feature::wkb_to_gpkg_geometry;
-pub(crate) use feature::{geometry_to_gpkg_geometry, gpkg_geometry_envelope, gpkg_geometry_to_wkb};
+pub(crate) use feature::{gpkg_geometry_to_wkb_bytes, wkb_to_gpkg_geometry};
