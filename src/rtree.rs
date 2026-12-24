@@ -3,14 +3,16 @@
 //! The spatial index of a GeoPackage layer is an SQLite R\*Tree virtual table
 //! (`rtree_<table>_<column>`) that triggers on the feature table keep in sync.
 //! The R\*Tree module only inserts one row at a time: each insertion descends
-//! the tree and may split or reinsert nodes, which dominates the cost of
-//! writing many features. It has no way to load a whole tree at once.
+//! the tree and may split nodes, which dominates the cost of writing many
+//! features. It has no way to load a whole tree at once.
 //!
 //! This module builds the whole tree in memory instead and writes it to the
 //! tables in which SQLite stores an R-tree (the "shadow tables"), bypassing the
 //! module. GDAL's GeoPackage driver does the same (`sqlite_rtree_bulk_load`).
 //! The module is still needed to create the virtual table and to use the index
 //! afterwards.
+//!
+//! `docs/rtree.md` explains all of this at more length, with figures.
 //!
 //! # How SQLite stores an R-tree
 //!

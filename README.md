@@ -207,6 +207,8 @@ layer.bulk_write(|| {
 The rebuild reads every geometry of the layer and holds about 40 bytes of
 memory per feature, so `bulk_write` is for many writes, not for a few changes
 to a large layer. `GpkgLayer::rebuild_spatial_index` does the rebuild alone.
+[`docs/rtree.md`](./docs/rtree.md) explains, with figures, how the spatial
+index works and how `bulk_write` builds it.
 
 ### GpkgFeature
 

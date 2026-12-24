@@ -19,6 +19,7 @@
 - `src/bin/read_gpkg.rs` reads and prints a sample GeoPackage.
 - `src/bin/write_gpkg.rs` writes a sample GeoPackage.
 - `src/test/test_generated.gpkg` is the sample GeoPackage used by CLI/test workflows.
+- `docs/rtree.md` explains the R-tree spatial index and the bulk build of `src/rtree.rs`; its figures are in `docs/img/`.
 
 ## Build, Test, and Development Commands
 - `cargo build`: compile the library and binaries.
