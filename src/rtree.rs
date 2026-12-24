@@ -60,6 +60,10 @@
 //! - Only the R-tree of the GeoPackage spec is built in this way. For any
 //!   other shape (e.g. `rtree_i32`, or auxiliary columns),
 //!   [`rebuild_rtree()`] falls back to SQL.
+//! - A geometry that this crate can't read (e.g. a curve, which another tool
+//!   can store with the `gpkg_geom_CIRCULARSTRING` extension) is indexed by
+//!   the envelope in its header. If it has none, the row keeps the entry that
+//!   it has in the R-tree. Without either, the rebuild fails.
 //! - The R\*Tree module must not be reading the R-tree while it is replaced,
 //!   i.e. no query on the R-tree may be in progress on the connection. This
 //!   crate never leaves one open.
@@ -67,13 +71,14 @@
 //!   mode (`SQLITE_DBCONFIG_DEFENSIVE`); the rebuild fails with that error.
 
 use crate::error::Result;
+use crate::gpkg::{GpkgHeaderExtent, gpkg_geometry_header_extent};
 use crate::ogc_sql::{
     SQL_BEGIN_IMMEDIATE, SQL_COMMIT, SQL_RELEASE_SAVEPOINT, SQL_ROLLBACK,
     SQL_ROLLBACK_TO_SAVEPOINT, SQL_RTREE_COLUMN_COUNTS, SQL_RTREE_TRIGGER_EXISTS, SQL_SAVEPOINT,
     SQL_SELECT_RTREE_TRIGGERS, gpkg_rtree_clear_sql, gpkg_rtree_load_sql, rtree_name,
     sql_drop_trigger, sql_rtree_clear_shadow_tables, sql_rtree_insert_node,
     sql_rtree_insert_parent, sql_rtree_insert_rowid, sql_rtree_node_size,
-    sql_select_id_and_geometry,
+    sql_select_id_and_geometry, sql_select_rtree_entry,
 };
 use crate::sql_functions::gpkg_geometry_bounds;
 use rusqlite::Connection;
@@ -457,12 +462,22 @@ fn write_packed_rtree(
 
 /// Read what the R-tree of a geometry column should contain: the bounding box
 /// of every row whose geometry is neither NULL nor empty.
+///
+/// A table written by another tool can have geometries that this crate can't
+/// read, e.g. curves. The triggers only ever read the row that is written, so
+/// such a row is no obstacle to writing other rows, and it must not be one
+/// here. Its bounding box is taken from the header of the geometry or, failing
+/// that, from the entry that the row has in the R-tree now.
 fn read_entries(
     conn: &Connection,
     table: &str,
     geom_column: &str,
     id_column: &str,
 ) -> Result<Vec<Cell>> {
+    let rtree = rtree_name(table, geom_column);
+    // Prepared when the first row needs it, which is rare.
+    let mut current_entry_stmt: Option<rusqlite::Statement> = None;
+
     let mut stmt = conn.prepare(&sql_select_id_and_geometry(table, geom_column, id_column))?;
     let mut rows = stmt.query([])?;
     let mut entries = Vec::new();
@@ -472,15 +487,40 @@ fn read_entries(
         let blob = geometry.as_blob().map_err(|_| {
             rusqlite::Error::InvalidColumnType(1, geom_column.to_string(), geometry.data_type())
         })?;
-        if let Some(bounds) = gpkg_geometry_bounds(blob)? {
-            entries.push(Cell::new(
-                id,
-                bounds.minx,
-                bounds.maxx,
-                bounds.miny,
-                bounds.maxy,
-            ));
-        }
+        let cell = match gpkg_geometry_bounds(blob) {
+            Ok(bounds) => bounds
+                .map(|bounds| Cell::new(id, bounds.minx, bounds.maxx, bounds.miny, bounds.maxy)),
+            Err(error) => match gpkg_geometry_header_extent(blob) {
+                GpkgHeaderExtent::Empty => None,
+                GpkgHeaderExtent::Envelope {
+                    minx,
+                    maxx,
+                    miny,
+                    maxy,
+                } => Some(Cell::new(id, minx, maxx, miny, maxy)),
+                GpkgHeaderExtent::Unknown => {
+                    let stmt = match &mut current_entry_stmt {
+                        Some(stmt) => stmt,
+                        None => current_entry_stmt
+                            .insert(conn.prepare(&sql_select_rtree_entry(&rtree))?),
+                    };
+                    // The `f32`s of the entry come back as they are stored.
+                    let current_entry = stmt
+                        .query_row([id], |row| {
+                            Ok(Cell::new(
+                                id,
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                            ))
+                        })
+                        .optional()?;
+                    Some(current_entry.ok_or(error)?)
+                }
+            },
+        };
+        entries.extend(cell);
     }
     Ok(entries)
 }
@@ -1265,5 +1305,123 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    /// A GeoPackage geometry of a CIRCULARSTRING, which the `wkb` crate can't
+    /// read, with the given envelope in its header.
+    fn circular_string(envelope: Option<[f64; 4]>, is_empty: bool) -> Vec<u8> {
+        let mut flags = 0b0000_0001; // little endian
+        if envelope.is_some() {
+            flags |= 0b0000_0010;
+        }
+        if is_empty {
+            flags |= 0b0001_0000;
+        }
+        let mut blob = vec![b'G', b'P', 0, flags];
+        blob.extend_from_slice(&4326_u32.to_le_bytes());
+        for value in envelope.into_iter().flatten() {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        // CIRCULARSTRING (0 0, 1 1, 2 0), or CIRCULARSTRING EMPTY
+        let coords: &[f64] = if is_empty {
+            &[]
+        } else {
+            &[0.0, 0.0, 1.0, 1.0, 2.0, 0.0]
+        };
+        blob.push(1);
+        blob.extend_from_slice(&8_u32.to_le_bytes());
+        blob.extend_from_slice(&(coords.len() as u32 / 2).to_le_bytes());
+        for value in coords {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        blob
+    }
+
+    /// A feature table and its R-tree, without triggers: the rows are as if
+    /// another tool had written them.
+    fn create_table_with_rtree(conn: &Connection) {
+        conn.execute_batch("CREATE TABLE t (fid INTEGER PRIMARY KEY, geom BLOB)")
+            .unwrap();
+        create_rtree(conn, "rtree_t_geom");
+    }
+
+    #[test]
+    fn rebuild_rtree_indexes_geometries_that_cannot_be_read() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        create_table_with_rtree(&conn);
+        assert!(crate::sql_functions::gpkg_geometry_bounds(&circular_string(None, false)).is_err());
+
+        let mut insert = conn.prepare("INSERT INTO t VALUES (?1, ?2)")?;
+        // By the envelope in the header, whether the R-tree has the row or not.
+        insert.execute((1, circular_string(Some([0.1, 2.1, 0.2, 1.2]), false)))?;
+        insert.execute((2, circular_string(Some([10.0, 12.0, 20.0, 21.0]), false)))?;
+        // By what the R-tree has for the row, if there is no envelope.
+        insert.execute((3, circular_string(None, false)))?;
+        // Not at all if the geometry is empty.
+        insert.execute((4, circular_string(None, true)))?;
+        insert.execute((5, circular_string(Some([f64::NAN; 4]), true)))?;
+        // A geometry that can be read is indexed as ever.
+        let mut wkb = Vec::new();
+        let point = geo_types::Point::new(5.5, 6.5);
+        wkb::writer::write_geometry(&mut wkb, &point, &Default::default())?;
+        let point = crate::gpkg::wkb_to_gpkg_geometry(wkb::reader::Wkb::try_new(&wkb)?, 4326)?;
+        insert.execute((6, point))?;
+        drop(insert);
+        let entries_of_other_tool = [
+            (2, -1.0, 1.0, -1.0, 1.0), // outdated
+            (3, 0.1, 2.1, 0.2, 1.2),
+            (4, 9.0, 9.0, 9.0, 9.0), // outdated
+            (7, 9.0, 9.0, 9.0, 9.0), // of a row that is gone
+        ];
+        insert_rows(&conn, "rtree_t_geom", &entries_of_other_tool);
+        let stored_entry_of_3 = select_rows(&conn, "rtree_t_geom")[1];
+
+        // What SQLite stores for the envelopes and the point.
+        create_rtree(&conn, "expected");
+        let envelopes = [
+            (1, 0.1, 2.1, 0.2, 1.2),
+            (2, 10.0, 12.0, 20.0, 21.0),
+            (6, 5.5, 5.5, 6.5, 6.5),
+        ];
+        insert_rows(&conn, "expected", &envelopes);
+        let expected = select_rows(&conn, "expected");
+
+        for _ in 0..2 {
+            rebuild_rtree(&conn, "t", "geom", "fid")?;
+
+            assert_eq!(rtreecheck(&conn, "rtree_t_geom"), "ok");
+            let rows = select_rows(&conn, "rtree_t_geom");
+            let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
+            assert_eq!(ids, [1, 2, 3, 6]);
+            assert_eq!([rows[0], rows[1], rows[3]], expected[..]);
+            // Kept as it is, also by the second rebuild.
+            assert_eq!(rows[2], stored_entry_of_3);
+        }
+
+        // The R-tree is still one that SQLite can use and modify.
+        conn.execute("DELETE FROM rtree_t_geom WHERE id = 3", [])?;
+        assert_eq!(rtreecheck(&conn, "rtree_t_geom"), "ok");
+        assert_eq!(select_rows(&conn, "rtree_t_geom").len(), 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_rtree_fails_if_nothing_tells_the_bounding_box() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_table_with_rtree(&conn);
+        conn.execute(
+            "INSERT INTO t VALUES (1, ?1)",
+            [circular_string(None, false)],
+        )
+        .unwrap();
+        // The entry of another row is of no use.
+        insert_rows(&conn, "rtree_t_geom", &[(2, 0.0, 1.0, 0.0, 1.0)]);
+
+        let result = rebuild_rtree(&conn, "t", "geom", "fid");
+        assert!(
+            matches!(result, Err(crate::GpkgError::Wkb(_))),
+            "{result:?}"
+        );
     }
 }

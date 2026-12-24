@@ -228,6 +228,9 @@ impl GpkgLayer {
     /// - The transaction takes the write lock of the database before `f` runs
     ///   and holds it until `bulk_write()` returns. Other connections can read
     ///   in the meantime, but not write.
+    /// - A geometry that this crate can't read (e.g. a curve written by another
+    ///   tool) is indexed by the envelope in its header. If it has none, the
+    ///   feature keeps the entry that it has in the index.
     ///
     /// Example:
     /// ```no_run
@@ -1442,6 +1445,81 @@ mod tests {
 
         layer.insert(Point::new(1000.5, 2000.5), params![])?;
         assert_eq!(rtree_rows(&layer)?.len(), 200 - 5 + 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_on_layer_with_geometry_that_cannot_be_read() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "curves")?;
+        insert_samples(&layer, 0..10)?;
+        let triggers_before = triggers(&layer)?;
+
+        // A CIRCULARSTRING, which the `wkb` crate can't read, with an envelope
+        // far from the samples in its header.
+        let window = [500.0_f64, 502.0, 500.0, 501.0];
+        let mut curve = vec![b'G', b'P', 0, 0b0000_0011];
+        curve.extend_from_slice(&4326_u32.to_le_bytes());
+        for value in window {
+            curve.extend_from_slice(&value.to_le_bytes());
+        }
+        curve.push(1);
+        curve.extend_from_slice(&8_u32.to_le_bytes());
+        curve.extend_from_slice(&3_u32.to_le_bytes());
+        for value in [500.0_f64, 500.0, 501.0, 501.0, 502.0, 500.0] {
+            curve.extend_from_slice(&value.to_le_bytes());
+        }
+        assert!(matches!(
+            crate::gpkg::gpkg_geometry_to_wkb(&curve),
+            Err(GpkgError::Wkb(_))
+        ));
+
+        // Insert it as another tool would have: the triggers of this crate
+        // can't read it, so they are put aside for it.
+        for (name, _) in &triggers_before {
+            layer
+                .conn
+                .execute_batch(&format!(r#"DROP TRIGGER "{name}""#))?;
+        }
+        layer
+            .conn
+            .execute("INSERT INTO curves (fid, geom) VALUES (1000, ?1)", [&curve])?;
+        layer.conn.execute(
+            "INSERT INTO rtree_curves_geom VALUES (1000, 500, 502, 500, 501)",
+            [],
+        )?;
+        for (_, sql) in &triggers_before {
+            layer.conn.execute_batch(sql)?;
+        }
+        let rows_before = rtree_rows(&layer)?;
+        assert_eq!(rows_before.last().map(|row| row.0), Some(1000));
+
+        // Such a row doesn't keep insert() from working, so it must not keep
+        // bulk_write() and rebuild_spatial_index() from working, either.
+        layer.insert(sample_geometry(10), params![])?;
+        layer.bulk_write(|| insert_samples(&layer, 11..20))?;
+        layer.rebuild_spatial_index()?;
+
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(triggers(&layer)?, triggers_before);
+        assert_eq!(feature_ids(&layer)?.len(), 21);
+        assert_eq!(rtree_window(&layer, window)?, [1000]);
+        let (curves, others): (Vec<_>, Vec<_>) = rtree_rows(&layer)?
+            .into_iter()
+            .partition(|row| row.0 == 1000);
+        assert_eq!(curves[..], rows_before[rows_before.len() - 1..]);
+
+        // The rest of the index has the same boxes as if every row had been
+        // inserted one by one. (The ids differ: they go on from 1000.)
+        let expected = create_layer_of_any_geometry(&gpkg, "expected")?;
+        insert_samples(&expected, 0..20)?;
+        let boxes = |rows: Vec<RtreeRow>| -> Vec<_> {
+            rows.into_iter()
+                .map(|row| (row.1, row.2, row.3, row.4))
+                .collect()
+        };
+        assert_eq!(boxes(others), boxes(rtree_rows(&expected)?));
 
         Ok(())
     }

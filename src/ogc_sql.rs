@@ -621,6 +621,15 @@ pub(crate) fn sql_select_id_and_geometry(
     )
 }
 
+/// Select the bounding box that the R-tree named `rtree` (not quoted) has for
+/// the row ?1.
+pub(crate) fn sql_select_rtree_entry(rtree: &str) -> String {
+    format!(
+        "SELECT minx, maxx, miny, maxy FROM {} WHERE id = ?1",
+        quote_identifier(rtree)
+    )
+}
+
 // The shadow tables in which SQLite stores an R-tree. `rtree` is the name of
 // the R-tree table (not quoted).
 // cf. https://sqlite.org/rtree.html#shadow_tables
