@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Wkb;
 
+use super::transaction::GpkgConnection;
 use super::{GpkgFeature, wkb_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
@@ -15,7 +16,7 @@ use crate::GpkgFeatureBatchIterator;
 #[derive(Debug)]
 /// A GeoPackage layer with geometry metadata and column specs.
 pub struct GpkgLayer {
-    pub(super) conn: Rc<rusqlite::Connection>,
+    pub(super) conn: Rc<GpkgConnection>,
     pub(super) is_read_only: bool,
     pub layer_name: String,
     pub geometry_column: String,
@@ -198,10 +199,7 @@ impl GpkgLayer {
     }
 
     fn ensure_writable(&self) -> Result<()> {
-        if self.is_read_only {
-            return Err(GpkgError::ReadOnly);
-        }
-        Ok(())
+        self.conn.ensure_writable(self.is_read_only)
     }
 
     pub(crate) fn build_insert_sql(
@@ -331,7 +329,7 @@ pub(crate) fn row_to_feature(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::GpkgError;
     use crate::Result;
     use crate::Value;
@@ -974,5 +972,23 @@ mod tests {
         assert_eq!(b, None);
 
         Ok(())
+    }
+
+    /// Create a layer of XY points with an integer property `value`.
+    pub(in crate::gpkg) fn create_points(
+        gpkg: &Gpkg,
+        layer_name: &str,
+    ) -> Result<crate::GpkgLayer> {
+        gpkg.create_layer(
+            layer_name,
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[ColumnSpec {
+                name: "value".to_string(),
+                column_type: ColumnType::Integer,
+            }],
+        )
     }
 }

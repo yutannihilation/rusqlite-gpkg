@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::attribute_row::GpkgAttributeRow;
+use super::transaction::GpkgConnection;
 
 #[derive(Debug)]
 /// A GeoPackage attribute table (non-spatial, no geometry column).
 pub struct GpkgAttributeTable {
-    pub(super) conn: Rc<rusqlite::Connection>,
+    pub(super) conn: Rc<GpkgConnection>,
     pub(super) is_read_only: bool,
     pub table_name: String,
     pub primary_key_column: String,
@@ -91,10 +92,7 @@ impl GpkgAttributeTable {
     }
 
     fn ensure_writable(&self) -> Result<()> {
-        if self.is_read_only {
-            return Err(GpkgError::ReadOnly);
-        }
-        Ok(())
+        self.conn.ensure_writable(self.is_read_only)
     }
 
     pub(crate) fn build_insert_sql(table_name: &str, property_columns: &[ColumnSpec]) -> String {

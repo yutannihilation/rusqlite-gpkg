@@ -1,6 +1,7 @@
 use super::tile::GpkgTile;
 #[cfg(feature = "image")]
 use super::tile::decode_tile_bytes;
+use super::transaction::{GpkgConnection, Transaction};
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     EXTENSION_WEBP, SQL_SELECT_GPKG_CONTENTS_EXTENT, SQL_UPDATE_GPKG_CONTENTS_EXTENT,
@@ -150,7 +151,7 @@ pub(super) fn has_other_zoom_intervals(matrices: &[TileMatrix]) -> bool {
 /// absent.
 #[derive(Debug)]
 pub struct GpkgTilePyramid {
-    pub(super) conn: Rc<rusqlite::Connection>,
+    pub(super) conn: Rc<GpkgConnection>,
     pub(super) is_read_only: bool,
     // Not public: the tile matrix set below was read for this table, so
     // pointing the handle at another table would check tiles against the
@@ -443,7 +444,7 @@ impl GpkgTilePyramid {
 
         if format == TileFormat::Webp {
             // The extension row and the tile must be written together.
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = Transaction::begin(&self.conn)?;
             let (extension_name, definition) = EXTENSION_WEBP;
             register_tile_extension(&tx, &self.table_name, extension_name, definition)?;
             write(&tx)?;
@@ -511,15 +512,12 @@ impl GpkgTilePyramid {
     }
 
     fn ensure_writable(&self) -> Result<()> {
-        if self.is_read_only {
-            return Err(GpkgError::ReadOnly);
-        }
-        Ok(())
+        self.conn.ensure_writable(self.is_read_only)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::GpkgTile;
     use crate::Gpkg;
     use crate::error::GpkgError;
@@ -578,7 +576,7 @@ mod tests {
     }
 
     // A lossless WebP header.
-    fn webp(width: u32, height: u32, fill: u8) -> Vec<u8> {
+    pub(in crate::gpkg) fn webp(width: u32, height: u32, fill: u8) -> Vec<u8> {
         let mut data = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0".to_vec();
         data.push(0x2F);
         data.extend_from_slice(&((width - 1) | ((height - 1) << 14)).to_le_bytes());
