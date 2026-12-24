@@ -16,6 +16,7 @@ mod gpkg;
 mod layer;
 mod tile;
 mod tile_pyramid;
+mod transaction;
 
 pub use attribute_row::GpkgAttributeRow;
 pub use attribute_table::GpkgAttributeTable;

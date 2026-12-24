@@ -33,6 +33,9 @@
 //! `GpkgLayer::insert` and `GpkgLayer::update` accept any geometry that implements
 //! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`).
 //!
+//! To write many rows to a file, use [`Gpkg::transaction`]; otherwise, every
+//! insert or update is committed on its own, which is slow.
+//!
 //! ## Browser usage
 //!
 //! On `wasm32-unknown-unknown`, you can open with a custom writer (for example an OPFS-backed

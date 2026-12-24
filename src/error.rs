@@ -157,6 +157,10 @@ pub enum GpkgError {
         actual: &'static str,
     },
     ReadOnly,
+    /// SQLite rolled back the whole transaction by itself because of an earlier error (e.g. a
+    /// full disk), so nothing can be written until [`Gpkg::transaction`][crate::Gpkg::transaction]
+    /// returns.
+    TransactionRolledBack,
 }
 
 impl fmt::Display for GpkgError {
@@ -322,6 +326,10 @@ impl fmt::Display for GpkgError {
                 )
             }
             Self::ReadOnly => write!(f, "operation not allowed on read-only connection"),
+            Self::TransactionRolledBack => write!(
+                f,
+                "the transaction was already rolled back because of an earlier error"
+            ),
         }
     }
 }
