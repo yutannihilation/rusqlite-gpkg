@@ -1,6 +1,7 @@
 use super::tile::GpkgTile;
 #[cfg(feature = "image")]
 use super::tile::decode_tile_bytes;
+use super::transaction::Transaction;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     EXTENSION_WEBP, SQL_SELECT_GPKG_CONTENTS_EXTENT, SQL_UPDATE_GPKG_CONTENTS_EXTENT,
@@ -443,7 +444,7 @@ impl GpkgTilePyramid {
 
         if format == TileFormat::Webp {
             // The extension row and the tile must be written together.
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = Transaction::begin(&self.conn)?;
             let (extension_name, definition) = EXTENSION_WEBP;
             register_tile_extension(&tx, &self.table_name, extension_name, definition)?;
             write(&tx)?;

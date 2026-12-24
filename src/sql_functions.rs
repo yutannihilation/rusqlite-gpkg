@@ -211,7 +211,7 @@ mod tests {
         let mut wkb = Vec::new();
         wkb::writer::write_geometry(&mut wkb, &geometry, &Default::default())?;
         let wkb = Wkb::try_new(&wkb)?;
-        wkb_to_gpkg_geometry(wkb, 4326)
+        wkb_to_gpkg_geometry(&wkb, 4326)
     }
 
     #[test]

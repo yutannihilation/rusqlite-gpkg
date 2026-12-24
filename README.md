@@ -160,6 +160,31 @@ for batch in layer.features_batch(100)? {
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+If you already have WKB, use `insert_wkb()` and `update_wkb()`, which store the
+bytes without encoding the geometry again:
+
+```rs
+use rusqlite_gpkg::Wkb;
+
+let wkb = Wkb::try_new(&wkb_bytes)?;
+layer.insert_wkb(&wkb, params!["alpha", 7_i64])?;
+```
+
+By default, every insert or update is committed on its own, which is slow on a
+file. To write many rows, use `Gpkg::transaction()`. The changes are committed
+if the closure returns `Ok`, and rolled back otherwise:
+
+```rs
+use rusqlite_gpkg::GpkgError;
+
+gpkg.transaction(|| {
+    for i in 0..10_000_i64 {
+        layer.insert(Point::new(i as f64, 0.0), params!["alpha", i])?;
+    }
+    Ok::<_, GpkgError>(())
+})?;
+```
+
 You might notice the `params!` macro in the example above. It is useful when
 you want to pass a fixed list of values.
 

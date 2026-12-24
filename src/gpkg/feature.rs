@@ -1,5 +1,6 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
+use geo_traits::GeometryTrait;
 use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Wkb;
@@ -81,7 +82,7 @@ impl GpkgFeature {
     #[cfg(test)]
     fn new<G, I>(id: i64, geometry: G, properties: I, property_names: &[&str]) -> Result<Self>
     where
-        G: geo_traits::GeometryTrait<T = f64>,
+        G: GeometryTrait<T = f64>,
         I: IntoIterator<Item = Value>,
     {
         let mut buf = Vec::new();
@@ -135,19 +136,55 @@ pub(crate) fn gpkg_geometry_to_wkb<'a>(b: &'a [u8]) -> Result<Wkb<'a>> {
     Ok(Wkb::try_new(gpkg_geometry_to_wkb_bytes(b)?)?)
 }
 
-// cf. https://www.geopackage.org/spec140/index.html#gpb_format
-pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: u32) -> Result<Vec<u8>> {
-    let mut geom = Vec::with_capacity(wkb.buf().len() + 8);
-    geom.extend_from_slice(&[
-        0x47u8, // magic
-        0x50u8, // magic
-        0x00u8, // version
-        0x01u8, // flags (little endian SRS ID, no envelope)
-    ]);
-    geom.extend_from_slice(&srs_id.to_le_bytes());
-    geom.extend_from_slice(wkb.buf());
+/// The size of the GeoPackage header this crate writes (no envelope).
+const GPKG_HEADER_SIZE: usize = 8;
 
+// cf. https://www.geopackage.org/spec140/index.html#gpb_format
+fn gpkg_header(srs_id: u32) -> [u8; GPKG_HEADER_SIZE] {
+    let [s0, s1, s2, s3] = srs_id.to_le_bytes();
+    [
+        0x47, 0x50, // magic
+        0x00, // version
+        0x01, // flags (little endian SRS ID, no envelope)
+        s0, s1, s2, s3,
+    ]
+}
+
+/// Encode a geometry as a GeoPackage geometry.
+pub(crate) fn geometry_to_gpkg_geometry<G>(geometry: &G, srs_id: u32) -> Result<Vec<u8>>
+where
+    G: GeometryTrait<T = f64>,
+{
+    let mut geom = Vec::with_capacity(GPKG_HEADER_SIZE + wkb::writer::geometry_wkb_size(geometry));
+    geom.extend_from_slice(&gpkg_header(srs_id));
+    wkb::writer::write_geometry(&mut geom, geometry, &Default::default())?;
     Ok(geom)
+}
+
+/// Convert WKB to a GeoPackage geometry. The bytes are copied as they are,
+/// except for EWKB, which is encoded again because GeoPackage allows only ISO
+/// WKB.
+pub(crate) fn wkb_to_gpkg_geometry(wkb: &Wkb<'_>, srs_id: u32) -> Result<Vec<u8>> {
+    let buf = wkb.buf();
+    if is_ewkb(buf) {
+        return geometry_to_gpkg_geometry(wkb, srs_id);
+    }
+
+    let mut geom = Vec::with_capacity(GPKG_HEADER_SIZE + buf.len());
+    geom.extend_from_slice(&gpkg_header(srs_id));
+    geom.extend_from_slice(buf);
+    Ok(geom)
+}
+
+/// Check whether WKB uses the EWKB flags (Z, M, or SRID), which are the highest
+/// 3 bits of the geometry type.
+fn is_ewkb(wkb: &[u8]) -> bool {
+    // The geometry type follows the byte order: 0 is big endian, 1 is little endian.
+    let highest_byte = match wkb {
+        [0, b, ..] | [1, _, _, _, b, ..] => *b,
+        _ => return false,
+    };
+    highest_byte & 0b1110_0000 != 0
 }
 
 #[cfg(test)]
@@ -165,7 +202,7 @@ mod tests {
         wkb::writer::write_geometry(&mut buf, &point, &Default::default())?;
         let wkb = Wkb::try_new(&buf)?;
         let expected = wkb.buf().to_vec();
-        let gpkg_blob = wkb_to_gpkg_geometry(wkb, 4326)?;
+        let gpkg_blob = wkb_to_gpkg_geometry(&wkb, 4326)?;
 
         let recovered = gpkg_geometry_to_wkb(&gpkg_blob)?;
         assert_eq!(recovered.buf(), expected.as_slice());

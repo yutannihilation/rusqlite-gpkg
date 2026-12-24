@@ -3,7 +3,7 @@ use arrow_schema::SchemaRef;
 
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
-use crate::gpkg::GpkgAttributeTable;
+use crate::gpkg::{GpkgAttributeTable, Transaction};
 use crate::types::{ColumnSpec, ColumnType};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage attribute table (no geometry).
@@ -49,14 +49,34 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     /// Write a `RecordBatch` into the GeoPackage attribute table.
     ///
     /// On the first call, the table is created from the batch's schema.
+    ///
+    /// Each batch is written in a single transaction. If it fails, nothing of
+    /// the batch is written, and if it is the first one, the table is not
+    /// created either. To write multiple batches in one transaction, use
+    /// [`Gpkg::transaction`].
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        if self.state.is_none() {
-            self.initialize(batch.schema())?;
+        // Rolled back on drop unless committed.
+        let tx = Transaction::begin(&self.gpkg.conn)?;
+
+        // Keep the new state only after the table creation is committed.
+        let new_state = match self.state {
+            Some(_) => None,
+            None => Some(self.initialize(batch.schema())?),
+        };
+        let state = new_state
+            .as_ref()
+            .or(self.state.as_ref())
+            .expect("either of them must be Some");
+        self.write_batch(state, batch)?;
+
+        tx.commit()?;
+        if new_state.is_some() {
+            self.state = new_state;
         }
-        self.write_batch(batch)
+        Ok(())
     }
 
-    fn initialize(&mut self, schema: SchemaRef) -> Result<()> {
+    fn initialize(&self, schema: SchemaRef) -> Result<AttributeWriterState> {
         let property_columns = build_property_columns(&schema)?;
 
         self.gpkg
@@ -66,20 +86,13 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
 
         let col_indices: Vec<usize> = (0..schema.fields().len()).collect();
 
-        self.state = Some(AttributeWriterState {
+        Ok(AttributeWriterState {
             insert_sql,
             col_indices,
-        });
-
-        Ok(())
+        })
     }
 
-    fn write_batch(&self, batch: &RecordBatch) -> Result<()> {
-        let state = self
-            .state
-            .as_ref()
-            .expect("initialize must be called first");
-
+    fn write_batch(&self, state: &AttributeWriterState, batch: &RecordBatch) -> Result<()> {
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
         let num_params = state.col_indices.len();
         let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);
@@ -286,6 +299,34 @@ mod tests {
         let rows = table.rows()?;
         assert_eq!(rows.len(), 3);
 
+        Ok(())
+    }
+
+    #[test]
+    fn failed_batch_is_rolled_back() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let make_batch = |values: Vec<i64>| {
+            let schema = Arc::new(Schema::new(vec![Arc::new(Field::new(
+                "value",
+                arrow_schema::DataType::Int64,
+                true,
+            ))]));
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))])
+                .expect("valid batch")
+        };
+        let mut writer = ArrowGpkgAttributeWriter::new(&gpkg, "attrs")?;
+        writer.write(&make_batch(vec![1]))?;
+
+        // Make the third row of the next batch fail.
+        gpkg.conn.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON attrs WHEN NEW.value = 4
+             BEGIN SELECT RAISE(ABORT, 'failed'); END",
+        )?;
+        assert!(writer.write(&make_batch(vec![2, 3, 4])).is_err());
+        assert_eq!(gpkg.get_attribute_table("attrs")?.rows()?.len(), 1);
+
+        writer.write(&make_batch(vec![2, 3]))?;
+        assert_eq!(gpkg.get_attribute_table("attrs")?.rows()?.len(), 3);
         Ok(())
     }
 }

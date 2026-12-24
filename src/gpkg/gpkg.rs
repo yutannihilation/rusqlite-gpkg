@@ -34,6 +34,7 @@ use std::rc::Rc;
 use super::attribute_table::GpkgAttributeTable;
 use super::layer::GpkgLayer;
 use super::tile_pyramid::{GpkgTilePyramid, has_other_zoom_intervals, validate_tile_matrix_set};
+use super::transaction::Transaction;
 
 #[derive(Debug)]
 /// GeoPackage connection wrapper for reading (and later writing) layers.
@@ -473,7 +474,7 @@ impl Gpkg {
 
         // Rolled back on drop unless committed, so a failure in any step
         // leaves the GeoPackage unchanged.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::begin(&self.conn)?;
 
         // gpkg_extensions is optional; a GeoPackage without any extension
         // doesn't have it.
@@ -533,6 +534,64 @@ impl Gpkg {
 
         tx.commit()?;
         Ok(())
+    }
+
+    /// Run a function in a transaction.
+    ///
+    /// The changes are committed if the function returns `Ok`, and rolled back
+    /// if it returns `Err` or panics.
+    ///
+    /// Without a transaction, every insert or update is committed on its own.
+    /// On a file, that is much slower than writing many rows in one
+    /// transaction.
+    ///
+    /// Everything done through this `Gpkg`, and through the layers, attribute
+    /// tables, and tile pyramids obtained from it, is part of the transaction,
+    /// so they can be used in the function as usual.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use geo_types::Point;
+    /// use rusqlite_gpkg::{Gpkg, GpkgError, params};
+    ///
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    ///
+    /// gpkg.transaction(|| {
+    ///     for i in 0..10_000 {
+    ///         layer.insert(Point::new(i as f64, 0.0), params!["alpha", i])?;
+    ///     }
+    ///     Ok::<_, GpkgError>(())
+    /// })?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    ///
+    /// The function can return any error type that implements
+    /// `From<GpkgError>`, such as `Box<dyn std::error::Error>`.
+    ///
+    /// ## Nesting
+    ///
+    /// Transactions can be nested. If an inner transaction fails, only its own
+    /// changes are rolled back, and the outer one can continue. The changes of
+    /// an inner transaction are written only when the outermost one is
+    /// committed.
+    ///
+    /// ## Layers created in a transaction
+    ///
+    /// Creating a layer, an attribute table, or a tile pyramid is rolled back,
+    /// too. Don't use the returned object after that, because its table doesn't
+    /// exist. The same applies to an Arrow writer whose first batch was written
+    /// in the transaction.
+    pub fn transaction<T, E, F>(&self, f: F) -> std::result::Result<T, E>
+    where
+        F: FnOnce() -> std::result::Result<T, E>,
+        E: From<GpkgError>,
+    {
+        // Rolled back on drop unless committed.
+        let tx = Transaction::begin(&self.conn)?;
+        let value = f()?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Dump the GeoPackage data to `Vec<u8>`.
@@ -964,7 +1023,7 @@ impl Gpkg {
 
         // All or nothing: a failure in the middle must not leave a table
         // without its metadata, or the other way around.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::begin(&self.conn)?;
 
         ensure_tile_metadata_tables(&tx)?;
         tx.execute_batch(&sql_create_tile_pyramid_table(table_name))?;
@@ -1034,7 +1093,7 @@ impl Gpkg {
             });
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::begin(&self.conn)?;
 
         tx.execute_batch(&sql_drop_tile_pyramid_table(table_name))?;
         // gpkg_contents comes last because the other tables refer to it.
