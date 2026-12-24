@@ -9,7 +9,7 @@ use std::rc::Rc;
 use wkb::reader::Wkb;
 
 use super::transaction::GpkgConnection;
-use super::{GpkgFeature, wkb_to_gpkg_geometry};
+use super::{GpkgFeature, geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
 
@@ -153,18 +153,44 @@ impl GpkgLayer {
         G: GeometryTrait<T = f64>,
         P: IntoIterator<Item = &'p Value>,
     {
-        let properties: Vec<&Value> = properties.into_iter().collect();
-        let expected = self.property_columns.len();
-        let got = properties.len();
-        if expected != got {
-            return Err(GpkgError::InvalidPropertyCount { expected, got });
-        }
+        self.write_row(properties, None, || {
+            geometry_to_gpkg_geometry(&geometry, self.srs_id)
+        })
+    }
 
-        let geom = self.geom_from_geometry(geometry)?;
-        let params = params_from_geom_and_properties(geom, properties, None);
-        let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
-        stmt.execute(params)?;
-        Ok(())
+    /// Insert a feature with WKB geometry and ordered property values.
+    ///
+    /// [`insert`][Self::insert] also accepts [`Wkb`], but encodes the geometry
+    /// again. This method stores the WKB bytes as they are, after the GeoPackage
+    /// header, so it is faster, especially for large geometries. The byte order
+    /// of the WKB is kept.
+    ///
+    /// EWKB (the PostGIS variant) is accepted, too, but it is converted to ISO
+    /// WKB, because GeoPackage doesn't allow EWKB. An SRID in EWKB is ignored;
+    /// as with `insert()`, the geometry must be in the layer's spatial reference
+    /// system.
+    ///
+    /// This fails with [`GpkgError::UnsupportedGeometryType`] if the WKB contains
+    /// a type that [`Wkb`] can't read, such as a curve. [`Wkb::try_new`] itself
+    /// doesn't reject such a type.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::{Gpkg, Wkb, params};
+    ///
+    /// # let wkb_bytes: Vec<u8> = Vec::new();
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    ///
+    /// let wkb = Wkb::try_new(&wkb_bytes)?;
+    /// layer.insert_wkb(&wkb, params!["alpha", 1])?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn insert_wkb<'p, P>(&self, wkb: &Wkb<'_>, properties: P) -> Result<()>
+    where
+        P: IntoIterator<Item = &'p Value>,
+    {
+        self.write_row(properties, None, || wkb_to_gpkg_geometry(wkb, self.srs_id))
     }
 
     /// Update the feature with geometry and ordered property values.
@@ -184,6 +210,47 @@ impl GpkgLayer {
         G: GeometryTrait<T = f64>,
         P: IntoIterator<Item = &'p Value>,
     {
+        self.write_row(properties, Some(id), || {
+            geometry_to_gpkg_geometry(&geometry, self.srs_id)
+        })
+    }
+
+    /// Update the feature with WKB geometry and ordered property values.
+    ///
+    /// The WKB is handled in the same way as [`insert_wkb`][Self::insert_wkb].
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::{Gpkg, Wkb, params};
+    ///
+    /// # let wkb_bytes: Vec<u8> = Vec::new();
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    ///
+    /// let wkb = Wkb::try_new(&wkb_bytes)?;
+    /// layer.update_wkb(&wkb, params!["beta", false], 1)?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn update_wkb<'p, P>(&self, wkb: &Wkb<'_>, properties: P, id: i64) -> Result<()>
+    where
+        P: IntoIterator<Item = &'p Value>,
+    {
+        self.write_row(properties, Some(id), || {
+            wkb_to_gpkg_geometry(wkb, self.srs_id)
+        })
+    }
+
+    /// Update the feature if `id` is given; otherwise, insert a new one.
+    /// `encode_geometry` is called only after the other arguments are checked.
+    fn write_row<'p, P>(
+        &self,
+        properties: P,
+        id: Option<i64>,
+        encode_geometry: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<()>
+    where
+        P: IntoIterator<Item = &'p Value>,
+    {
         let properties: Vec<&Value> = properties.into_iter().collect();
         let expected = self.property_columns.len();
         let got = properties.len();
@@ -191,9 +258,14 @@ impl GpkgLayer {
             return Err(GpkgError::InvalidPropertyCount { expected, got });
         }
 
-        let geom = self.geom_from_geometry(geometry)?;
-        let params = params_from_geom_and_properties(geom, properties, Some(id));
-        let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
+        self.ensure_writable()?;
+
+        let sql = match id {
+            Some(_) => &self.update_sql,
+            None => &self.insert_sql,
+        };
+        let params = params_from_geom_and_properties(encode_geometry()?, properties, id);
+        let mut stmt = self.conn.prepare_cached(sql)?;
         stmt.execute(params)?;
         Ok(())
     }
@@ -244,20 +316,6 @@ impl GpkgLayer {
             property_index_by_name.insert(column.name.clone(), idx);
         }
         property_index_by_name
-    }
-
-    fn geom_from_geometry<G>(&self, geometry: G) -> Result<Vec<u8>>
-    where
-        G: GeometryTrait<T = f64>,
-    {
-        self.ensure_writable()?;
-
-        let mut buf = Vec::new();
-        wkb::writer::write_geometry(&mut buf, &geometry, &Default::default())?;
-        let wkb = Wkb::try_new(&buf)?;
-        let geom = wkb_to_gpkg_geometry(wkb, self.srs_id)?;
-
-        Ok(geom)
     }
 }
 
@@ -357,7 +415,7 @@ pub(super) mod tests {
         let mut buf = Vec::new();
         wkb::writer::write_geometry(&mut buf, &geometry, &Default::default())?;
         let wkb = Wkb::try_new(&buf)?;
-        super::super::wkb_to_gpkg_geometry(wkb, srs_id)
+        super::super::wkb_to_gpkg_geometry(&wkb, srs_id)
     }
 
     fn assert_geometry_roundtrip<G: GeometryTrait<T = f64> + Clone>(
@@ -990,5 +1048,141 @@ pub(super) mod tests {
                 column_type: ColumnType::Integer,
             }],
         )
+    }
+
+    fn stored_geometries(layer: &crate::GpkgLayer) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = layer
+            .conn
+            .prepare(r#"SELECT "geom" FROM "points" ORDER BY "fid""#)?;
+        let blobs = stmt.query_map([], |row| row.get(0))?;
+        Ok(blobs.collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn insert_wkb_and_update_wkb_store_the_same_as_insert() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+
+        let mut buf = Vec::new();
+        wkb::writer::write_geometry(&mut buf, &Point::new(1.0, 2.0), &Default::default())?;
+        let wkb = Wkb::try_new(&buf)?;
+
+        layer.insert(Point::new(1.0, 2.0), params![1])?;
+        layer.insert_wkb(&wkb, params![2])?;
+        layer.insert(Point::new(9.0, 9.0), params![3])?;
+        layer.update_wkb(&wkb, params![4], 3)?;
+
+        let blobs = stored_geometries(&layer)?;
+        assert_eq!(blobs[0], blobs[1]);
+        assert_eq!(blobs[0], blobs[2]);
+
+        let features = layer.features()?;
+        assert_eq!(features[1].property("value"), Some(Value::Integer(2)));
+        assert_eq!(features[2].property("value"), Some(Value::Integer(4)));
+
+        // The spatial index is updated, too.
+        let indexed: i64 = layer.conn.query_row(
+            "SELECT count(*) FROM rtree_points_geom WHERE minx = 1 AND maxy = 2",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(indexed, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn insert_wkb_keeps_big_endian_wkb() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+
+        let mut buf = Vec::new();
+        let options = wkb::writer::WriteOptions {
+            endianness: wkb::Endianness::BigEndian,
+        };
+        wkb::writer::write_geometry(&mut buf, &Point::new(1.0, 2.0), &options)?;
+        layer.insert_wkb(&Wkb::try_new(&buf)?, params![1])?;
+
+        assert_eq!(&stored_geometries(&layer)?[0][8..], buf.as_slice());
+        let features = layer.features()?;
+        let geom = features[0].geometry()?;
+        let mut wkt = String::new();
+        wkt::to_wkt::write_geometry(&mut wkt, &geom).expect("valid WKT");
+        assert_eq!(wkt, "POINT(1 2)");
+        Ok(())
+    }
+
+    #[test]
+    fn insert_wkb_converts_ewkb_to_iso_wkb() -> Result<()> {
+        // (type code with EWKB flags, coordinates, the same geometry in WKT)
+        let cases = [
+            (0x2000_0001_u32, vec![1.0, 2.0], "POINT (1 2)"),
+            (0x8000_0001, vec![1.0, 2.0, 3.0], "POINT Z (1 2 3)"),
+            (0x4000_0001, vec![1.0, 2.0, 4.0], "POINT M (1 2 4)"),
+            (0xE000_0001, vec![1.0, 2.0, 3.0, 4.0], "POINT ZM (1 2 3 4)"),
+        ];
+        for (code, coords, expected) in cases {
+            for little_endian in [true, false] {
+                let u32_bytes = |v: u32| match little_endian {
+                    true => v.to_le_bytes(),
+                    false => v.to_be_bytes(),
+                };
+                let mut buf = vec![u8::from(little_endian)];
+                buf.extend_from_slice(&u32_bytes(code));
+                if code & 0x2000_0000 != 0 {
+                    buf.extend_from_slice(&u32_bytes(3857));
+                }
+                for v in &coords {
+                    buf.extend_from_slice(&match little_endian {
+                        true => f64::to_le_bytes(*v),
+                        false => f64::to_be_bytes(*v),
+                    });
+                }
+
+                let gpkg = Gpkg::open_in_memory()?;
+                let layer = create_points(&gpkg, "points")?;
+                layer.insert_wkb(&Wkb::try_new(&buf)?, params![1])?;
+
+                let expected = Wkt::<f64>::from_str(expected).expect("valid WKT");
+                assert_eq!(
+                    stored_geometries(&layer)?[0],
+                    gpkg_blob_from_geometry(expected, 4326)?,
+                    "code: {code:x}, little endian: {little_endian}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn insert_wkb_and_update_wkb_report_errors() -> Result<()> {
+        let mut buf = Vec::new();
+        wkb::writer::write_geometry(&mut buf, &Point::new(1.0, 2.0), &Default::default())?;
+        let wkb = Wkb::try_new(&buf)?;
+
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+        for result in [
+            layer.insert_wkb(&wkb, params![1, 2]),
+            layer.update_wkb(&wkb, params![1, 2], 1),
+        ] {
+            assert!(matches!(
+                result,
+                Err(GpkgError::InvalidPropertyCount {
+                    expected: 1,
+                    got: 2
+                })
+            ));
+        }
+
+        let gpkg = Gpkg::open_read_only(generated_gpkg_path())?;
+        let layer = gpkg.get_layer("points")?;
+        let properties = vec![Value::Null; layer.property_columns.len()];
+        for result in [
+            layer.insert_wkb(&wkb, &properties),
+            layer.update_wkb(&wkb, &properties, 1),
+        ] {
+            assert!(matches!(result, Err(GpkgError::ReadOnly)));
+        }
+        Ok(())
     }
 }

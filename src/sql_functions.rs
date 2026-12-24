@@ -199,19 +199,15 @@ fn merge_bounds(bounds: &mut Option<Bounds>, other: Bounds) {
 #[cfg(test)]
 mod tests {
     use super::register_spatial_functions;
-    use crate::gpkg::wkb_to_gpkg_geometry;
+    use crate::gpkg::geometry_to_gpkg_geometry;
     use geo_types::{Geometry, GeometryCollection, MultiLineString, MultiPoint};
     use geo_types::{LineString, Point};
     use rusqlite::{Connection, params};
-    use wkb::reader::Wkb;
 
     fn gpkg_blob_from_geometry<G: geo_traits::GeometryTrait<T = f64>>(
         geometry: G,
     ) -> crate::Result<Vec<u8>> {
-        let mut wkb = Vec::new();
-        wkb::writer::write_geometry(&mut wkb, &geometry, &Default::default())?;
-        let wkb = Wkb::try_new(&wkb)?;
-        wkb_to_gpkg_geometry(wkb, 4326)
+        geometry_to_gpkg_geometry(&geometry, 4326)
     }
 
     #[test]

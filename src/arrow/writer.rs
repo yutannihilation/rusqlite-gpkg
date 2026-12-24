@@ -5,8 +5,7 @@ use wkb::reader::Dimension;
 
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
-use crate::gpkg::GpkgLayer;
-use crate::gpkg::wkb_to_gpkg_geometry;
+use crate::gpkg::{GpkgLayer, wkb_to_gpkg_geometry};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 
@@ -176,11 +175,11 @@ impl<'a> ArrowGpkgWriter<'a> {
                 return Err(GpkgError::NullGeometryValue);
             }
             let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
-            let wkb = wkb::reader::Wkb::try_new(&wkb_bytes)?;
+            let wkb = wkb::reader::Wkb::try_new(wkb_bytes)?;
             let dimension = wkb.dimension();
             has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
             has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
-            let geom_blob = wkb_to_gpkg_geometry(wkb, state.srs_id)?;
+            let geom_blob = wkb_to_gpkg_geometry(&wkb, state.srs_id)?;
             params.push(rusqlite::types::Value::Blob(geom_blob));
 
             // Property columns in schema order (skipping the geometry column)
@@ -320,15 +319,15 @@ fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Result<ColumnType> 
 }
 
 /// Extract raw WKB bytes from a geometry array at the given row index.
-fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<Vec<u8>> {
+fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<&[u8]> {
     if let Some(binary) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-        return Ok(binary.value(row_idx).to_vec());
+        return Ok(binary.value(row_idx));
     }
     if let Some(binary) = array
         .as_any()
         .downcast_ref::<arrow_array::LargeBinaryArray>()
     {
-        return Ok(binary.value(row_idx).to_vec());
+        return Ok(binary.value(row_idx));
     }
     Err(GpkgError::GeoArrow(
         "Geometry column must be Binary or LargeBinary (WKB)".to_string(),
@@ -626,7 +625,7 @@ mod tests {
             let geom_array = batch.column(batch.num_columns() - 1);
             for row_idx in 0..batch.num_rows() {
                 let wkb_bytes = super::extract_wkb_bytes(geom_array, row_idx)?;
-                arrow_dimensions.push(Wkb::try_new(&wkb_bytes)?.dimension());
+                arrow_dimensions.push(Wkb::try_new(wkb_bytes)?.dimension());
             }
         }
         assert_eq!(arrow_dimensions, expected_dimensions);
@@ -726,6 +725,30 @@ mod tests {
             writer.write(&make_wkt_batch(&["POINT (3 4)"]))
         })?;
         assert_eq!(gpkg.get_layer("points")?.features()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn write_converts_ewkb_to_iso_wkb() -> Result<()> {
+        // POINT Z (1 2 3) with the EWKB flags of Z and SRID
+        let mut ewkb = vec![1u8];
+        ewkb.extend_from_slice(&0xA000_0001_u32.to_le_bytes());
+        ewkb.extend_from_slice(&4326u32.to_le_bytes());
+        for v in [1.0f64, 2.0, 3.0] {
+            ewkb.extend_from_slice(&v.to_le_bytes());
+        }
+        let geoms = arrow_array::BinaryArray::from_vec(vec![ewkb.as_slice()]);
+        let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(geoms)]).expect("valid batch");
+
+        let gpkg = Gpkg::open_in_memory()?;
+        ArrowGpkgWriter::new(&gpkg, "points")?.write(&batch)?;
+
+        let features = gpkg.get_layer("points")?.features()?;
+        let mut expected = Vec::new();
+        let point = Wkt::<f64>::from_str("POINT Z (1 2 3)").expect("valid WKT");
+        wkb::writer::write_geometry(&mut expected, &point, &Default::default())?;
+        assert_eq!(features[0].geometry()?.buf(), expected);
         Ok(())
     }
 }
