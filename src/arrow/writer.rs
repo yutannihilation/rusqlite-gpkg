@@ -23,7 +23,8 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 /// - **authority:code** strings of the form `EPSG:<code>` are parsed directly.
 /// - **SRID** strings are parsed as plain integers.
 ///
-/// If the EPSG code cannot be resolved, layer creation will fail.
+/// If there is a CRS but its EPSG code cannot be resolved, layer creation will fail.
+/// A geometry column without a CRS gets the srs_id 0 (undefined geographic SRS).
 ///
 /// **Caveat:** When the writer auto-registers a new SRS entry in
 /// `gpkg_spatial_ref_sys`, the `definition` column is set to `"undefined"`.
@@ -203,6 +204,8 @@ impl<'a> ArrowGpkgWriter<'a> {
     }
 }
 
+const UNDEFINED_GEOGRAPHIC_SRS_ID: u32 = 0;
+
 /// Identify the geometry column from GeoArrow extension metadata and extract its EPSG srs_id.
 fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, u32)> {
     for (i, field) in schema.fields().iter().enumerate() {
@@ -219,18 +222,13 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, u32)> {
     ))
 }
 
-/// Convert GeoArrow CRS metadata to an EPSG srs_id.
+/// Convert GeoArrow CRS metadata to an srs_id: the EPSG code, or 0 if there is no CRS.
 fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<u32> {
-    let (crs_value, crs_type) = match (crs.crs_value(), crs.crs_type()) {
-        (Some(value), crs_type) => (value, crs_type),
-        (None, _) => {
-            return Err(GpkgError::GeoArrow(
-                "Geometry column has no CRS metadata; cannot determine srs_id".to_string(),
-            ));
-        }
+    let Some(crs_value) = crs.crs_value() else {
+        return Ok(UNDEFINED_GEOGRAPHIC_SRS_ID);
     };
 
-    match crs_type {
+    match crs.crs_type() {
         Some(CrsType::Projjson) => {
             // Extract EPSG code directly from the PROJJSON "id" field:
             // {"id": {"authority": "EPSG", "code": 4326}}

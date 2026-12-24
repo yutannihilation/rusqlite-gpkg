@@ -3,6 +3,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatchReader};
 use arrow_schema::{FieldRef, SchemaRef};
 use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
+use geoarrow_schema::WkbType;
 
 use crate::{
     ColumnSpec, Gpkg, GpkgError, GpkgLayer, gpkg::gpkg_geometry_to_wkb_bytes,
@@ -18,7 +19,8 @@ use crate::{
 pub struct ArrowGpkgReader<'a> {
     stmt: rusqlite::Statement<'a>,
     property_columns: Vec<ColumnSpec>,
-    srs_id: u32,
+    /// The type of the geometry columns, with the CRS of the layer.
+    wkb_type: WkbType,
     batch_size: usize,
     offset: u32,
     end_or_invalid_state: bool,
@@ -45,25 +47,27 @@ impl<'a> ArrowGpkgReader<'a> {
         );
 
         let stmt = gpkg.conn.prepare(&sql)?;
-        Ok(Self::new_inner(stmt, &layer, batch_size))
+        let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id)?;
+        Ok(Self::new_inner(stmt, &layer, wkb_type, batch_size))
     }
 
     pub(crate) fn new_inner(
         stmt: rusqlite::Statement<'a>,
         layer: &GpkgLayer,
+        wkb_type: WkbType,
         batch_size: u32,
     ) -> Self {
         let schema_ref = Self::construct_arrow_schema(
             &layer.property_columns,
             &layer.geometry_column,
-            layer.srs_id,
+            &wkb_type,
         );
 
         Self {
             stmt,
             batch_size: batch_size as usize,
             property_columns: layer.property_columns.clone(),
-            srs_id: layer.srs_id,
+            wkb_type,
             offset: 0,
             end_or_invalid_state: false,
             schema_ref,
@@ -73,7 +77,7 @@ impl<'a> ArrowGpkgReader<'a> {
     fn construct_arrow_schema(
         property_columns: &[ColumnSpec],
         geometry_column: &str,
-        srs_id: u32,
+        wkb_type: &WkbType,
     ) -> SchemaRef {
         let mut fields: Vec<FieldRef> = property_columns
             .iter()
@@ -97,14 +101,14 @@ impl<'a> ArrowGpkgReader<'a> {
                     crate::ColumnType::Blob => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Binary, true)
                     }
-                    crate::ColumnType::Geometry => super::wkb_geometry_field(&col.name, srs_id),
+                    crate::ColumnType::Geometry => super::wkb_field(&col.name, wkb_type),
                 };
 
                 Arc::new(field)
             })
             .collect();
 
-        fields.push(Arc::new(super::wkb_geometry_field(geometry_column, srs_id)));
+        fields.push(Arc::new(super::wkb_field(geometry_column, wkb_type)));
 
         Arc::new(arrow_schema::Schema::new(fields))
     }
@@ -141,16 +145,16 @@ impl<'a> ArrowGpkgReader<'a> {
                         8 * self.batch_size,
                     ))
                 }
-                crate::ColumnType::Geometry => GpkgArrayBuilder::Geometry(
-                    super::wkb_geometry_builder(self.srs_id, self.batch_size),
-                ),
+                crate::ColumnType::Geometry => {
+                    GpkgArrayBuilder::Geometry(super::wkb_builder(&self.wkb_type, self.batch_size))
+                }
             })
             .collect();
 
         GpkgRecordBatchBuilder {
             schema_ref: self.schema_ref.clone(),
             builders,
-            geo_builder: super::wkb_geometry_builder(self.srs_id, self.batch_size),
+            geo_builder: super::wkb_builder(&self.wkb_type, self.batch_size),
         }
     }
 
