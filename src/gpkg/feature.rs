@@ -367,7 +367,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_geometry_encoded_as_invalid_wkb() {
+    fn never_stores_geometry_encoded_as_invalid_wkb() -> Result<()> {
+        // wkb 0.9.3 encodes these as invalid WKB, so they must be rejected. Later versions
+        // encode them correctly, so they must be stored without losing anything.
         let rect = Geometry::Rect(Rect::new((1.0, -1.0), (3.0, 5.0)));
         let ring = LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]);
         let valid = Polygon::new(ring.clone(), vec![]);
@@ -381,14 +383,20 @@ mod tests {
             MultiPolygon::new(vec![valid, no_exterior]).into(),
         ];
         for geometry in geometries {
-            assert!(
-                matches!(
-                    geometry_to_gpkg_geometry(&geometry, 4326),
-                    Err(crate::error::GpkgError::Wkb(_))
-                ),
+            let blob = match geometry_to_gpkg_geometry(&geometry, 4326) {
+                Ok(blob) => blob,
+                Err(crate::error::GpkgError::Wkb(_)) => continue,
+                Err(err) => return Err(err),
+            };
+            let stored = gpkg_geometry_to_wkb(&blob)?;
+            assert!(blob.ends_with(stored.buf()), "{geometry:?}");
+            assert_eq!(
+                Bounds::from_geometry(&stored),
+                Bounds::from_geometry(&geometry),
                 "{geometry:?}"
             );
         }
+        Ok(())
     }
 
     #[test]
