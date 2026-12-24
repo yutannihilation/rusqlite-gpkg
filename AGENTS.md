@@ -7,7 +7,7 @@
 - `src/conversions.rs` handles conversions between rusqlite values, GeoPackage values, and WKB.
 - `src/ogc_sql.rs` holds GeoPackage SQL schema constants and query builders.
 - `src/sql_functions.rs` registers SQLite spatial helper functions.
-- `src/rtree.rs` rebuilds the R-tree spatial index of a layer, and puts off its maintenance during bulk writes.
+- `src/rtree.rs` builds the R-tree spatial index in bulk, writing SQLite's R-tree shadow tables directly.
 - `src/gpkg/` implements the core GeoPackage API:
   - `src/gpkg/gpkg.rs` manages connections and high-level Gpkg operations.
   - `src/gpkg/layer.rs` models layers and layer-level CRUD.

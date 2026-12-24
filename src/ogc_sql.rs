@@ -123,6 +123,13 @@ WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
 ORDER BY name
 ";
 
+// The number of columns of the R-tree table ?1, and how many of them are
+// REAL. The R-tree of the GeoPackage spec, `rtree(id, minx, maxx, miny, maxy)`,
+// has 5 and 4: `rtree_i32` has no REAL column, and more dimensions or auxiliary
+// columns add columns.
+pub(crate) const SQL_RTREE_COLUMN_COUNTS: &str =
+    "SELECT count(*), coalesce(sum(type = 'REAL'), 0) FROM pragma_table_info(?1)";
+
 // The transaction of a bulk write (see `WriteTransaction`): a transaction that
 // takes the write lock at once, or a savepoint if it is within a transaction.
 pub(crate) const SQL_BEGIN_IMMEDIATE: &str = "BEGIN IMMEDIATE";
@@ -598,6 +605,67 @@ pub(crate) fn gpkg_rtree_clear_sql(table: &str, geom_column: &str) -> String {
 
 pub(crate) fn sql_drop_trigger(trigger_name: &str) -> String {
     format!("DROP TRIGGER {}", quote_identifier(trigger_name))
+}
+
+/// Select the primary key and the geometry of the rows that have a geometry.
+pub(crate) fn sql_select_id_and_geometry(
+    table: &str,
+    geom_column: &str,
+    id_column: &str,
+) -> String {
+    format!(
+        "SELECT {i}, {c} FROM {t} WHERE {c} NOT NULL",
+        t = quote_identifier(table),
+        c = quote_identifier(geom_column),
+        i = quote_identifier(id_column),
+    )
+}
+
+// The shadow tables in which SQLite stores an R-tree. `rtree` is the name of
+// the R-tree table (not quoted).
+// cf. https://sqlite.org/rtree.html#shadow_tables
+
+fn rtree_shadow_table(rtree: &str, suffix: &str) -> String {
+    quote_identifier(&format!("{rtree}{suffix}"))
+}
+
+/// The size of a node in bytes. SQLite decides it when the R-tree is created
+/// and reads it back in this way; the root node (1) always exists.
+pub(crate) fn sql_rtree_node_size(rtree: &str) -> String {
+    format!(
+        "SELECT length(data) FROM {} WHERE nodeno = 1",
+        rtree_shadow_table(rtree, "_node")
+    )
+}
+
+pub(crate) fn sql_rtree_clear_shadow_tables(rtree: &str) -> String {
+    format!(
+        "DELETE FROM {}; DELETE FROM {}; DELETE FROM {};",
+        rtree_shadow_table(rtree, "_node"),
+        rtree_shadow_table(rtree, "_parent"),
+        rtree_shadow_table(rtree, "_rowid"),
+    )
+}
+
+pub(crate) fn sql_rtree_insert_node(rtree: &str) -> String {
+    format!(
+        "INSERT INTO {} (nodeno, data) VALUES (?1, ?2)",
+        rtree_shadow_table(rtree, "_node")
+    )
+}
+
+pub(crate) fn sql_rtree_insert_parent(rtree: &str) -> String {
+    format!(
+        "INSERT INTO {} (nodeno, parentnode) VALUES (?1, ?2)",
+        rtree_shadow_table(rtree, "_parent")
+    )
+}
+
+pub(crate) fn sql_rtree_insert_rowid(rtree: &str) -> String {
+    format!(
+        "INSERT INTO {} (rowid, nodeno) VALUES (?1, ?2)",
+        rtree_shadow_table(rtree, "_rowid")
+    )
 }
 
 pub(crate) fn execute_rtree_sqls(
