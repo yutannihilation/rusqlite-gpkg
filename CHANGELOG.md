@@ -18,6 +18,7 @@
 - `GpkgLayer::bulk_write()` runs a closure with the maintenance of the R-tree spatial index put off, for writing many features. The writes of the closure are one transaction, and the index is rebuilt once at the end instead of being updated on every write. If the closure fails, everything is rolled back.
   - The index is built in Rust and written directly to the tables in which SQLite stores an R-tree, without going through SQLite's R\*Tree module, which can only insert one row at a time. The result is the same index content, packed into fewer nodes.
   - The transaction takes the write lock of the database before the closure runs, so it does not fail halfway because another connection wrote in the meantime. If it cannot be committed (e.g. another connection is reading for too long), it is rolled back.
+  - A geometry that this crate cannot read (e.g. a curve written by another tool) is indexed by the envelope in its header. If it has none, the feature keeps the entry that it has in the index.
   - `GpkgLayer::rebuild_spatial_index()` rebuilds the index of a layer in the same way. It returns the new `GpkgError::MissingSpatialIndex` if the layer has none.
 
 ### Changed

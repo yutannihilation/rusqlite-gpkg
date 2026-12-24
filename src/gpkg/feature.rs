@@ -131,6 +131,64 @@ pub(crate) fn gpkg_geometry_to_wkb_bytes(b: &[u8]) -> Result<&[u8]> {
     Ok(&b[offset..])
 }
 
+/// What the header of a GeoPackage geometry blob says about the extent of the
+/// geometry. It serves a reader that can't read the geometry itself, e.g. a
+/// curve of the `gpkg_geom_CIRCULARSTRING` extension.
+#[derive(Debug, PartialEq)]
+pub(crate) enum GpkgHeaderExtent {
+    /// The geometry is flagged as empty.
+    Empty,
+    /// The envelope of the geometry.
+    Envelope {
+        minx: f64,
+        maxx: f64,
+        miny: f64,
+        maxy: f64,
+    },
+    /// The header has no usable envelope, or is not valid.
+    Unknown,
+}
+
+// cf. https://www.geopackage.org/spec140/index.html#gpb_format
+pub(crate) fn gpkg_geometry_header_extent(b: &[u8]) -> GpkgHeaderExtent {
+    if !b.starts_with(b"GP") || gpkg_geometry_to_wkb_bytes(b).is_err() {
+        return GpkgHeaderExtent::Unknown;
+    }
+
+    let flags = b[3];
+    if flags & 0b00010000 != 0 {
+        return GpkgHeaderExtent::Empty;
+    }
+    if flags & 0b00001110 == 0 {
+        return GpkgHeaderExtent::Unknown;
+    }
+
+    // Every kind of envelope starts with minx, maxx, miny, maxy.
+    let is_little_endian = flags & 0b00000001 != 0;
+    let value = |index: usize| {
+        let offset = 8 + 8 * index;
+        let bytes: [u8; 8] = b[offset..offset + 8].try_into().expect("8 bytes");
+        if is_little_endian {
+            f64::from_le_bytes(bytes)
+        } else {
+            f64::from_be_bytes(bytes)
+        }
+    };
+    let (minx, maxx, miny, maxy) = (value(0), value(1), value(2), value(3));
+    // This is false for NaN, too, which is in the envelope of an empty
+    // geometry.
+    if minx <= maxx && miny <= maxy {
+        GpkgHeaderExtent::Envelope {
+            minx,
+            maxx,
+            miny,
+            maxy,
+        }
+    } else {
+        GpkgHeaderExtent::Unknown
+    }
+}
+
 pub(crate) fn gpkg_geometry_to_wkb<'a>(b: &'a [u8]) -> Result<Wkb<'a>> {
     Ok(Wkb::try_new(gpkg_geometry_to_wkb_bytes(b)?)?)
 }
@@ -152,7 +210,9 @@ pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: u32) -> Result<Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::{gpkg_geometry_to_wkb, wkb_to_gpkg_geometry};
+    use super::{
+        GpkgHeaderExtent, gpkg_geometry_header_extent, gpkg_geometry_to_wkb, wkb_to_gpkg_geometry,
+    };
     use crate::Result;
     use crate::Value;
     use geo_types::Point;
@@ -215,5 +275,75 @@ mod tests {
         let value = feature.property("missing");
         assert!(value.is_none());
         Ok(())
+    }
+
+    /// A geometry blob with the given flags and envelope, and no geometry.
+    fn header(flags: u8, envelope: &[f64]) -> Vec<u8> {
+        let mut blob = vec![b'G', b'P', 0, flags, 0, 0, 0, 0];
+        for value in envelope {
+            if flags & 1 != 0 {
+                blob.extend_from_slice(&value.to_le_bytes());
+            } else {
+                blob.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        blob
+    }
+
+    #[test]
+    fn gpkg_geometry_header_extent_reads_the_envelope() {
+        let envelope = GpkgHeaderExtent::Envelope {
+            minx: 1.5,
+            maxx: 2.5,
+            miny: -4.0,
+            maxy: -3.0,
+        };
+        // Little endian and big endian, and the longer kinds of envelopes.
+        let xy = [1.5, 2.5, -4.0, -3.0];
+        let xyz = [1.5, 2.5, -4.0, -3.0, 7.0, 8.0];
+        let xyzm = [1.5, 2.5, -4.0, -3.0, 7.0, 8.0, 9.0, 10.0];
+        assert_eq!(gpkg_geometry_header_extent(&header(0b0011, &xy)), envelope);
+        assert_eq!(gpkg_geometry_header_extent(&header(0b0010, &xy)), envelope);
+        assert_eq!(gpkg_geometry_header_extent(&header(0b0101, &xyz)), envelope);
+        assert_eq!(gpkg_geometry_header_extent(&header(0b0110, &xyz)), envelope);
+        assert_eq!(
+            gpkg_geometry_header_extent(&header(0b1001, &xyzm)),
+            envelope
+        );
+    }
+
+    #[test]
+    fn gpkg_geometry_header_extent_of_headers_without_usable_envelope() {
+        let nan = f64::NAN;
+        // Flagged as empty, with and without an envelope.
+        assert_eq!(
+            gpkg_geometry_header_extent(&header(0b10001, &[])),
+            GpkgHeaderExtent::Empty
+        );
+        assert_eq!(
+            gpkg_geometry_header_extent(&header(0b10011, &[nan, nan, nan, nan])),
+            GpkgHeaderExtent::Empty
+        );
+
+        for blob in [
+            // No envelope.
+            header(0b0001, &[]),
+            // Not an extent.
+            header(0b0011, &[nan, nan, nan, nan]),
+            header(0b0011, &[2.0, 1.0, 0.0, 0.0]),
+            header(0b0011, &[0.0, 0.0, 2.0, 1.0]),
+            // Shorter than the envelope that the flags declare.
+            header(0b0011, &[1.0, 2.0, 3.0]),
+            // Invalid flags, no header at all, and not a GeoPackage geometry.
+            header(0b1111, &[1.0, 2.0, 3.0, 4.0]),
+            vec![b'G', b'P'],
+            vec![0; 40],
+        ] {
+            assert_eq!(
+                gpkg_geometry_header_extent(&blob),
+                GpkgHeaderExtent::Unknown,
+                "{blob:?}"
+            );
+        }
     }
 }
