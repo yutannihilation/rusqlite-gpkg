@@ -734,19 +734,20 @@ impl From<rusqlite::types::Value> for Value {
     }
 }
 
-impl<'a> From<rusqlite::types::ValueRef<'a>> for Value {
+/// This fails with `FromSqlError::Utf8Error` on text that is not valid UTF-8, because SQLite
+/// does not guarantee that a TEXT value is.
+impl rusqlite::types::FromSql for Value {
     #[inline]
-    fn from(value: rusqlite::types::ValueRef<'a>) -> Self {
-        match value {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(match value {
             rusqlite::types::ValueRef::Null => Value::Null,
             rusqlite::types::ValueRef::Integer(value) => Value::Integer(value),
             rusqlite::types::ValueRef::Real(value) => Value::Real(value),
             rusqlite::types::ValueRef::Text(value) => {
-                let s = std::str::from_utf8(value).expect("invalid UTF-8");
-                Value::Text(s.to_string())
+                Value::Text(std::str::from_utf8(value)?.to_string())
             }
             rusqlite::types::ValueRef::Blob(value) => Value::Blob(value.to_vec()),
-        }
+        })
     }
 }
 

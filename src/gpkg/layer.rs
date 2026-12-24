@@ -85,7 +85,8 @@ impl GpkgLayer {
     ///
     /// This is intended for large layers where allocating a single `Vec<GpkgFeature>`
     /// could be expensive. Each iterator item is a `Vec<GpkgFeature>` with up to
-    /// `batch_size` features.
+    /// `batch_size` features. `batch_size` must be greater than zero; otherwise, this
+    /// returns [`GpkgError::InvalidBatchSize`].
     ///
     /// Example:
     /// ```no_run
@@ -103,6 +104,10 @@ impl GpkgLayer {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn features_batch<'a>(&'a self, batch_size: u32) -> Result<GpkgFeatureBatchIterator<'a>> {
+        if batch_size == 0 {
+            return Err(GpkgError::InvalidBatchSize);
+        }
+
         let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
         let sql = sql_select_features(
             &self.layer_name,
@@ -277,7 +282,7 @@ pub(crate) fn row_to_feature(
 
     for idx in 0..row_len {
         let value_ref = row.get_ref(idx)?;
-        let value = Value::from(value_ref);
+        let value: Value = row.get(idx)?;
         let name = if idx == GEOMETRY_INDEX {
             geometry_column
         } else if idx == PRIMARY_INDEX {
@@ -897,6 +902,40 @@ mod tests {
             .unwrap();
         assert_eq!(col.column_type, ColumnType::Blob);
 
+        Ok(())
+    }
+
+    #[test]
+    fn returns_error_for_invalid_utf8() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = vec![ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        layer.insert(Point::new(1.0, 2.0), params!["alpha"])?;
+        gpkg.conn
+            .execute("UPDATE points SET name = CAST(x'fffe' AS TEXT)", [])?;
+
+        // Columns are selected as geometry, primary key, and then properties.
+        assert!(matches!(
+            layer.features(),
+            Err(GpkgError::Sql(rusqlite::Error::Utf8Error(2, _)))
+        ));
+
+        let mut batches = layer.features_batch(10)?;
+        assert!(matches!(
+            batches.next(),
+            Some(Err(GpkgError::Sql(rusqlite::Error::Utf8Error(2, _))))
+        ));
+        assert!(batches.next().is_none());
         Ok(())
     }
 

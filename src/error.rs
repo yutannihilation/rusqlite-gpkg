@@ -39,6 +39,8 @@ pub enum GpkgError {
         expected: usize,
         got: usize,
     },
+    /// The batch size of a batched reader (e.g., `features_batch()`) is zero.
+    InvalidBatchSize,
     /// Invalid GeoPackage geometry flags byte.
     InvalidGpkgGeometryFlags(u8),
     /// GeoPackage geometry blob is too short for the fixed header.
@@ -190,6 +192,7 @@ impl fmt::Display for GpkgError {
             Self::InvalidPropertyCount { expected, got } => {
                 write!(f, "invalid property count: expected {expected}, got {got}")
             }
+            Self::InvalidBatchSize => write!(f, "batch_size must be greater than zero"),
             Self::InvalidGpkgGeometryFlags(flags) => {
                 write!(f, "invalid gpkg geometry flags: {flags:#04x}")
             }

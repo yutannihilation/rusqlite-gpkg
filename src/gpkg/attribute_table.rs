@@ -141,7 +141,7 @@ fn row_to_attribute_row(
 
     for idx in 0..row_len {
         let value_ref = row.get_ref(idx)?;
-        let value = Value::from(value_ref);
+        let value: Value = row.get(idx)?;
 
         if idx == PRIMARY_INDEX {
             match &value {
@@ -413,6 +413,25 @@ mod tests {
         let tables = gpkg.list_attribute_tables()?;
         assert!(tables.is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn returns_error_for_invalid_utf8() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = vec![ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        let table = gpkg.create_attribute_table("observations", &columns)?;
+        table.insert(params!["alpha"])?;
+        gpkg.conn
+            .execute("UPDATE observations SET name = CAST(x'fffe' AS TEXT)", [])?;
+
+        assert!(matches!(
+            table.rows(),
+            Err(GpkgError::Sql(rusqlite::Error::Utf8Error(1, _)))
+        ));
         Ok(())
     }
 

@@ -90,6 +90,7 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
 mod tests {
     use crate::Result;
     use crate::Value;
+    use crate::error::GpkgError;
     use crate::gpkg::Gpkg;
     use crate::types::{ColumnSpec, DimensionSpec};
     use geo_types::Point;
@@ -166,6 +167,25 @@ mod tests {
     #[test]
     fn batch_iterator_handles_remainder() -> Result<()> {
         assert_batch_iteration(7, 3)?;
+        Ok(())
+    }
+
+    #[test]
+    fn batch_iterator_rejects_zero_batch_size() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+
+        assert!(matches!(
+            layer.features_batch(0),
+            Err(GpkgError::InvalidBatchSize)
+        ));
         Ok(())
     }
 
