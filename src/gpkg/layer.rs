@@ -3,7 +3,6 @@ use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_features, sql_update_row};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
-use rusqlite::types::Type;
 use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Wkb;
@@ -68,13 +67,7 @@ impl GpkgLayer {
         let mut stmt = self.conn.prepare(sql)?;
         let features = stmt
             .query_map([], |row| {
-                row_to_feature(
-                    row,
-                    &self.property_columns,
-                    &self.geometry_column,
-                    &self.primary_key_column,
-                    &self.property_index_by_name,
-                )
+                row_to_feature(row, &self.property_columns, &self.property_index_by_name)
             })?
             .collect::<rusqlite::Result<Vec<GpkgFeature>>>()?;
 
@@ -271,61 +264,14 @@ impl GpkgLayer {
 pub(crate) fn row_to_feature(
     row: &rusqlite::Row<'_>,
     property_columns: &[ColumnSpec],
-    geometry_column: &str,
-    primary_key_column: &str,
     property_index_by_name: &Rc<HashMap<String, usize>>,
 ) -> std::result::Result<GpkgFeature, rusqlite::Error> {
-    let mut id: Option<i64> = None;
-    let mut geometry: Option<Vec<u8>> = None;
+    let geometry = row.get(GEOMETRY_INDEX)?;
+    let id = row.get(PRIMARY_INDEX)?;
     let mut properties = Vec::with_capacity(property_columns.len());
-    let row_len = property_columns.len() + 2;
-
-    for idx in 0..row_len {
-        let value_ref = row.get_ref(idx)?;
-        let value: Value = row.get(idx)?;
-        let name = if idx == GEOMETRY_INDEX {
-            geometry_column
-        } else if idx == PRIMARY_INDEX {
-            primary_key_column
-        } else {
-            property_columns[idx - 2].name.as_str()
-        };
-
-        if idx == GEOMETRY_INDEX {
-            match value {
-                Value::Blob(bytes) => geometry = Some(bytes),
-                Value::Null => geometry = None,
-                _ => {
-                    return Err(rusqlite::Error::InvalidColumnType(
-                        idx,
-                        name.to_string(),
-                        value_ref.data_type(),
-                    ));
-                }
-            }
-        } else if idx == PRIMARY_INDEX {
-            match &value {
-                Value::Integer(value) => id = Some(*value),
-                _ => {
-                    return Err(rusqlite::Error::InvalidColumnType(
-                        idx,
-                        name.to_string(),
-                        value_ref.data_type(),
-                    ));
-                }
-            }
-        } else {
-            properties.push(value);
-        }
+    for i in 0..property_columns.len() {
+        properties.push(row.get(i + 2)?);
     }
-
-    let id = id.ok_or_else(|| {
-        rusqlite::Error::InvalidColumnType(
-            PRIMARY_INDEX,
-            primary_key_column.to_string(),
-            Type::Null,
-        )
-    })?;
 
     Ok(GpkgFeature {
         id,

@@ -739,15 +739,7 @@ impl From<rusqlite::types::Value> for Value {
 impl rusqlite::types::FromSql for Value {
     #[inline]
     fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        Ok(match value {
-            rusqlite::types::ValueRef::Null => Value::Null,
-            rusqlite::types::ValueRef::Integer(value) => Value::Integer(value),
-            rusqlite::types::ValueRef::Real(value) => Value::Real(value),
-            rusqlite::types::ValueRef::Text(value) => {
-                Value::Text(std::str::from_utf8(value)?.to_string())
-            }
-            rusqlite::types::ValueRef::Blob(value) => Value::Blob(value.to_vec()),
-        })
+        rusqlite::types::Value::column_result(value).map(Self::from)
     }
 }
 

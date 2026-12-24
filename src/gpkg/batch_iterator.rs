@@ -12,8 +12,6 @@ use std::rc::Rc;
 pub struct GpkgFeatureBatchIterator<'a> {
     pub(super) stmt: rusqlite::Statement<'a>,
     pub(super) property_columns: Vec<ColumnSpec>,
-    pub(super) geometry_column: String,
-    pub(super) primary_key_column: String,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
     pub(super) batch_size: u32,
     pub(super) offset: u32,
@@ -26,8 +24,6 @@ impl<'a> GpkgFeatureBatchIterator<'a> {
             stmt,
             batch_size,
             property_columns: layer.property_columns.clone(),
-            geometry_column: layer.geometry_column.clone(),
-            primary_key_column: layer.primary_key_column.clone(),
             property_index_by_name: layer.property_index_by_name.clone(),
             offset: 0,
             end_or_invalid_state: false,
@@ -44,13 +40,7 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
         }
 
         let result = self.stmt.query_map([self.offset], |row| {
-            super::layer::row_to_feature(
-                row,
-                &self.property_columns,
-                &self.geometry_column,
-                &self.primary_key_column,
-                &self.property_index_by_name,
-            )
+            super::layer::row_to_feature(row, &self.property_columns, &self.property_index_by_name)
         });
 
         let collected_result = match result {
@@ -171,22 +161,11 @@ mod tests {
     }
 
     #[test]
-    fn batch_iterator_rejects_zero_batch_size() -> Result<()> {
-        let gpkg = Gpkg::open_in_memory()?;
-        let layer = gpkg.create_layer(
-            "points",
-            "geom",
-            GeometryType::Point,
-            DimensionSpec::xy(),
-            4326,
-            &[],
-        )?;
-
+    fn batch_iterator_rejects_zero_batch_size() {
         assert!(matches!(
-            layer.features_batch(0),
+            assert_batch_iteration(0, 0),
             Err(GpkgError::InvalidBatchSize)
         ));
-        Ok(())
     }
 
     #[test]
