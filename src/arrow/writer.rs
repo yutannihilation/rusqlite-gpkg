@@ -7,7 +7,7 @@ use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::wkb_to_gpkg_geometry;
-use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
+use crate::ogc_sql::{SQL_SELECT_Z_AND_M, SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage layer.
@@ -35,6 +35,10 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 /// The layer is created with Z and M prohibited. When the first geometry with Z
 /// (or M) is written, Z (or M) of the layer becomes optional.
 ///
+/// The writer can be used within [`GpkgLayer::bulk_write`]. If what it wrote is
+/// rolled back there, it goes on from what is left: if the creation of the
+/// layer is rolled back, the next [`write`][Self::write] creates the layer.
+///
 /// ## Example
 ///
 /// ```no_run
@@ -49,21 +53,21 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 pub struct ArrowGpkgWriter<'a> {
     gpkg: &'a Gpkg,
     layer_name: String,
-    /// Cached after the first `write()` call.
+    /// Cached when the layer is created.
     state: Option<WriterState>,
 }
 
 /// Schema-derived state cached after initialization.
+///
+/// This holds nothing about the contents of the database, such as whether Z is
+/// already optional, because what the writer wrote can be rolled back (see
+/// `GpkgLayer::bulk_write`).
 struct WriterState {
     geom_index: usize,
     srs_id: u32,
     insert_sql: String,
     /// Column indices in the Arrow schema that map to property columns (excludes geometry).
     property_col_indices: Vec<usize>,
-    /// Whether `z` in `gpkg_geometry_columns` has been changed to optional.
-    z_optional: bool,
-    /// Whether `m` in `gpkg_geometry_columns` has been changed to optional.
-    m_optional: bool,
 }
 
 impl<'a> ArrowGpkgWriter<'a> {
@@ -85,10 +89,35 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// geometry column is identified by GeoArrow extension metadata; all other
     /// columns become property columns.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        if self.state.is_none() {
-            self.initialize(batch.schema())?;
-        }
-        self.write_batch(batch)
+        // If the layer was created but is not there, its creation was rolled
+        // back, so this is the first write again.
+        let dimensions = match self.state {
+            Some(_) => self.layer_dimensions()?,
+            None => None,
+        };
+        let (z, m) = match dimensions {
+            Some(dimensions) => dimensions,
+            None => {
+                self.initialize(batch.schema())?;
+                DimensionSpec::xy().to_zm()
+            }
+        };
+        // 0 is prohibited. A mandatory dimension (1) is left as it is.
+        self.write_batch(batch, z != 0, m != 0)
+    }
+
+    /// `z` and `m` of the layer in `gpkg_geometry_columns`, or `None` if the
+    /// layer doesn't exist.
+    fn layer_dimensions(&self) -> Result<Option<(i8, i8)>> {
+        use rusqlite::OptionalExtension;
+
+        Ok(self
+            .gpkg
+            .conn
+            .query_row(SQL_SELECT_Z_AND_M, [&self.layer_name], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?)
     }
 
     fn initialize(&mut self, schema: SchemaRef) -> Result<()> {
@@ -120,8 +149,6 @@ impl<'a> ArrowGpkgWriter<'a> {
             srs_id,
             insert_sql,
             property_col_indices,
-            z_optional: false,
-            m_optional: false,
         });
 
         Ok(())
@@ -152,10 +179,17 @@ impl<'a> ArrowGpkgWriter<'a> {
         Ok(())
     }
 
-    fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    /// Insert the rows of a batch. `z_allowed` and `m_allowed` are whether the
+    /// layer allows Z and M now. They are valid for this batch only.
+    fn write_batch(
+        &self,
+        batch: &RecordBatch,
+        mut z_allowed: bool,
+        mut m_allowed: bool,
+    ) -> Result<()> {
         let state = self
             .state
-            .as_mut()
+            .as_ref()
             .expect("initialize must be called first");
 
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
@@ -187,13 +221,13 @@ impl<'a> ArrowGpkgWriter<'a> {
             // optional flag without such a row, is valid.
             let has_z = matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
             let has_m = matches!(dimension, Dimension::Xym | Dimension::Xyzm);
-            for (has_value, is_optional, sql) in [
-                (has_z, &mut state.z_optional, SQL_SET_Z_OPTIONAL),
-                (has_m, &mut state.m_optional, SQL_SET_M_OPTIONAL),
+            for (has_value, is_allowed, sql) in [
+                (has_z, &mut z_allowed, SQL_SET_Z_OPTIONAL),
+                (has_m, &mut m_allowed, SQL_SET_M_OPTIONAL),
             ] {
-                if has_value && !*is_optional {
+                if has_value && !*is_allowed {
                     self.gpkg.conn.execute(sql, [&self.layer_name])?;
-                    *is_optional = true;
+                    *is_allowed = true;
                 }
             }
 
@@ -420,9 +454,9 @@ fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusql
 #[cfg(all(test, feature = "arrow"))]
 mod tests {
     use super::ArrowGpkgWriter;
-    use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
+    use crate::{DimensionSpec, GeometryTypeSpec, GpkgError, Result};
 
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema};
@@ -670,5 +704,78 @@ mod tests {
 
         writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
         assert_layer_dimensions(&gpkg, "batches", (2, 0), &[Dimension::Xy, Dimension::Xyz])
+    }
+
+    /// Fail a `bulk_write()` on `layer` after `f`, so that what `f` wrote is
+    /// rolled back.
+    fn write_and_roll_back(layer: &crate::GpkgLayer, f: impl FnOnce() -> Result<()>) {
+        let result: Result<()> = layer.bulk_write(|| {
+            f()?;
+            Err(GpkgError::NullGeometryValue)
+        });
+        assert!(
+            matches!(result, Err(GpkgError::NullGeometryValue)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn write_after_rolled_back_xyz_batch_makes_z_optional() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "rolled_back")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+
+        // The batch makes Z and M optional, and the rollback undoes it.
+        let layer = gpkg.get_layer("rolled_back")?;
+        write_and_roll_back(&layer, || {
+            writer.write(&make_wkt_batch(&["POINT ZM (3 4 5 6)"]))
+        });
+        assert_layer_dimensions(&gpkg, "rolled_back", (0, 0), &[Dimension::Xy])?;
+
+        // The writer must not rely on having made them optional.
+        writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+        assert_layer_dimensions(
+            &gpkg,
+            "rolled_back",
+            (2, 0),
+            &[Dimension::Xy, Dimension::Xyz],
+        )?;
+        writer.write(&make_wkt_batch(&["POINT M (3 4 6)"]))?;
+        assert_layer_dimensions(
+            &gpkg,
+            "rolled_back",
+            (2, 2),
+            &[Dimension::Xy, Dimension::Xyz, Dimension::Xym],
+        )
+    }
+
+    #[test]
+    fn write_after_rolled_back_first_batch_creates_the_layer() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let other = gpkg.create_layer(
+            "other",
+            "geom",
+            GeometryTypeSpec::Any,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "created_twice")?;
+
+        // The first batch creates the layer, and the rollback removes it.
+        write_and_roll_back(&other, || {
+            writer.write(&make_wkt_batch(&["POINT Z (1 2 3)"]))
+        });
+        assert_eq!(gpkg.list_layers()?, ["other"]);
+
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+        assert_layer_dimensions(&gpkg, "created_twice", (0, 0), &[Dimension::Xy])?;
+        writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+        assert_layer_dimensions(
+            &gpkg,
+            "created_twice",
+            (2, 0),
+            &[Dimension::Xy, Dimension::Xyz],
+        )
     }
 }

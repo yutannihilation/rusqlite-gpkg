@@ -4,6 +4,7 @@ use arrow_schema::SchemaRef;
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgAttributeTable;
+use crate::ogc_sql::table_exists;
 use crate::types::{ColumnSpec, ColumnType};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage attribute table (no geometry).
@@ -11,6 +12,10 @@ use crate::types::{ColumnSpec, ColumnType};
 /// `ArrowGpkgAttributeWriter` creates a new GeoPackage attribute table from the
 /// Arrow schema of the first batch and then inserts rows from each batch written
 /// via [`write`][Self::write].
+///
+/// If the creation of the table is rolled back (see
+/// [`GpkgLayer::bulk_write`][crate::GpkgLayer::bulk_write]), the next
+/// [`write`][Self::write] creates the table.
 ///
 /// ## Example
 ///
@@ -50,7 +55,9 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     ///
     /// On the first call, the table is created from the batch's schema.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        if self.state.is_none() {
+        // If the table was created but is not there, its creation was rolled
+        // back, so this is the first write again.
+        if self.state.is_none() || !table_exists(&self.gpkg.conn, &self.table_name)? {
             self.initialize(batch.schema())?;
         }
         self.write_batch(batch)
@@ -285,6 +292,48 @@ mod tests {
         let table = gpkg.get_attribute_table("multi_batch_attrs")?;
         let rows = table.rows()?;
         assert_eq!(rows.len(), 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn write_after_rolled_back_first_batch_creates_the_table() -> Result<()> {
+        use crate::{DimensionSpec, GeometryTypeSpec, GpkgError};
+
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "layer",
+            "geom",
+            GeometryTypeSpec::Any,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+
+        let schema = Arc::new(Schema::new(vec![Arc::new(Field::new(
+            "rank",
+            arrow_schema::DataType::Int64,
+            true,
+        ))]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1_i64]))])
+            .expect("valid batch");
+
+        let mut writer = ArrowGpkgAttributeWriter::new(&gpkg, "created_twice")?;
+
+        // The first batch creates the table, and the rollback removes it.
+        let result: Result<()> = layer.bulk_write(|| {
+            writer.write(&batch)?;
+            Err(GpkgError::NullGeometryValue)
+        });
+        assert!(
+            matches!(result, Err(GpkgError::NullGeometryValue)),
+            "{result:?}"
+        );
+        assert!(gpkg.list_attribute_tables()?.is_empty());
+
+        writer.write(&batch)?;
+        writer.write(&batch)?;
+        assert_eq!(gpkg.get_attribute_table("created_twice")?.rows()?.len(), 2);
 
         Ok(())
     }
