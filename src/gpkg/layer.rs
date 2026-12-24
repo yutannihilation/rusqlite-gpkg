@@ -6,9 +6,8 @@ use geo_traits::GeometryTrait;
 use rusqlite::types::Type;
 use std::collections::HashMap;
 use std::rc::Rc;
-use wkb::reader::Wkb;
 
-use super::{GpkgFeature, wkb_to_gpkg_geometry};
+use super::{GpkgFeature, geometry_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
 
@@ -254,12 +253,7 @@ impl GpkgLayer {
     {
         self.ensure_writable()?;
 
-        let mut buf = Vec::new();
-        wkb::writer::write_geometry(&mut buf, &geometry, &Default::default())?;
-        let wkb = Wkb::try_new(&buf)?;
-        let geom = wkb_to_gpkg_geometry(wkb, self.srs_id)?;
-
-        Ok(geom)
+        geometry_to_gpkg_geometry(&geometry, self.srs_id)
     }
 }
 
@@ -359,7 +353,7 @@ mod tests {
         let mut buf = Vec::new();
         wkb::writer::write_geometry(&mut buf, &geometry, &Default::default())?;
         let wkb = Wkb::try_new(&buf)?;
-        super::super::wkb_to_gpkg_geometry(wkb, srs_id)
+        crate::gpkg::feature::wkb_to_gpkg_geometry(wkb, srs_id)
     }
 
     fn assert_geometry_roundtrip<G: GeometryTrait<T = f64> + Clone>(

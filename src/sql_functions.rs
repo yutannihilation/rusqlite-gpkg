@@ -1,20 +1,15 @@
+use crate::bounds::Bounds;
 use crate::error::Result;
-use crate::gpkg::gpkg_geometry_to_wkb;
-use geo_traits::{
-    CoordTrait, GeometryCollectionTrait, GeometryTrait, LineStringTrait, MultiLineStringTrait,
-    MultiPointTrait, MultiPolygonTrait, PointTrait, PolygonTrait,
-};
+use crate::gpkg::gpkg_geometry_bounds;
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Error};
-use wkb::reader::Wkb;
 
-#[derive(Clone, Copy)]
-struct Bounds {
-    minx: f64,
-    maxx: f64,
-    miny: f64,
-    maxy: f64,
+/// The bounds of the geometry passed to an SQL function.
+enum GeometryBounds {
+    Null,
+    Empty,
+    Bounds(Bounds),
 }
 
 /// Register all spatial SQL helper functions in the provided connection.
@@ -59,12 +54,11 @@ pub(crate) fn register_st_isempty(conn: &Connection) -> Result<()> {
         1,
         FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let wkb = match wkb_from_ctx(ctx)? {
-                Some(wkb) => wkb,
-                None => return Ok(None),
-            };
-            let is_empty = bounds_from_geometry(&wkb).is_none();
-            Ok(Some(i64::from(is_empty)))
+            Ok(match bounds_from_ctx(ctx)? {
+                GeometryBounds::Null => None,
+                GeometryBounds::Empty => Some(1),
+                GeometryBounds::Bounds(_) => Some(0),
+            })
         },
     )?;
     Ok(())
@@ -75,143 +69,38 @@ where
     F: Fn(Bounds) -> f64 + Copy + Send + Sync + 'static,
 {
     conn.create_scalar_function(name, 1, FunctionFlags::SQLITE_DETERMINISTIC, move |ctx| {
-        let wkb = match wkb_from_ctx(ctx)? {
-            Some(wkb) => wkb,
-            None => return Ok(None),
-        };
-        Ok(bounds_from_geometry(&wkb).map(f))
+        Ok(match bounds_from_ctx(ctx)? {
+            GeometryBounds::Null | GeometryBounds::Empty => None,
+            GeometryBounds::Bounds(bounds) => Some(f(bounds)),
+        })
     })?;
     Ok(())
 }
 
-fn wkb_from_ctx<'a>(ctx: &'a Context<'a>) -> std::result::Result<Option<Wkb<'a>>, Error> {
-    let value = ctx.get_raw(0);
-    match value {
-        ValueRef::Null => Ok(None),
+fn bounds_from_ctx(ctx: &Context<'_>) -> std::result::Result<GeometryBounds, Error> {
+    match ctx.get_raw(0) {
+        ValueRef::Null => Ok(GeometryBounds::Null),
         ValueRef::Blob(blob) => {
-            let wkb = gpkg_geometry_to_wkb(blob)
+            let bounds = gpkg_geometry_bounds(blob)
                 .map_err(|err| Error::UserFunctionError(Box::new(err)))?;
-            Ok(Some(wkb))
+            Ok(bounds.map_or(GeometryBounds::Empty, GeometryBounds::Bounds))
         }
         _ => Err(Error::InvalidParameterType(0, Type::Blob)),
-    }
-}
-
-fn bounds_from_geometry<G: GeometryTrait<T = f64>>(geom: &G) -> Option<Bounds> {
-    use geo_traits::GeometryType as GeoType;
-
-    let mut bounds: Option<Bounds> = None;
-    match geom.as_type() {
-        GeoType::Point(point) => {
-            if let Some(coord) = point.coord() {
-                add_coord(&mut bounds, &coord);
-            }
-        }
-        GeoType::LineString(line) => {
-            for coord in line.coords() {
-                add_coord(&mut bounds, &coord);
-            }
-        }
-        GeoType::Polygon(poly) => {
-            if let Some(ring) = poly.exterior() {
-                add_line_string(&mut bounds, &ring);
-            }
-            for ring in poly.interiors() {
-                add_line_string(&mut bounds, &ring);
-            }
-        }
-        GeoType::MultiPoint(multi) => {
-            for point in multi.points() {
-                if let Some(coord) = point.coord() {
-                    add_coord(&mut bounds, &coord);
-                }
-            }
-        }
-        GeoType::MultiLineString(multi) => {
-            for line in multi.line_strings() {
-                add_line_string(&mut bounds, &line);
-            }
-        }
-        GeoType::MultiPolygon(multi) => {
-            for poly in multi.polygons() {
-                if let Some(ring) = poly.exterior() {
-                    add_line_string(&mut bounds, &ring);
-                }
-                for ring in poly.interiors() {
-                    add_line_string(&mut bounds, &ring);
-                }
-            }
-        }
-        GeoType::GeometryCollection(collection) => {
-            for sub_geom in collection.geometries() {
-                if let Some(sub_bounds) = bounds_from_geometry(&sub_geom) {
-                    merge_bounds(&mut bounds, sub_bounds);
-                }
-            }
-        }
-        GeoType::Rect(_) | GeoType::Triangle(_) | GeoType::Line(_) => {
-            // No GeoPackage geometry types should reach here.
-            unreachable!()
-        }
-    }
-
-    bounds
-}
-
-fn add_line_string<L: LineStringTrait<T = f64>>(bounds: &mut Option<Bounds>, line: &L) {
-    for coord in line.coords() {
-        add_coord(bounds, &coord);
-    }
-}
-
-fn add_coord<C: CoordTrait<T = f64>>(bounds: &mut Option<Bounds>, coord: &C) {
-    let (x, y) = coord.x_y();
-    match bounds {
-        Some(existing) => {
-            existing.minx = existing.minx.min(x);
-            existing.maxx = existing.maxx.max(x);
-            existing.miny = existing.miny.min(y);
-            existing.maxy = existing.maxy.max(y);
-        }
-        None => {
-            *bounds = Some(Bounds {
-                minx: x,
-                maxx: x,
-                miny: y,
-                maxy: y,
-            });
-        }
-    }
-}
-
-fn merge_bounds(bounds: &mut Option<Bounds>, other: Bounds) {
-    match bounds {
-        Some(existing) => {
-            existing.minx = existing.minx.min(other.minx);
-            existing.maxx = existing.maxx.max(other.maxx);
-            existing.miny = existing.miny.min(other.miny);
-            existing.maxy = existing.maxy.max(other.maxy);
-        }
-        None => *bounds = Some(other),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::register_spatial_functions;
-    use crate::gpkg::wkb_to_gpkg_geometry;
+    use crate::gpkg::geometry_to_gpkg_geometry;
     use geo_types::{Geometry, GeometryCollection, MultiLineString, MultiPoint};
     use geo_types::{LineString, Point};
     use rusqlite::{Connection, params};
-    use wkb::reader::Wkb;
 
     fn gpkg_blob_from_geometry<G: geo_traits::GeometryTrait<T = f64>>(
         geometry: G,
     ) -> crate::Result<Vec<u8>> {
-        let mut wkb = Vec::new();
-        wkb::writer::write_geometry(&mut wkb, &geometry, &Default::default())?;
-        let wkb = Wkb::try_new(&wkb)?;
-        wkb_to_gpkg_geometry(wkb, 4326)
+        geometry_to_gpkg_geometry(&geometry, 4326)
     }
 
     #[test]
@@ -326,6 +215,36 @@ mod tests {
         assert_eq!(maxx, 5.0);
         assert_eq!(miny, -1.0);
         assert_eq!(maxy, 3.0);
+        Ok(())
+    }
+
+    #[test]
+    fn st_bounds_use_envelope_or_fall_back_to_coordinates() -> crate::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        register_spatial_functions(&conn)?;
+        let query = |blob: &[u8]| -> rusqlite::Result<(f64, f64, f64, f64, i64)> {
+            conn.query_row(
+                "SELECT ST_MinX(?1), ST_MaxX(?1), ST_MinY(?1), ST_MaxY(?1), ST_IsEmpty(?1)",
+                params![blob],
+                |row| row.try_into(),
+            )
+        };
+
+        let line = LineString::from(vec![(-3.0, 4.0), (-1.0, 2.0)]);
+        let blob = gpkg_blob_from_geometry(line)?;
+        let expected = (-3.0, -1.0, 2.0, 4.0, 0);
+        assert_eq!(query(&blob)?, expected);
+
+        // The envelope is used when it exists.
+        let mut modified = blob.clone();
+        modified[8..16].copy_from_slice(&(-10.0f64).to_le_bytes());
+        assert_eq!(query(&modified)?, (-10.0, -1.0, 2.0, 4.0, 0));
+
+        // Without an envelope, as written by older versions of this crate.
+        let mut no_envelope = blob[..8].to_vec();
+        no_envelope[3] = 0b0000_0001;
+        no_envelope.extend_from_slice(&blob[8 + 32..]);
+        assert_eq!(query(&no_envelope)?, expected);
         Ok(())
     }
 }

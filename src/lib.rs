@@ -203,6 +203,7 @@
 //! ```
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod bounds;
 mod error;
 mod gpkg;
 mod sql_functions;

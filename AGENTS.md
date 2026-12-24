@@ -5,6 +5,7 @@
 - `src/error.rs` defines `GpkgError` and the crate `Result` type.
 - `src/types.rs` defines shared GeoPackage types (`Value`, column specs, metadata).
 - `src/conversions.rs` handles conversions between rusqlite values, GeoPackage values, and WKB.
+- `src/bounds.rs` computes the XY bounding box of geometries.
 - `src/ogc_sql.rs` holds GeoPackage SQL schema constants and query builders.
 - `src/sql_functions.rs` registers SQLite spatial helper functions.
 - `src/gpkg/` implements the core GeoPackage API:

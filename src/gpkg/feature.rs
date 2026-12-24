@@ -1,7 +1,10 @@
 use crate::Value;
+use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
+use geo_traits::{GeometryTrait, GeometryType};
 use std::collections::HashMap;
 use std::rc::Rc;
+use wkb::error::WkbError;
 use wkb::reader::Wkb;
 
 /// A single feature with geometry bytes and owned properties.
@@ -81,7 +84,7 @@ impl GpkgFeature {
     #[cfg(test)]
     fn new<G, I>(id: i64, geometry: G, properties: I, property_names: &[&str]) -> Result<Self>
     where
-        G: geo_traits::GeometryTrait<T = f64>,
+        G: GeometryTrait<T = f64>,
         I: IntoIterator<Item = Value>,
     {
         let mut buf = Vec::new();
@@ -99,20 +102,28 @@ impl GpkgFeature {
     }
 }
 
-/// Strip GeoPackage header and envelope bytes to access raw WKB.
+const GPKG_HEADER_SIZE: usize = 8;
+const GPKG_XY_ENVELOPE_SIZE: usize = 32;
+
+const GPKG_FLAG_LITTLE_ENDIAN: u8 = 0b0000_0001;
+const GPKG_FLAG_ENVELOPE_MASK: u8 = 0b0000_1110;
+const GPKG_FLAG_ENVELOPE_XY: u8 = 0b0000_0010;
+const GPKG_FLAG_EMPTY: u8 = 0b0001_0000;
+
+/// Split a GeoPackage geometry into the flags, the envelope bytes, and the WKB bytes.
 // cf. https://www.geopackage.org/spec140/index.html#gpb_format
-pub(crate) fn gpkg_geometry_to_wkb_bytes(b: &[u8]) -> Result<&[u8]> {
-    if b.len() < 8 {
+fn split_gpkg_geometry(b: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    if b.len() < GPKG_HEADER_SIZE {
         return Err(GpkgError::InvalidGpkgGeometryLength {
             len: b.len(),
-            minimum: 8,
+            minimum: GPKG_HEADER_SIZE,
         });
     }
 
     let flags = b[3];
-    let envelope_size: usize = match flags & 0b00001110 {
-        0b00000000 => 0,  // no envelope
-        0b00000010 => 32, // envelope is [minx, maxx, miny, maxy], 32 bytes
+    let envelope_size: usize = match flags & GPKG_FLAG_ENVELOPE_MASK {
+        0b00000000 => 0,                                // no envelope
+        GPKG_FLAG_ENVELOPE_XY => GPKG_XY_ENVELOPE_SIZE, // envelope is [minx, maxx, miny, maxy], 32 bytes
         0b00000100 => 48, // envelope is [minx, maxx, miny, maxy, minz, maxz], 48 bytes
         0b00000110 => 48, // envelope is [minx, maxx, miny, maxy, minm, maxm], 48 bytes
         0b00001000 => 64, // envelope is [minx, maxx, miny, maxy, minz, maxz, minm, maxm], 64 bytes
@@ -120,7 +131,7 @@ pub(crate) fn gpkg_geometry_to_wkb_bytes(b: &[u8]) -> Result<&[u8]> {
             return Err(GpkgError::InvalidGpkgGeometryFlags(flags));
         }
     };
-    let offset = 8 + envelope_size;
+    let offset = GPKG_HEADER_SIZE + envelope_size;
     if b.len() < offset {
         return Err(GpkgError::InvalidGpkgGeometryEnvelope {
             len: b.len(),
@@ -128,34 +139,137 @@ pub(crate) fn gpkg_geometry_to_wkb_bytes(b: &[u8]) -> Result<&[u8]> {
         });
     }
 
-    Ok(&b[offset..])
+    Ok((flags, &b[GPKG_HEADER_SIZE..offset], &b[offset..]))
+}
+
+/// Strip GeoPackage header and envelope bytes to access raw WKB.
+pub(crate) fn gpkg_geometry_to_wkb_bytes(b: &[u8]) -> Result<&[u8]> {
+    let (_, _, wkb) = split_gpkg_geometry(b)?;
+    Ok(wkb)
 }
 
 pub(crate) fn gpkg_geometry_to_wkb<'a>(b: &'a [u8]) -> Result<Wkb<'a>> {
     Ok(Wkb::try_new(gpkg_geometry_to_wkb_bytes(b)?)?)
 }
 
-// cf. https://www.geopackage.org/spec140/index.html#gpb_format
-pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: u32) -> Result<Vec<u8>> {
-    let mut geom = Vec::with_capacity(wkb.buf().len() + 8);
-    geom.extend_from_slice(&[
-        0x47u8, // magic
-        0x50u8, // magic
-        0x00u8, // version
-        0x01u8, // flags (little endian SRS ID, no envelope)
-    ]);
-    geom.extend_from_slice(&srs_id.to_le_bytes());
-    geom.extend_from_slice(wkb.buf());
+/// Get the XY bounds from the envelope in the header if available. Otherwise, compute
+/// them from the coordinates.
+///
+/// Returns `None` if the geometry is empty.
+pub(crate) fn gpkg_geometry_bounds(b: &[u8]) -> Result<Option<Bounds>> {
+    if let Some(envelope) = gpkg_geometry_envelope(b)? {
+        return Ok(Some(envelope));
+    }
+    Ok(Bounds::from_geometry(&gpkg_geometry_to_wkb(b)?))
+}
+
+/// Read the XY bounds from the envelope in the header.
+///
+/// Returns `None` if the bounds need to be computed from the coordinates, i.e. there
+/// is no envelope, the geometry is empty, or the envelope is not valid (e.g. NaN).
+fn gpkg_geometry_envelope(b: &[u8]) -> Result<Option<Bounds>> {
+    let (flags, envelope, _) = split_gpkg_geometry(b)?;
+    if envelope.is_empty() || flags & GPKG_FLAG_EMPTY != 0 {
+        return Ok(None);
+    }
+
+    // All types of envelope start with [minx, maxx, miny, maxy].
+    let value = |i: usize| {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&envelope[i * 8..(i + 1) * 8]);
+        if flags & GPKG_FLAG_LITTLE_ENDIAN != 0 {
+            f64::from_le_bytes(bytes)
+        } else {
+            f64::from_be_bytes(bytes)
+        }
+    };
+    let bounds = Bounds {
+        minx: value(0),
+        maxx: value(1),
+        miny: value(2),
+        maxy: value(3),
+    };
+    Ok(bounds.is_valid().then_some(bounds))
+}
+
+/// Encode a geometry as a GeoPackage geometry.
+pub(crate) fn geometry_to_gpkg_geometry<G>(geometry: &G, srs_id: u32) -> Result<Vec<u8>>
+where
+    G: GeometryTrait<T = f64>,
+{
+    let wkb_size = wkb::writer::geometry_wkb_size(geometry);
+    let mut geom = gpkg_geometry_header(geometry, srs_id, wkb_size);
+    let wkb_offset = geom.len();
+    wkb::writer::write_geometry(&mut geom, geometry, &Default::default())?;
+
+    // `wkb::writer` can generate invalid WKB without an error, e.g. for a `Rect` or a
+    // polygon that has interiors but no exterior (wkb 0.9.3). Parsing is cheap because
+    // it doesn't visit the coordinates.
+    let written = &geom[wkb_offset..];
+    if Wkb::try_new(written)?.buf().len() != written.len() {
+        return Err(WkbError::General("the geometry was encoded as invalid WKB".into()).into());
+    }
 
     Ok(geom)
 }
 
+/// Wrap WKB as a GeoPackage geometry without encoding it again.
+#[cfg(any(feature = "arrow", test))]
+pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: u32) -> Result<Vec<u8>> {
+    let mut geom = gpkg_geometry_header(&wkb, srs_id, wkb.buf().len());
+    geom.extend_from_slice(wkb.buf());
+    Ok(geom)
+}
+
+/// Create a buffer that contains the header and has the capacity to append the WKB.
+///
+/// The header has an envelope so that the bounds are available without visiting all
+/// the coordinates. The exceptions are points, whose bounds are cheap to compute, and
+/// geometries without valid bounds.
+// cf. https://www.geopackage.org/spec140/index.html#gpb_format
+fn gpkg_geometry_header<G>(geometry: &G, srs_id: u32, wkb_size: usize) -> Vec<u8>
+where
+    G: GeometryTrait<T = f64>,
+{
+    let envelope = match geometry.as_type() {
+        GeometryType::Point(_) => None,
+        _ => Bounds::from_geometry(geometry).filter(Bounds::is_valid),
+    };
+
+    let mut flags = GPKG_FLAG_LITTLE_ENDIAN; // for SRS ID and envelope
+    if envelope.is_some() {
+        flags |= GPKG_FLAG_ENVELOPE_XY;
+    }
+
+    let mut geom = Vec::with_capacity(GPKG_HEADER_SIZE + GPKG_XY_ENVELOPE_SIZE + wkb_size);
+    geom.extend_from_slice(&[
+        0x47u8, // magic
+        0x50u8, // magic
+        0x00u8, // version
+        flags,
+    ]);
+    geom.extend_from_slice(&srs_id.to_le_bytes());
+    if let Some(b) = envelope {
+        for value in [b.minx, b.maxx, b.miny, b.maxy] {
+            geom.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    geom
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{gpkg_geometry_to_wkb, wkb_to_gpkg_geometry};
+    use super::{
+        geometry_to_gpkg_geometry, gpkg_geometry_envelope, gpkg_geometry_to_wkb,
+        wkb_to_gpkg_geometry,
+    };
     use crate::Result;
     use crate::Value;
-    use geo_types::Point;
+    use crate::bounds::Bounds;
+    use geo_types::{
+        Geometry, GeometryCollection, Line, LineString, MultiPolygon, Point, Polygon, Rect,
+        Triangle, polygon,
+    };
     use wkb::reader::Wkb;
 
     #[test]
@@ -169,6 +283,119 @@ mod tests {
 
         let recovered = gpkg_geometry_to_wkb(&gpkg_blob)?;
         assert_eq!(recovered.buf(), expected.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn both_encoders_write_the_same_blob_with_envelope() -> Result<()> {
+        let geometries: Vec<Geometry> = vec![
+            LineString::from(vec![(3.0, -1.0), (1.0, 5.0)]).into(),
+            polygon![(x: 1.0, y: -1.0), (x: 3.0, y: -1.0), (x: 3.0, y: 5.0)].into(),
+            Triangle::from([(1.0, -1.0), (3.0, -1.0), (3.0, 5.0)]).into(),
+            Line::new((3.0, -1.0), (1.0, 5.0)).into(),
+            Geometry::GeometryCollection(GeometryCollection::from(vec![
+                Point::new(3.0, -1.0),
+                Point::new(1.0, 5.0),
+            ])),
+        ];
+        for geometry in geometries {
+            let mut wkb = Vec::new();
+            wkb::writer::write_geometry(&mut wkb, &geometry, &Default::default())?;
+
+            let mut expected = vec![0x47, 0x50, 0x00, 0b0000_0011];
+            expected.extend_from_slice(&4326u32.to_le_bytes());
+            for value in [1.0f64, 3.0, -1.0, 5.0] {
+                expected.extend_from_slice(&value.to_le_bytes());
+            }
+            expected.extend_from_slice(&wkb);
+
+            assert_eq!(geometry_to_gpkg_geometry(&geometry, 4326)?, expected);
+            assert_eq!(wkb_to_gpkg_geometry(Wkb::try_new(&wkb)?, 4326)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omits_envelope_for_points_empty_and_nan() -> Result<()> {
+        let geometries: Vec<Geometry> = vec![
+            Point::new(1.0, 2.0).into(),
+            LineString::new(vec![]).into(),
+            LineString::from(vec![(f64::NAN, 1.0), (f64::NAN, 2.0)]).into(),
+        ];
+        for geometry in geometries {
+            let blob = geometry_to_gpkg_geometry(&geometry, 4326)?;
+            assert_eq!(blob[3], 0b0000_0001);
+            assert_eq!(gpkg_geometry_envelope(&blob)?, None);
+            gpkg_geometry_to_wkb(&blob)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_envelope() -> Result<()> {
+        fn blob(flags: u8, envelope: &[[u8; 8]]) -> Vec<u8> {
+            let mut blob = vec![0x47, 0x50, 0x00, flags, 0, 0, 0, 0];
+            blob.extend(envelope.iter().flatten());
+            blob
+        }
+        let expected = Some(Bounds {
+            minx: 1.0,
+            maxx: 2.0,
+            miny: 3.0,
+            maxy: 4.0,
+        });
+        let values = [1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let le = values.map(f64::to_le_bytes);
+        let be = values.map(f64::to_be_bytes);
+
+        // XY, XYZ, XYM, and XYZM
+        for (code, len) in [(1, 4), (2, 6), (3, 6), (4, 8)] {
+            let le_blob = blob(code << 1 | 1, &le[..len]);
+            assert_eq!(gpkg_geometry_envelope(&le_blob)?, expected);
+            let be_blob = blob(code << 1, &be[..len]);
+            assert_eq!(gpkg_geometry_envelope(&be_blob)?, expected);
+        }
+
+        // No envelope, the empty geometry flag, and invalid values
+        assert_eq!(gpkg_geometry_envelope(&blob(0b0_0001, &[]))?, None);
+        assert_eq!(gpkg_geometry_envelope(&blob(0b1_0011, &le[..4]))?, None);
+        let nan = [f64::NAN.to_le_bytes(); 4];
+        assert_eq!(gpkg_geometry_envelope(&blob(0b0_0011, &nan))?, None);
+        let reversed = [le[1], le[0], le[2], le[3]];
+        assert_eq!(gpkg_geometry_envelope(&blob(0b0_0011, &reversed))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn never_stores_geometry_encoded_as_invalid_wkb() -> Result<()> {
+        // wkb 0.9.3 encodes these as invalid WKB, so they must be rejected. Later versions
+        // encode them correctly, so they must be stored without losing anything.
+        let rect = Geometry::Rect(Rect::new((1.0, -1.0), (3.0, 5.0)));
+        let ring = LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]);
+        let valid = Polygon::new(ring.clone(), vec![]);
+        let no_exterior = Polygon::new(LineString::new(vec![]), vec![ring]);
+
+        let geometries: Vec<Geometry> = vec![
+            rect.clone(),
+            Geometry::GeometryCollection(GeometryCollection::from(vec![rect])),
+            no_exterior.clone().into(),
+            MultiPolygon::new(vec![no_exterior.clone(), valid.clone()]).into(),
+            MultiPolygon::new(vec![valid, no_exterior]).into(),
+        ];
+        for geometry in geometries {
+            let blob = match geometry_to_gpkg_geometry(&geometry, 4326) {
+                Ok(blob) => blob,
+                Err(crate::error::GpkgError::Wkb(_)) => continue,
+                Err(err) => return Err(err),
+            };
+            let stored = gpkg_geometry_to_wkb(&blob)?;
+            assert!(blob.ends_with(stored.buf()), "{geometry:?}");
+            assert_eq!(
+                Bounds::from_geometry(&stored),
+                Bounds::from_geometry(&geometry),
+                "{geometry:?}"
+            );
+        }
         Ok(())
     }
 
