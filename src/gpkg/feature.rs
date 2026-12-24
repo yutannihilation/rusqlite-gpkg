@@ -202,19 +202,11 @@ where
     let wkb_offset = geom.len();
     wkb::writer::write_geometry(&mut geom, geometry, &Default::default())?;
 
-    // `wkb::writer` can generate invalid WKB without an error, so parse the result in
-    // these cases:
-    // - The size is unexpected, e.g. the coordinates of a custom geometry type don't
-    //   have the dimension that the geometry declares.
-    // - There is or can be a `Rect`. wkb 0.9.3 omits its number of points in both the
-    //   output and the size, so the size doesn't tell.
+    // `wkb::writer` can generate invalid WKB without an error, e.g. for a `Rect` or a
+    // polygon that has interiors but no exterior (wkb 0.9.3). Parsing is cheap because
+    // it doesn't visit the coordinates.
     let written = &geom[wkb_offset..];
-    let needs_check = written.len() != wkb_size
-        || matches!(
-            geometry.as_type(),
-            GeometryType::Rect(_) | GeometryType::GeometryCollection(_)
-        );
-    if needs_check && Wkb::try_new(written)?.buf().len() != written.len() {
+    if Wkb::try_new(written)?.buf().len() != written.len() {
         return Err(WkbError::General("the geometry was encoded as invalid WKB".into()).into());
     }
 
@@ -275,7 +267,8 @@ mod tests {
     use crate::Value;
     use crate::bounds::Bounds;
     use geo_types::{
-        Geometry, GeometryCollection, Line, LineString, Point, Rect, Triangle, polygon,
+        Geometry, GeometryCollection, Line, LineString, MultiPolygon, Point, Polygon, Rect,
+        Triangle, polygon,
     };
     use wkb::reader::Wkb;
 
@@ -374,16 +367,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_rect_encoded_as_invalid_wkb() {
-        // If this fails because the `wkb` crate now encodes `Rect` correctly, remove
-        // the check in `geometry_to_gpkg_geometry()`.
+    fn rejects_geometry_encoded_as_invalid_wkb() {
         let rect = Geometry::Rect(Rect::new((1.0, -1.0), (3.0, 5.0)));
-        let collection = GeometryCollection::from(vec![rect.clone()]);
-        for geometry in [rect, Geometry::GeometryCollection(collection)] {
-            assert!(matches!(
-                geometry_to_gpkg_geometry(&geometry, 4326),
-                Err(crate::error::GpkgError::Wkb(_))
-            ));
+        let ring = LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]);
+        let valid = Polygon::new(ring.clone(), vec![]);
+        let no_exterior = Polygon::new(LineString::new(vec![]), vec![ring]);
+
+        let geometries: Vec<Geometry> = vec![
+            rect.clone(),
+            Geometry::GeometryCollection(GeometryCollection::from(vec![rect])),
+            no_exterior.clone().into(),
+            MultiPolygon::new(vec![no_exterior.clone(), valid.clone()]).into(),
+            MultiPolygon::new(vec![valid, no_exterior]).into(),
+        ];
+        for geometry in geometries {
+            assert!(
+                matches!(
+                    geometry_to_gpkg_geometry(&geometry, 4326),
+                    Err(crate::error::GpkgError::Wkb(_))
+                ),
+                "{geometry:?}"
+            );
         }
     }
 
