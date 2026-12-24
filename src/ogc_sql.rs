@@ -366,6 +366,13 @@ CREATE TABLE gpkg_spatial_ref_sys (
 );
 ";
 
+#[cfg(feature = "arrow")]
+pub(crate) const SQL_SELECT_GPKG_SPATIAL_REF_SYS: &str = "
+SELECT organization, organization_coordsys_id, definition
+FROM gpkg_spatial_ref_sys
+WHERE srs_id = ?1
+";
+
 // This is a bit horrible part. gpkg_spatial_ref_sys requires the WKT of the SRS, but we don't have a good source for this.
 // Adding 4326 is easy, but what should I do to support other SRS?
 fn register_default_srs_ids(conn: &rusqlite::Connection) -> rusqlite::Result<()> {

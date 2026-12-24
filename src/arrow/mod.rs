@@ -55,29 +55,187 @@ pub mod attribute_writer;
 pub mod reader;
 pub mod writer;
 
+use crate::Gpkg;
+use crate::ogc_sql::SQL_SELECT_GPKG_SPATIAL_REF_SYS;
 use geoarrow_array::builder::WkbBuilder;
+use geoarrow_schema::{Crs, Metadata, WkbType};
+use rusqlite::OptionalExtension;
+use std::sync::Arc;
 
-pub(crate) fn crs_from_srs_id(srs_id: u32) -> geoarrow_schema::Crs {
-    match epsg_utils::epsg_to_projjson(srs_id as i32) {
-        Ok(projjson_str) => {
-            let value: serde_json::Value =
-                serde_json::from_str(projjson_str).expect("PROJJSON from epsg-utils must be valid");
-            geoarrow_schema::Crs::from_projjson(value)
-        }
-        Err(_) => geoarrow_schema::Crs::from_srid(srs_id.to_string()),
+/// Look up the CRS of `srs_id`, which is only a key of `gpkg_spatial_ref_sys` and not
+/// necessarily an EPSG code.
+///
+/// - An EPSG code (`organization` is `EPSG`) becomes PROJJSON, if `epsg-utils` knows the code.
+/// - Otherwise, the stored WKT is used. GeoArrow has no CRS type for WKT1, so the type is unknown.
+/// - Without a WKT, it is an authority code (e.g., `ESRI:54009`), or no CRS at all if there is
+///   no organization, as in the undefined SRSs (0 and -1).
+/// - If `srs_id` is not registered, it is passed as an opaque SRID.
+fn crs_from_srs_id(gpkg: &Gpkg, srs_id: u32) -> crate::Result<Crs> {
+    let row = gpkg
+        .conn
+        .query_row(SQL_SELECT_GPKG_SPATIAL_REF_SYS, [srs_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?;
+    let Some((organization, code, definition)) = row else {
+        return Ok(Crs::from_srid(srs_id.to_string()));
+    };
+
+    if organization.eq_ignore_ascii_case("EPSG")
+        && let Ok(epsg_code) = i32::try_from(code)
+        && let Ok(projjson) = epsg_utils::epsg_to_projjson(epsg_code)
+    {
+        let value = serde_json::from_str(projjson).expect("PROJJSON from epsg-utils must be valid");
+        return Ok(Crs::from_projjson(value));
     }
+
+    if !definition.trim().is_empty() && !definition.eq_ignore_ascii_case("undefined") {
+        return Ok(Crs::from_unknown_crs_type(definition));
+    }
+
+    if organization.eq_ignore_ascii_case("NONE") {
+        return Ok(Crs::default());
+    }
+    Ok(Crs::from_authority_code(format!("{organization}:{code}")))
 }
 
-pub(crate) fn wkb_geometry_field(field_name: &str, srs_id: u32) -> arrow_schema::Field {
-    let geoarrow_metadata = geoarrow_schema::Metadata::new(crs_from_srs_id(srs_id), None);
-    geoarrow_schema::GeoArrowType::Wkb(geoarrow_schema::WkbType::new(geoarrow_metadata.into()))
-        .to_field(field_name, true)
+pub(crate) fn wkb_type_from_srs_id(gpkg: &Gpkg, srs_id: u32) -> crate::Result<WkbType> {
+    let metadata = Metadata::new(crs_from_srs_id(gpkg, srs_id)?, None);
+    Ok(WkbType::new(Arc::new(metadata)))
 }
 
-pub(crate) fn wkb_geometry_builder(srs_id: u32, batch_size: usize) -> WkbBuilder<i32> {
-    let geoarrow_metadata = geoarrow_schema::Metadata::new(crs_from_srs_id(srs_id), None);
+pub(crate) fn wkb_field(field_name: &str, wkb_type: &WkbType) -> arrow_schema::Field {
+    geoarrow_schema::GeoArrowType::Wkb(wkb_type.clone()).to_field(field_name, true)
+}
+
+pub(crate) fn wkb_builder(wkb_type: &WkbType, batch_size: usize) -> WkbBuilder<i32> {
     WkbBuilder::with_capacity(
-        geoarrow_schema::WkbType::new(geoarrow_metadata.into()),
+        wkb_type.clone(),
         geoarrow_array::capacity::WkbCapacity::new(21 * batch_size, batch_size),
     )
+}
+
+#[cfg(test)]
+fn epsg_wkb_type(epsg_code: u32) -> WkbType {
+    let crs = Crs::from_authority_code(format!("EPSG:{epsg_code}"));
+    WkbType::new(Arc::new(Metadata::new(crs, None)))
+}
+
+/// Test helper to build a geometry field without a GeoPackage.
+#[cfg(test)]
+pub(crate) fn wkb_geometry_field(field_name: &str, epsg_code: u32) -> arrow_schema::Field {
+    wkb_field(field_name, &epsg_wkb_type(epsg_code))
+}
+
+/// Test helper to build a geometry array without a GeoPackage.
+#[cfg(test)]
+pub(crate) fn wkb_geometry_builder(epsg_code: u32, capacity: usize) -> WkbBuilder<i32> {
+    wkb_builder(&epsg_wkb_type(epsg_code), capacity)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::params;
+    use crate::types::DimensionSpec;
+    use crate::{ArrowGpkgReader, ArrowGpkgWriter, Gpkg, Result};
+    use arrow_array::RecordBatchReader;
+    use geo_types::Point;
+    use geoarrow_schema::{Crs, CrsType, Metadata};
+    use wkb::reader::GeometryType;
+
+    const LOCAL_WKT: &str = r#"LOCAL_CS["Site grid",UNIT["metre",1]]"#;
+
+    /// Create a layer with the SRS, and return the CRS that the reader reports. The CRS in the
+    /// schema of the reader and in that of the record batches must be the same.
+    fn read_crs(gpkg: &Gpkg, srs_id: u32) -> Result<Crs> {
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            srs_id,
+            &[],
+        )?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+
+        let mut reader = ArrowGpkgReader::new(gpkg, "points", 10)?;
+        let schema = reader.schema();
+        let batch = reader.next().expect("one batch")?;
+        assert_eq!(schema, batch.schema());
+
+        Ok(Metadata::try_from(schema.field(0))?.crs().clone())
+    }
+
+    fn projjson_id(crs: &Crs) -> &serde_json::Value {
+        assert_eq!(crs.crs_type(), Some(CrsType::Projjson));
+        &crs.crs_value().expect("crs")["id"]
+    }
+
+    #[test]
+    fn epsg_crs_is_projjson() -> Result<()> {
+        let crs = read_crs(&Gpkg::open_in_memory()?, 4326)?;
+        assert_eq!(projjson_id(&crs)["code"], 4326);
+        Ok(())
+    }
+
+    #[test]
+    fn epsg_code_is_taken_from_organization_coordsys_id() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.register_srs("Web Mercator", 100001, "epsg", 3857, "undefined", "")?;
+        let crs = read_crs(&gpkg, 100001)?;
+        assert_eq!(projjson_id(&crs)["code"], 3857);
+        Ok(())
+    }
+
+    #[test]
+    fn srs_id_of_other_organization_is_not_an_epsg_code() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.register_srs("Site grid", 3857, "NONE", 3857, LOCAL_WKT, "")?;
+        let crs = read_crs(&gpkg, 3857)?;
+        assert_eq!(crs, Crs::from_unknown_crs_type(LOCAL_WKT.to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn crs_without_definition_is_an_authority_code() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.register_srs("World Mollweide", 54009, "ESRI", 54009, "undefined", "")?;
+        let crs = read_crs(&gpkg, 54009)?;
+        assert_eq!(crs, Crs::from_authority_code("ESRI:54009".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn undefined_srs_has_no_crs_and_roundtrips() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        assert_eq!(read_crs(&gpkg, 0)?, Crs::default());
+
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "copy")?;
+        for batch in ArrowGpkgReader::new(&gpkg, "points", 10)? {
+            writer.write(&batch?)?;
+        }
+        let copy = gpkg.get_layer("copy")?;
+        assert_eq!(copy.srs_id, 0);
+        assert_eq!(copy.features()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unregistered_srs_id_is_an_opaque_srid() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.register_srs("Web Mercator", 3857, "EPSG", 3857, "undefined", "")?;
+        read_crs(&gpkg, 3857)?;
+        gpkg.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; DELETE FROM gpkg_spatial_ref_sys WHERE srs_id = 3857;",
+        )?;
+
+        let schema = ArrowGpkgReader::new(&gpkg, "points", 10)?.schema();
+        let metadata = Metadata::try_from(schema.field(0))?;
+        assert_eq!(metadata.crs(), &Crs::from_srid("3857".to_string()));
+        Ok(())
+    }
 }

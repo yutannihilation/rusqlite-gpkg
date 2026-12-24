@@ -203,6 +203,8 @@ impl<'a> ArrowGpkgWriter<'a> {
     }
 }
 
+const UNDEFINED_GEOGRAPHIC_SRS_ID: u32 = 0;
+
 /// Identify the geometry column from GeoArrow extension metadata and extract its EPSG srs_id.
 fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, u32)> {
     for (i, field) in schema.fields().iter().enumerate() {
@@ -219,15 +221,12 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, u32)> {
     ))
 }
 
-/// Convert GeoArrow CRS metadata to an EPSG srs_id.
+/// Convert GeoArrow CRS metadata to an EPSG srs_id. No CRS becomes 0, the undefined geographic
+/// SRS, which `ArrowGpkgReader` in turn reads as no CRS.
 fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<u32> {
     let (crs_value, crs_type) = match (crs.crs_value(), crs.crs_type()) {
         (Some(value), crs_type) => (value, crs_type),
-        (None, _) => {
-            return Err(GpkgError::GeoArrow(
-                "Geometry column has no CRS metadata; cannot determine srs_id".to_string(),
-            ));
-        }
+        (None, _) => return Ok(UNDEFINED_GEOGRAPHIC_SRS_ID),
     };
 
     match crs_type {
