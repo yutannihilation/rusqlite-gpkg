@@ -234,6 +234,26 @@ let active: bool = feature.property("active").ok_or("missing active")?.try_into(
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+`property(name)` clones the value. To read a property without a copy, use
+`GpkgFeature::property_ref(name)`, which returns `Option<&Value>`; a text value
+converts to `&str`. In a loop over many features, look the position of the
+property up once with `GpkgLayer::property_index(name)` and index
+`GpkgFeature::properties()` with it, so that the name is not hashed for every
+feature:
+
+```rs
+use rusqlite_gpkg::Gpkg;
+
+let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+let layer = gpkg.get_layer("points")?;
+let name_idx = layer.property_index("name").ok_or("missing name")?;
+for feature in layer.features()? {
+    let name: &str = (&feature.properties()[name_idx]).try_into()?;
+    let active: bool = feature.property_ref("active").ok_or("missing active")?.try_into()?;
+}
+# Ok::<(), rusqlite_gpkg::GpkgError>(())
+```
+
 The conversion above returns an error if the value is `NULL`. If you want to
 handle `NULL`, convert to `Option<T>`; `NULL` becomes `None` and non-null values
 become `Some(T)`:

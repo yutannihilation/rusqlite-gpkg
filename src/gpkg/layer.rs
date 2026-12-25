@@ -117,6 +117,36 @@ impl GpkgLayer {
         Ok(GpkgFeatureBatchIterator::new(stmt, self, batch_size))
     }
 
+    /// Return the position of a property in [`GpkgFeature::properties()`].
+    ///
+    /// [`GpkgFeature::property()`] and [`GpkgFeature::property_ref()`] hash
+    /// the name on every call. A loop over many features can look the position
+    /// up once, and use it as an index for each feature.
+    ///
+    /// This returns `None` if the layer has no property column of that name.
+    /// The geometry column and the primary key column are not properties.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::{Gpkg, GpkgError};
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// let name_idx = layer
+    ///     .property_index("name")
+    ///     .ok_or_else(|| GpkgError::MissingProperty {
+    ///         property: "name".to_string(),
+    ///     })?;
+    /// for feature in layer.features()? {
+    ///     let name: &str = (&feature.properties()[name_idx]).try_into()?;
+    ///     println!("{name}");
+    /// }
+    /// # Ok::<(), GpkgError>(())
+    /// ```
+    pub fn property_index(&self, name: &str) -> Option<usize> {
+        self.property_index_by_name.get(name).copied()
+    }
+
     /// Remove all rows from the layer.
     ///
     /// Example:

@@ -5,6 +5,7 @@
 
 ### Added
 
+- `GpkgFeature::property_ref()` returns a property by name as `&Value`, without the clone that `property()` makes. `GpkgLayer::property_index()` returns the position of a property in `GpkgFeature::properties()`, so that a loop over many features does not hash the name for each of them (#142).
 - Support tile pyramids, i.e. raster data stored as image tiles (`data_type = 'tiles'` in `gpkg_contents`, GeoPackage spec Section 2.2) (#23).
   - New types: `GpkgTilePyramid`, `GpkgTile`, `TileMatrixSet`, `TileMatrix`, `TileFormat`.
   - New `Gpkg` methods: `create_tile_pyramid()`, `get_tile_pyramid()`, `delete_tile_pyramid()`, `list_tile_pyramids()`.
