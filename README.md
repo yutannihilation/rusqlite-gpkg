@@ -120,6 +120,11 @@ common types from `geo_types` and parsed `wkt::Wkt`.
 layer. For large datasets, use `features_batch(batch_size)` to stream features
 in chunks and limit peak memory.
 
+If you look at each feature only once (to convert it, to filter it, to sum
+something), use `for_each_feature()`. It passes a `GpkgFeatureRef`, which
+borrows from the current row instead of owning its data, so nothing is
+allocated per feature and a property is only read when you ask for it.
+
 ```rs
 use geo_types::Point;
 use rusqlite_gpkg::{DimensionSpec, ColumnSpec, ColumnType, Gpkg, params};
@@ -142,6 +147,30 @@ layer.insert(Point::new(1.0, 2.0), params!["alpha", 7_i64])?;
 let count = layer.features()?.count();
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
+
+Example of visiting the features without collecting them:
+
+```rs
+use rusqlite_gpkg::Gpkg;
+
+let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+let layer = gpkg.get_layer("points")?;
+let mut sum = 0.0;
+layer.for_each_feature(|feature| {
+    let _id = feature.id();
+    let _geom = feature.geometry()?;
+    // Text and blob values borrow from the row; nothing is copied.
+    let _name: &str = feature.property("name")?.try_into()?;
+    let value: f64 = feature.property("value")?.try_into()?;
+    sum += value;
+    Ok(())
+})?;
+# Ok::<(), rusqlite_gpkg::GpkgError>(())
+```
+
+A `GpkgFeatureRef` cannot be kept after the closure returns; call `to_owned()`
+on it to get a `GpkgFeature`. The closure returns this crate's `Result`; use
+`try_for_each_feature()` if it needs to return an error type of its own.
 
 Batch iteration example:
 

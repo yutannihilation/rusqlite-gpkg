@@ -5,6 +5,10 @@
 
 ### Added
 
+- `GpkgLayer::for_each_feature()` calls a function for each feature of a layer, without collecting them. The function gets a `GpkgFeatureRef`, a feature that borrows from the current row: nothing is allocated per feature, and a property is only read when it is asked for (#138).
+  - `GpkgFeatureRef` gives the id, the geometry as `Wkb`, and the properties as `ValueRef`, by name (`property()`) or by position (`property_at()`, `properties()`). `to_owned()` copies it into a `GpkgFeature`.
+  - `ValueRef` is the borrowed counterpart of `Value`, with the same conversions and also `&[u8]`, `Option<&str>`, and `Option<String>`.
+  - `GpkgLayer::try_for_each_feature()` does the same for a function that returns an error type of its own.
 - `GpkgFeature::property_ref()` returns a property by name as `&Value`, without the clone that `property()` makes. `GpkgLayer::property_index()` returns the position of a property in `GpkgFeature::properties()`, so that a loop over many features does not hash the name for each of them (#142).
 - Support tile pyramids, i.e. raster data stored as image tiles (`data_type = 'tiles'` in `gpkg_contents`, GeoPackage spec Section 2.2) (#23).
   - New types: `GpkgTilePyramid`, `GpkgTile`, `TileMatrixSet`, `TileMatrix`, `TileFormat`.

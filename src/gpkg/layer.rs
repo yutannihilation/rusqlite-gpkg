@@ -11,6 +11,7 @@ use wkb::reader::Wkb;
 use super::{GpkgFeature, wkb_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
+use crate::GpkgFeatureRef;
 
 #[derive(Debug)]
 /// A GeoPackage layer with geometry metadata and column specs.
@@ -31,8 +32,8 @@ pub struct GpkgLayer {
 
 // When issueing the SELECT query, always place these columns first so that
 // we don't need to find the positions every time.
-const GEOMETRY_INDEX: usize = 0;
-const PRIMARY_INDEX: usize = 1;
+pub(super) const GEOMETRY_INDEX: usize = 0;
+pub(super) const PRIMARY_INDEX: usize = 1;
 
 impl GpkgLayer {
     /// Return all the features in the layer.
@@ -54,6 +55,9 @@ impl GpkgLayer {
     ///
     /// I was hoping we could avoid allocation here, but it seems rusqlite's
     /// API requires allocation.
+    ///
+    /// To visit the features one at a time without collecting them, use
+    /// [`for_each_feature()`](Self::for_each_feature).
     pub fn features(&self) -> Result<Vec<GpkgFeature>> {
         let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
         let sql = sql_select_features(
@@ -115,6 +119,100 @@ impl GpkgLayer {
         let stmt = self.conn.prepare(&sql)?;
 
         Ok(GpkgFeatureBatchIterator::new(stmt, self, batch_size))
+    }
+
+    /// Call a function for each feature in the layer, without collecting them.
+    ///
+    /// [`features()`](Self::features) and
+    /// [`features_batch()`](Self::features_batch) return features that own
+    /// their data, so each feature costs several allocations. This passes a
+    /// [`GpkgFeatureRef`] instead, which borrows from the current row of the
+    /// query. Nothing is allocated per feature, and a property is only read
+    /// when the function asks for it. Use it when each feature is looked at
+    /// once, e.g. to convert it, to filter it, or to sum something.
+    ///
+    /// The features are visited in the same order as `features()` returns
+    /// them. If the function returns an error, the iteration stops and the
+    /// error is returned. The function returns an error of this crate; if it
+    /// needs to return other errors, use
+    /// [`try_for_each_feature()`](Self::try_for_each_feature).
+    ///
+    /// A `GpkgFeatureRef` cannot be kept after the function returns. Copy the
+    /// values out of it, or call [`GpkgFeatureRef::to_owned()`] to get a
+    /// [`GpkgFeature`].
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// let mut count = 0;
+    /// layer.for_each_feature(|feature| {
+    ///     let _id = feature.id();
+    ///     let _geom = feature.geometry()?;
+    ///     let name: &str = feature.property("name")?.try_into()?;
+    ///     if name.starts_with('a') {
+    ///         count += 1;
+    ///     }
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn for_each_feature<F>(&self, f: F) -> Result<()>
+    where
+        F: FnMut(GpkgFeatureRef<'_>) -> Result<()>,
+    {
+        self.try_for_each_feature(f)
+    }
+
+    /// Call a function for each feature in the layer, like
+    /// [`for_each_feature()`](Self::for_each_feature), but let the function
+    /// return an error of its own type.
+    ///
+    /// The error type must be convertible from [`GpkgError`], so that the
+    /// errors of reading the layer can be returned as well. Because the error
+    /// type is generic, the closure usually needs a return type annotation.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    /// use std::io::Write;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// let mut out = std::io::stdout().lock();
+    /// layer.try_for_each_feature(|feature| -> Result<(), Box<dyn std::error::Error>> {
+    ///     let name: &str = feature.property("name")?.try_into()?;
+    ///     writeln!(out, "{}: {name}", feature.id())?;
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_for_each_feature<F, E>(&self, mut f: F) -> std::result::Result<(), E>
+    where
+        F: FnMut(GpkgFeatureRef<'_>) -> std::result::Result<(), E>,
+        E: From<GpkgError>,
+    {
+        let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
+        let sql = sql_select_features(
+            &self.layer_name,
+            &self.geometry_column,
+            &self.primary_key_column,
+            columns,
+            None,
+        );
+
+        let mut stmt = self.conn.prepare(&sql).map_err(GpkgError::from)?;
+        let mut rows = stmt.query([]).map_err(GpkgError::from)?;
+        while let Some(row) = rows.next().map_err(GpkgError::from)? {
+            let feature =
+                GpkgFeatureRef::new(row, &self.property_columns, &self.property_index_by_name)
+                    .map_err(GpkgError::from)?;
+            f(feature)?;
+        }
+
+        Ok(())
     }
 
     /// Return the position of a property in [`GpkgFeature::properties()`].
