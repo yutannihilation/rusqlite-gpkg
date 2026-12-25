@@ -2,7 +2,7 @@
 
 use bench_common::{
     ARROW_BATCH_ROWS, Args, COLUMNS, Checksum, GEOMETRY_COLUMN, Kind, LAYER_NAME, SRS_ID,
-    coord_sum, measure, record_batches, remove_gpkg, rows, write_wkb, written,
+    coord_sum, geo_geometry, measure_read, measure_write, record_batches, rows, write_wkb, written,
 };
 use rusqlite_gpkg::{
     ArrowGpkgReader, ArrowGpkgWriter, ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg,
@@ -12,47 +12,31 @@ use rusqlite_gpkg::{
 fn main() {
     let args = Args::parse();
     match args.case.as_str() {
-        "read-features" => measure(&args, || (), |()| read_features(&args.path)),
-        "read-features-batch-1000" => {
-            measure(&args, || (), |()| read_features_batch(&args.path, 1000))
-        }
+        "read-features" => measure_read(&args, || read_features(&args.path)),
+        "read-features-batch-1000" => measure_read(&args, || read_features_batch(&args.path, 1000)),
         "read-features-batch-65536" => {
-            measure(&args, || (), |()| read_features_batch(&args.path, 65_536))
+            measure_read(&args, || read_features_batch(&args.path, 65_536))
         }
-        "read-arrow" => measure(&args, || (), |()| read_arrow(&args.path)),
-        "read-raw-rusqlite" => measure(&args, || (), |()| read_raw_rusqlite(&args.path)),
-        "write-insert" => measure(
+        "read-arrow" => measure_read(&args, || read_arrow(&args.path)),
+        "read-raw-rusqlite" => measure_read(&args, || read_raw_rusqlite(&args.path)),
+        "write-insert" => measure_write(
             &args,
-            || {
-                remove_gpkg(&args.path);
-                native_rows(args.kind, args.n)
-            },
-            |rows| write_insert(&args.path, args.kind, &rows),
+            || native_rows(args.kind, args.n),
+            |rows| write_insert(&args.path, args.kind, rows),
         ),
-        "write-arrow" => measure(
+        "write-arrow" => measure_write(
             &args,
-            || {
-                remove_gpkg(&args.path);
-                record_batches(args.kind, args.n)
-            },
-            |batches| write_arrow(&args.path, &batches),
+            || record_batches(args.kind, args.n),
+            |batches| write_arrow(&args.path, batches),
         ),
-        "write-raw-rusqlite" => measure(
-            &args,
-            || {
-                remove_gpkg(&args.path);
-                rows(args.kind, args.n).collect::<Vec<_>>()
-            },
-            |rows| write_raw_rusqlite(&args.path, args.kind, &rows, true),
-        ),
-        "write-raw-rusqlite-no-spatial-index" => measure(
-            &args,
-            || {
-                remove_gpkg(&args.path);
-                rows(args.kind, args.n).collect::<Vec<_>>()
-            },
-            |rows| write_raw_rusqlite(&args.path, args.kind, &rows, false),
-        ),
+        "write-raw-rusqlite" | "write-raw-rusqlite-no-spatial-index" => {
+            let spatial_index = args.case == "write-raw-rusqlite";
+            measure_write(
+                &args,
+                || rows(args.kind, args.n).collect::<Vec<_>>(),
+                |rows| write_raw_rusqlite(&args.path, args.kind, rows, spatial_index),
+            )
+        }
         other => panic!("unknown case '{other}'"),
     }
 }
@@ -178,14 +162,7 @@ fn create_layer(gpkg: &Gpkg, kind: Kind) -> GpkgLayer {
 fn native_rows(kind: Kind, n: usize) -> Vec<(geo_types::Geometry, [Value; 3])> {
     rows(kind, n)
         .map(|row| {
-            let geometry = match kind {
-                Kind::Points => geo_types::Point::new(row.coords[0][0], row.coords[0][1]).into(),
-                Kind::Polygons => geo_types::Polygon::new(
-                    row.coords.iter().map(|c| (c[0], c[1])).collect(),
-                    vec![],
-                )
-                .into(),
-            };
+            let geometry = geo_geometry(kind, &row.coords);
             let properties = [
                 Value::Integer(row.num),
                 Value::Real(row.value),
@@ -249,13 +226,13 @@ fn write_raw_rusqlite(
                 .expect("drop trigger");
         }
     }
-    conn.execute_batch("BEGIN").expect("begin");
+    let tx = conn.unchecked_transaction().expect("begin");
     {
         let sql = format!(
             r#"INSERT INTO "{LAYER_NAME}" ("{GEOMETRY_COLUMN}", "{}", "{}", "{}") VALUES (?1, ?2, ?3, ?4)"#,
             COLUMNS[0], COLUMNS[1], COLUMNS[2]
         );
-        let mut stmt = conn.prepare(&sql).expect("prepare");
+        let mut stmt = tx.prepare(&sql).expect("prepare");
         let mut blob = Vec::new();
         for row in rows {
             // GeoPackage binary header: magic, version, flags (little endian,
@@ -268,6 +245,6 @@ fn write_raw_rusqlite(
                 .expect("insert");
         }
     }
-    conn.execute_batch("COMMIT").expect("commit");
+    tx.commit().expect("commit");
     written(rows.len())
 }

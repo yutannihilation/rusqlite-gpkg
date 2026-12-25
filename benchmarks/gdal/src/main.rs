@@ -10,8 +10,8 @@ use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{Array, RecordBatch, StructArray};
 use bench_common::{
-    Args, COLUMNS, Checksum, GEOMETRY_COLUMN, Kind, LAYER_NAME, SRS_ID, measure, record_batches,
-    remove_gpkg, rows, written,
+    Args, COLUMNS, Checksum, GEOMETRY_COLUMN, Kind, LAYER_NAME, SRS_ID, measure_read,
+    measure_write, record_batches, rows, written,
 };
 use gdal_sys::{
     GDALDatasetH, OGRFieldType, OGRGeometryH, OGRLayerH, OGRwkbGeometryType, OSRAxisMappingStrategy,
@@ -27,31 +27,20 @@ fn main() {
     }
     let args = Args::parse();
     match args.case.as_str() {
-        "read-features" => measure(&args, || (), |()| read_features(&args.path, args.kind)),
-        "read-arrow" => measure(&args, || (), |()| read_arrow(&args.path)),
-        "write-features" => measure(
+        "read-features" => measure_read(&args, || read_features(&args.path, args.kind)),
+        "read-arrow" => measure_read(&args, || read_arrow(&args.path)),
+        "write-features" | "write-features-no-spatial-index" => {
+            let spatial_index = args.case == "write-features";
+            measure_write(
+                &args,
+                || native_rows(args.kind, args.n),
+                |rows| write_features(&args.path, args.kind, rows, spatial_index),
+            )
+        }
+        "write-arrow" => measure_write(
             &args,
-            || {
-                remove_gpkg(&args.path);
-                native_rows(args.kind, args.n)
-            },
-            |rows| write_features(&args.path, args.kind, rows, true),
-        ),
-        "write-features-no-spatial-index" => measure(
-            &args,
-            || {
-                remove_gpkg(&args.path);
-                native_rows(args.kind, args.n)
-            },
-            |rows| write_features(&args.path, args.kind, rows, false),
-        ),
-        "write-arrow" => measure(
-            &args,
-            || {
-                remove_gpkg(&args.path);
-                record_batches(args.kind, args.n)
-            },
-            |batches| write_arrow(&args.path, args.kind, &batches),
+            || record_batches(args.kind, args.n),
+            |batches| write_arrow(&args.path, args.kind, batches),
         ),
         other => panic!("unknown case '{other}'"),
     }
@@ -275,7 +264,12 @@ fn create_layer(path: &str, kind: Kind, spatial_index: bool) -> (GDALDatasetH, O
     }
 }
 
-fn write_features(path: &str, kind: Kind, rows: Vec<NativeRow>, spatial_index: bool) -> Checksum {
+fn write_features(
+    path: &str,
+    kind: Kind,
+    rows: &mut Vec<NativeRow>,
+    spatial_index: bool,
+) -> Checksum {
     let n = rows.len();
     let (dataset, layer) = create_layer(path, kind, spatial_index);
     unsafe {
@@ -291,7 +285,8 @@ fn write_features(path: &str, kind: Kind, rows: Vec<NativeRow>, spatial_index: b
 
         assert_eq!(gdal_sys::GDALDatasetStartTransaction(dataset, 0), 0);
         let defn = gdal_sys::OGR_L_GetLayerDefn(layer);
-        for row in rows {
+        // The features take the geometries over.
+        for row in rows.drain(..) {
             let feature = gdal_sys::OGR_F_Create(defn);
             gdal_sys::OGR_F_SetGeometryDirectly(feature, row.geometry);
             gdal_sys::OGR_F_SetFieldInteger64(feature, 0, row.num);

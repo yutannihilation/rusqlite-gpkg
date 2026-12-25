@@ -2,7 +2,7 @@
 
 use bench_common::{
     ARROW_BATCH_ROWS, Args, COLUMNS, Checksum, GEOMETRY_COLUMN, Kind, LAYER_NAME, SRS_ID,
-    coord_sum, measure, record_batches, remove_gpkg, rows, written,
+    coord_sum, geo_geometry, measure_read, measure_write, record_batches, rows, written,
 };
 use geopackage::arrow::ArrowReadOptions;
 use geopackage::core::types::{ColumnType, GeometryType};
@@ -13,25 +13,19 @@ use geopackage::{
 fn main() {
     let args = Args::parse();
     match args.case.as_str() {
-        "read-features" => measure(&args, || (), |()| read_features(&args.path)),
-        "read-cursor" => measure(&args, || (), |()| read_cursor(&args.path)),
-        "read-arrow" => measure(&args, || (), |()| read_arrow(&args.path, 0)),
-        "read-arrow-1-thread" => measure(&args, || (), |()| read_arrow(&args.path, 1)),
-        "write-all" => measure(
+        "read-features" => measure_read(&args, || read_features(&args.path)),
+        "read-cursor" => measure_read(&args, || read_cursor(&args.path)),
+        "read-arrow" => measure_read(&args, || read_arrow(&args.path, 0)),
+        "read-arrow-1-thread" => measure_read(&args, || read_arrow(&args.path, 1)),
+        "write-all" => measure_write(
             &args,
-            || {
-                remove_gpkg(&args.path);
-                native_rows(args.kind, args.n)
-            },
-            |rows| write_all(&args.path, args.kind, rows),
+            || native_rows(args.kind, args.n),
+            |rows| write_all(&args.path, args.kind, std::mem::take(rows)),
         ),
-        "write-arrow" => measure(
+        "write-arrow" => measure_write(
             &args,
-            || {
-                remove_gpkg(&args.path);
-                record_batches(args.kind, args.n)
-            },
-            |batches| write_arrow(&args.path, batches),
+            || record_batches(args.kind, args.n),
+            |batches| write_arrow(&args.path, std::mem::take(batches)),
         ),
         other => panic!("unknown case '{other}'"),
     }
@@ -45,7 +39,8 @@ fn add_feature(checksum: &mut Checksum, feature: &Feature) {
     checksum.rows += 1;
     let geometry = feature.geometry().expect("geometry").expect("non-null");
     checksum.coord_sum += coord_sum(&geometry);
-    match COLUMNS.map(|name| feature.value(name)) {
+    // The value columns are in the order of the layer: num, value, name.
+    match [feature.get(0), feature.get(1), feature.get(2)] {
         [
             Some(ValueRef::Integer(num)),
             Some(ValueRef::Float(value)),
@@ -102,14 +97,7 @@ fn read_arrow(path: &str, threads: usize) -> Checksum {
 fn native_rows(kind: Kind, n: usize) -> Vec<NewFeature<geo_types::Geometry>> {
     rows(kind, n)
         .map(|row| {
-            let geometry = match kind {
-                Kind::Points => geo_types::Point::new(row.coords[0][0], row.coords[0][1]).into(),
-                Kind::Polygons => geo_types::Polygon::new(
-                    row.coords.iter().map(|c| (c[0], c[1])).collect(),
-                    vec![],
-                )
-                .into(),
-            };
+            let geometry = geo_geometry(kind, &row.coords);
             let values = vec![
                 Value::Integer(row.num),
                 Value::Float(row.value),

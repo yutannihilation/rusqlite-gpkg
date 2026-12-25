@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::builder::BinaryBuilder;
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 pub const LAYER_NAME: &str = "bench";
@@ -107,6 +108,16 @@ pub fn rows(kind: Kind, n: usize) -> impl Iterator<Item = Row> {
     })
 }
 
+/// A row's geometry as a `geo_types` value.
+pub fn geo_geometry(kind: Kind, coords: &[[f64; 2]]) -> geo_types::Geometry {
+    match kind {
+        Kind::Points => geo_types::Point::new(coords[0][0], coords[0][1]).into(),
+        Kind::Polygons => {
+            geo_types::Polygon::new(coords.iter().map(|c| (c[0], c[1])).collect(), vec![]).into()
+        }
+    }
+}
+
 /// Append the little-endian ISO WKB of a row's geometry to `out`.
 pub fn write_wkb(kind: Kind, coords: &[[f64; 2]], out: &mut Vec<u8>) {
     out.push(1);
@@ -152,15 +163,13 @@ pub fn record_batches(kind: Kind, n: usize) -> Vec<RecordBatch> {
     let mut rows = rows(kind, n).peekable();
     while rows.peek().is_some() {
         let chunk: Vec<Row> = rows.by_ref().take(ARROW_BATCH_ROWS).collect();
+        let mut geometries = BinaryBuilder::new();
         let mut wkb = Vec::new();
-        let wkbs: Vec<Vec<u8>> = chunk
-            .iter()
-            .map(|row| {
-                wkb.clear();
-                write_wkb(kind, &row.coords, &mut wkb);
-                wkb.clone()
-            })
-            .collect();
+        for row in &chunk {
+            wkb.clear();
+            write_wkb(kind, &row.coords, &mut wkb);
+            geometries.append_value(&wkb);
+        }
         let columns: Vec<ArrayRef> = vec![
             Arc::new(Int64Array::from_iter_values(chunk.iter().map(|r| r.num))),
             Arc::new(Float64Array::from_iter_values(
@@ -169,9 +178,7 @@ pub fn record_batches(kind: Kind, n: usize) -> Vec<RecordBatch> {
             Arc::new(StringArray::from_iter_values(
                 chunk.iter().map(|r| r.name.as_str()),
             )),
-            Arc::new(BinaryArray::from_iter_values(
-                wkbs.iter().map(|w| w.as_slice()),
-            )),
+            Arc::new(geometries.finish()),
         ];
         batches.push(RecordBatch::try_new(schema.clone(), columns).expect("valid batch"));
     }
@@ -298,7 +305,7 @@ impl Args {
 }
 
 /// Remove a GeoPackage and its SQLite sidecar files.
-pub fn remove_gpkg(path: &str) {
+fn remove_gpkg(path: &str) {
     for suffix in ["", "-journal", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{path}{suffix}"));
     }
@@ -317,16 +324,39 @@ fn peak_rss_kb() -> u64 {
         .unwrap_or(0)
 }
 
-/// Run `f` `args.iterations` times and print one JSON line with the timings.
+/// Time a read case: `f` opens the file, reads it, and closes it.
+pub fn measure_read(args: &Args, mut f: impl FnMut() -> Checksum) {
+    measure(args, || (), |()| f());
+}
+
+/// Time a write case. Before each run, the file of the previous one is
+/// removed and `make_input` builds the data to write; neither is timed.
 ///
-/// `setup` runs before each iteration and is not timed.
-pub fn measure<S>(args: &Args, mut setup: impl FnMut() -> S, mut f: impl FnMut(S) -> Checksum) {
+/// `f` may take the input out of the `&mut` if its API consumes it. What it
+/// leaves behind is dropped after the clock stops.
+pub fn measure_write<S>(
+    args: &Args,
+    mut make_input: impl FnMut() -> S,
+    f: impl FnMut(&mut S) -> Checksum,
+) {
+    measure(
+        args,
+        || {
+            remove_gpkg(&args.path);
+            make_input()
+        },
+        f,
+    );
+}
+
+/// Run `f` `args.iterations` times and print one JSON line with the timings.
+fn measure<S>(args: &Args, mut setup: impl FnMut() -> S, mut f: impl FnMut(&mut S) -> Checksum) {
     let mut seconds = Vec::with_capacity(args.iterations);
     let mut last = Checksum::default();
     for _ in 0..args.iterations {
-        let input = setup();
+        let mut input = setup();
         let start = Instant::now();
-        last = f(input);
+        last = f(&mut input);
         seconds.push(start.elapsed().as_secs_f64());
     }
     let seconds: Vec<String> = seconds.iter().map(|s| format!("{s:.6}")).collect();
