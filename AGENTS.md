@@ -18,6 +18,7 @@
 - `src/bin/read_gpkg.rs` reads and prints a sample GeoPackage.
 - `src/bin/write_gpkg.rs` writes a sample GeoPackage.
 - `src/test/test_generated.gpkg` is the sample GeoPackage used by CLI/test workflows.
+- `benchmarks/` holds the speed benchmarks against GDAL and other implementations (separate packages, not part of the crate; see `benchmarks/README.md`).
 
 ## Build, Test, and Development Commands
 - `cargo build`: compile the library and binaries.

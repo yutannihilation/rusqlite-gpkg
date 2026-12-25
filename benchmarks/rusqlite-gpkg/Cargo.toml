@@ -1,0 +1,20 @@
+[package]
+name = "bench-rusqlite-gpkg"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A package of its own, not a workspace member: each runner must resolve its
+# own SQLite (`libsqlite3-sys` can be in a dependency graph only once).
+[workspace]
+
+[dependencies]
+bench-common = { path = "../common" }
+rusqlite-gpkg = { path = "../..", features = ["arrow"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+arrow-array = "60.1.0"
+geo-types = "0.7"
+wkb = "0.9.2"
+
+[profile.release]
+debug = "line-tables-only"

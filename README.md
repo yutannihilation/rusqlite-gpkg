@@ -327,6 +327,11 @@ difference of up to 1e-3 is accepted, as in GDAL's validator), so it is often
 larger than the raster itself. `GpkgTilePyramid::set_extent()`
 records the true extent, which is what GDAL and QGIS use to clip the tiles.
 
+## Benchmarks
+
+[`benchmarks/`](./benchmarks) compares the vector read and write speed with GDAL
+and other GeoPackage implementations.
+
 ## Disclaimer
 
 Most of the implementation is coded by Codex, while the primary idea is based on my own work in <https://github.com/yutannihilation/duckdb-ext-st-read-multi/pulls>. This probably requires more testing against real data; feedback is welcome!
