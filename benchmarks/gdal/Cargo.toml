@@ -1,0 +1,16 @@
+[package]
+name = "bench-gdal"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+bench-common = { path = "../common" }
+# `bindgen` generates the bindings for the installed GDAL, whatever its version.
+gdal-sys = { version = "0.12.0", features = ["bindgen"] }
+arrow-array = { version = "60.1.0", features = ["ffi"] }
+
+[profile.release]
+debug = "line-tables-only"

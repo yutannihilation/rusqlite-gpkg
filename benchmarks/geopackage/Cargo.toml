@@ -1,0 +1,16 @@
+[package]
+name = "bench-geopackage"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+bench-common = { path = "../common" }
+geopackage = { version = "=0.15.0", features = ["arrow", "bundled"] }
+arrow-array = "60.1.0"
+geo-types = "0.7"
+
+[profile.release]
+debug = "line-tables-only"
