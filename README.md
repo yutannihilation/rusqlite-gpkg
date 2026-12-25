@@ -120,6 +120,11 @@ common types from `geo_types` and parsed `wkt::Wkt`.
 layer. For large datasets, use `features_batch(batch_size)` to stream features
 in chunks and limit peak memory.
 
+If you look at each feature only once (to convert it, to filter it, to sum
+something), use `for_each_feature()`. It passes a `GpkgFeatureRef`, which
+borrows from the current row instead of owning its data, so nothing is
+allocated per feature and a property is only read when you ask for it.
+
 ```rs
 use geo_types::Point;
 use rusqlite_gpkg::{DimensionSpec, ColumnSpec, ColumnType, Gpkg, params};
@@ -142,6 +147,33 @@ layer.insert(Point::new(1.0, 2.0), params!["alpha", 7_i64])?;
 let count = layer.features()?.count();
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
+
+Example of visiting the features without collecting them:
+
+```rs
+use rusqlite_gpkg::Gpkg;
+
+let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+let layer = gpkg.get_layer("points")?;
+let mut sum = 0.0;
+layer.for_each_feature(|feature| {
+    let _id = feature.id();
+    let _geom = feature.geometry()?;
+    // Text and blob values borrow from the row; nothing is copied.
+    let _name: &str = feature.property("name")?.try_into()?;
+    let value: f64 = feature.property("value")?.try_into()?;
+    sum += value;
+    Ok(())
+})?;
+# Ok::<(), rusqlite_gpkg::GpkgError>(())
+```
+
+A `GpkgFeatureRef` cannot be kept after the closure returns; call `to_owned()`
+on it to get a `GpkgFeature`. The closure returns this crate's `Result`; use
+`try_for_each_feature()` if it needs to return an error type of its own.
+Do not modify the layer from the closure: the query is still running, so a
+feature that the closure inserts can be visited as well, and the iteration may
+never finish.
 
 Batch iteration example:
 
@@ -231,6 +263,26 @@ let feature = features.first().expect("feature");
 
 let name: String = feature.property("name").ok_or("missing name")?.try_into()?;
 let active: bool = feature.property("active").ok_or("missing active")?.try_into()?;
+# Ok::<(), rusqlite_gpkg::GpkgError>(())
+```
+
+`property(name)` clones the value. To read a property without a copy, use
+`GpkgFeature::property_ref(name)`, which returns `Option<&Value>`; a text value
+converts to `&str`. In a loop over many features, look the position of the
+property up once with `GpkgLayer::property_index(name)` and index
+`GpkgFeature::properties()` with it, so that the name is not hashed for every
+feature:
+
+```rs
+use rusqlite_gpkg::Gpkg;
+
+let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+let layer = gpkg.get_layer("points")?;
+let name_idx = layer.property_index("name").ok_or("missing name")?;
+for feature in layer.features()? {
+    let name: &str = (&feature.properties()[name_idx]).try_into()?;
+    let active: bool = feature.property_ref("active").ok_or("missing active")?.try_into()?;
+}
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 

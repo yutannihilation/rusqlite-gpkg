@@ -8,6 +8,7 @@
 //! - [`Gpkg`] -- the GeoPackage connection.
 //! - [`GpkgLayer`] -- a single feature layer (table with geometry column).
 //! - [`GpkgFeature`] -- a single feature (row with geometry + properties).
+//! - [`GpkgFeatureRef`] -- a feature that borrows from the current row, for reading without allocation.
 //!
 //! **Attribute tables** (non-spatial tabular data, no geometry):
 //! - [`GpkgAttributeTable`] -- a single attribute table.
@@ -28,7 +29,8 @@
 //! `Gpkg::open_read_only(path)`, `Gpkg::open(path)`, and `Gpkg::open_in_memory()`.
 //!
 //! `GpkgLayer::features()` loads all features into memory. For large datasets,
-//! use `features_batch(batch_size)` to stream in chunks.
+//! use `features_batch(batch_size)` to stream in chunks, or `for_each_feature()`
+//! to visit the features one at a time without allocating for each of them.
 //!
 //! `GpkgLayer::insert` and `GpkgLayer::update` accept any geometry that implements
 //! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`).
@@ -228,8 +230,8 @@ pub use arrow::writer::ArrowGpkgWriter;
 
 pub use error::{GpkgError, Result};
 pub use gpkg::{
-    Gpkg, GpkgAttributeRow, GpkgAttributeTable, GpkgFeature, GpkgFeatureBatchIterator, GpkgLayer,
-    GpkgTile, GpkgTilePyramid,
+    Gpkg, GpkgAttributeRow, GpkgAttributeTable, GpkgFeature, GpkgFeatureBatchIterator,
+    GpkgFeatureRef, GpkgLayer, GpkgTile, GpkgTilePyramid, ValueRef,
 };
 pub use sql_functions::register_spatial_functions;
 pub use types::{

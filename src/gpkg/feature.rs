@@ -73,6 +73,39 @@ impl GpkgFeature {
         }
     }
 
+    /// Read a property by name without cloning the value.
+    ///
+    /// [`property()`](Self::property) clones the value, which is an allocation
+    /// and a copy for a text or blob property. This returns a reference
+    /// instead, so a text value can be read as `&str` without a copy.
+    ///
+    /// The name is hashed on every call. To avoid that in a loop over many
+    /// features, get the position of the property once with
+    /// [`GpkgLayer::property_index()`](crate::GpkgLayer::property_index), and
+    /// use it as an index into [`properties()`](Self::properties).
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// for feature in layer.features()? {
+    ///     let name: &str = feature
+    ///         .property_ref("name")
+    ///         .ok_or_else(|| rusqlite_gpkg::GpkgError::MissingProperty {
+    ///             property: "name".to_string(),
+    ///         })?
+    ///         .try_into()?;
+    ///     println!("{name}");
+    /// }
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn property_ref(&self, name: &str) -> Option<&Value> {
+        let idx = *self.property_index_by_name.get(name)?;
+        self.properties.get(idx)
+    }
+
     /// Return the ordered property values as stored in the feature.
     pub fn properties(&self) -> &[Value] {
         &self.properties
@@ -206,6 +239,73 @@ mod tests {
                 required: 72
             })
         ));
+    }
+
+    #[test]
+    fn property_ref_borrows_the_value() -> Result<()> {
+        let feature = super::GpkgFeature::new(
+            1,
+            Point::new(0.0, 0.0),
+            vec![Value::Text("alpha".to_string()), Value::Integer(7)],
+            &["name", "value"],
+        )?;
+
+        let name = feature.property_ref("name").expect("name");
+        // The reference points into the feature; nothing is copied.
+        assert!(std::ptr::eq(name, &feature.properties()[0]));
+        let name: &str = name.try_into()?;
+        assert_eq!(name, "alpha");
+
+        assert_eq!(feature.property_ref("value"), Some(&Value::Integer(7)));
+        assert_eq!(feature.property_ref("missing"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn property_index_gives_the_position_in_properties() -> Result<()> {
+        let gpkg = crate::Gpkg::open_in_memory()?;
+        let columns = [
+            crate::ColumnSpec {
+                name: "name".to_string(),
+                column_type: crate::ColumnType::Varchar,
+            },
+            crate::ColumnSpec {
+                name: "value".to_string(),
+                column_type: crate::ColumnType::Integer,
+            },
+        ];
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            crate::GeometryType::Point,
+            crate::DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        layer.insert(Point::new(1.0, 2.0), crate::params!["alpha", 7_i64])?;
+        layer.insert(Point::new(3.0, 4.0), crate::params!["beta", 8_i64])?;
+
+        let name_idx = layer.property_index("name").expect("name");
+        let value_idx = layer.property_index("value").expect("value");
+        assert_eq!((name_idx, value_idx), (0, 1));
+        // The geometry and primary key columns are not properties.
+        assert_eq!(layer.property_index("geom"), None);
+        assert_eq!(layer.property_index("fid"), None);
+        assert_eq!(layer.property_index("missing"), None);
+
+        let features = layer.features()?;
+        let values: Vec<&Value> = features
+            .iter()
+            .map(|feature| &feature.properties()[value_idx])
+            .collect();
+        assert_eq!(values, [&Value::Integer(7), &Value::Integer(8)]);
+        for feature in &features {
+            assert_eq!(
+                feature.property_ref("name"),
+                Some(&feature.properties()[name_idx])
+            );
+        }
+        Ok(())
     }
 
     #[test]
