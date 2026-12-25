@@ -171,6 +171,9 @@ layer.for_each_feature(|feature| {
 A `GpkgFeatureRef` cannot be kept after the closure returns; call `to_owned()`
 on it to get a `GpkgFeature`. The closure returns this crate's `Result`; use
 `try_for_each_feature()` if it needs to return an error type of its own.
+Do not modify the layer from the closure: the query is still running, so a
+feature that the closure inserts can be visited as well, and the iteration may
+never finish.
 
 Batch iteration example:
 

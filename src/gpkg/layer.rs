@@ -141,6 +141,15 @@ impl GpkgLayer {
     /// values out of it, or call [`GpkgFeatureRef::to_owned()`] to get a
     /// [`GpkgFeature`].
     ///
+    /// ## Do not modify the layer from the function
+    ///
+    /// The query is still running while the function is called, so a feature
+    /// that the function inserts into this layer can be visited as well. A
+    /// function that inserts a feature for every feature it visits never
+    /// finishes. To modify a layer based on its own features, get them with
+    /// [`features()`](Self::features) first, or collect what is needed in the
+    /// function and write after this method returns.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -173,6 +182,10 @@ impl GpkgLayer {
     /// The error type must be convertible from [`GpkgError`], so that the
     /// errors of reading the layer can be returned as well. Because the error
     /// type is generic, the closure usually needs a return type annotation.
+    ///
+    /// As with `for_each_feature()`, the function must not modify the layer:
+    /// a feature that it inserts can be visited as well, so the iteration may
+    /// never finish.
     ///
     /// Example:
     /// ```no_run
