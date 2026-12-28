@@ -260,20 +260,24 @@ pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: i32) -> Result<Vec<
 ///
 /// The header has an envelope so that the bounds are available without visiting all
 /// the coordinates. The exceptions are points, whose bounds are cheap to compute, and
-/// geometries without valid bounds.
+/// geometries without valid bounds. If the geometry is empty, the flag for it is set.
 // cf. https://www.geopackage.org/spec140/index.html#gpb_format
 fn gpkg_geometry_header<G>(geometry: &G, srs_id: i32, wkb_size: usize) -> Vec<u8>
 where
     G: GeometryTrait<T = f64>,
 {
+    let bounds = Bounds::from_geometry(geometry);
     let envelope = match geometry.as_type() {
         GeometryType::Point(_) => None,
-        _ => Bounds::from_geometry(geometry).filter(Bounds::is_valid),
+        _ => bounds.filter(Bounds::is_valid),
     };
 
     let mut flags = GPKG_FLAG_LITTLE_ENDIAN; // for SRS ID and envelope
     if envelope.is_some() {
         flags |= GPKG_FLAG_ENVELOPE_XY;
+    }
+    if bounds.is_none() {
+        flags |= GPKG_FLAG_EMPTY;
     }
 
     let mut geom = Vec::with_capacity(GPKG_HEADER_SIZE + GPKG_XY_ENVELOPE_SIZE + wkb_size);
@@ -295,15 +299,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        geometry_to_gpkg_geometry, gpkg_geometry_envelope, gpkg_geometry_to_wkb,
-        wkb_to_gpkg_geometry,
+        geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_envelope,
+        gpkg_geometry_to_wkb, wkb_to_gpkg_geometry,
     };
     use crate::Result;
     use crate::Value;
     use crate::bounds::Bounds;
     use geo_types::{
-        Geometry, GeometryCollection, Line, LineString, MultiPolygon, Point, Polygon, Rect,
-        Triangle, polygon,
+        Geometry, GeometryCollection, Line, LineString, MultiLineString, MultiPoint, MultiPolygon,
+        Point, Polygon, Rect, Triangle, polygon,
     };
     use wkb::reader::Wkb;
 
@@ -351,10 +355,9 @@ mod tests {
     }
 
     #[test]
-    fn omits_envelope_for_points_empty_and_nan() -> Result<()> {
+    fn omits_envelope_for_points_and_nan() -> Result<()> {
         let geometries: Vec<Geometry> = vec![
             Point::new(1.0, 2.0).into(),
-            LineString::new(vec![]).into(),
             LineString::from(vec![(f64::NAN, 1.0), (f64::NAN, 2.0)]).into(),
         ];
         for geometry in geometries {
@@ -362,6 +365,45 @@ mod tests {
             assert_eq!(blob[3], 0b0000_0001);
             assert_eq!(gpkg_geometry_envelope(&blob)?, None);
             gpkg_geometry_to_wkb(&blob)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_encoders_set_the_flag_of_empty_geometries() -> Result<()> {
+        // WKB encodes an empty point as NaN.
+        let empty_point = Point::new(f64::NAN, f64::NAN);
+        let empty_line = LineString::new(vec![]);
+        let geometries: Vec<Geometry> = vec![
+            empty_point.into(),
+            empty_line.clone().into(),
+            Polygon::new(empty_line.clone(), vec![]).into(),
+            MultiPoint::new(vec![]).into(),
+            MultiPoint::new(vec![empty_point]).into(),
+            MultiLineString::new(vec![empty_line.clone()]).into(),
+            MultiPolygon::new(vec![]).into(),
+            Geometry::GeometryCollection(GeometryCollection::new_from(vec![])),
+            Geometry::GeometryCollection(GeometryCollection::new_from(vec![empty_line.into()])),
+        ];
+        for geometry in geometries {
+            let mut wkb = Vec::new();
+            wkb::writer::write_geometry(&mut wkb, &geometry, &Default::default())?;
+
+            let mut expected = vec![0x47, 0x50, 0x00, 0b0001_0001];
+            expected.extend_from_slice(&4326u32.to_le_bytes());
+            expected.extend_from_slice(&wkb);
+
+            assert_eq!(
+                geometry_to_gpkg_geometry(&geometry, 4326)?,
+                expected,
+                "{geometry:?}"
+            );
+            assert_eq!(
+                wkb_to_gpkg_geometry(Wkb::try_new(&wkb)?, 4326)?,
+                expected,
+                "{geometry:?}"
+            );
+            assert_eq!(gpkg_geometry_bounds(&expected)?, None);
         }
         Ok(())
     }

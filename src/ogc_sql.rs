@@ -31,6 +31,18 @@ CREATE TABLE gpkg_extensions (
 );
 ";
 
+// SQLite resolves table names ignoring (ASCII) case, so the rows about a table
+// can spell its name differently from the caller, or from each other. Compare
+// table names with `COLLATE NOCASE`, which folds the same characters.
+//
+// The metadata tables themselves are case-sensitive, so a file can have rows
+// whose names differ only in case (e.g. a stale one). Where rows of a single
+// name are expected, `ORDER BY table_name = ?1 DESC LIMIT 1` prefers the exact
+// spelling.
+//
+// `GpkgTilePyramid` and the Arrow writer hold the name as registered, so the
+// queries only they use compare it as is.
+
 pub(crate) const SQL_LIST_LAYERS: &str =
     "SELECT table_name FROM gpkg_contents WHERE data_type = 'features'";
 
@@ -40,8 +52,11 @@ pub(crate) const SQL_LIST_ATTRIBUTE_TABLES: &str =
 pub(crate) const SQL_LIST_TILE_PYRAMIDS: &str =
     "SELECT table_name FROM gpkg_contents WHERE data_type = 'tiles'";
 
-pub(crate) const SQL_SELECT_DATA_TYPE: &str =
-    "SELECT data_type FROM gpkg_contents WHERE table_name = ?";
+pub(crate) const SQL_SELECT_REGISTERED_TABLE: &str = "
+SELECT table_name, data_type FROM gpkg_contents
+WHERE table_name = ?1 COLLATE NOCASE
+ORDER BY table_name = ?1 DESC LIMIT 1
+";
 
 pub(crate) const SQL_INSERT_GPKG_CONTENTS: &str = "
 INSERT INTO gpkg_contents
@@ -81,18 +96,28 @@ pub(crate) const SQL_SET_Z_OPTIONAL: &str =
 pub(crate) const SQL_SET_M_OPTIONAL: &str =
     "UPDATE gpkg_geometry_columns SET m = 2 WHERE table_name = ?1";
 
+// This has no LIMIT on the rows of the chosen name, so that a (non-conforming)
+// table with several geometry columns is an error.
 pub(crate) const SQL_SELECT_GEOMETRY_COLUMN_META: &str = "
 SELECT column_name, geometry_type_name, z, m, srs_id
 FROM gpkg_geometry_columns
-WHERE table_name = ?
+WHERE table_name = (
+  SELECT table_name FROM gpkg_geometry_columns
+  WHERE table_name = ?1 COLLATE NOCASE
+  ORDER BY table_name = ?1 DESC LIMIT 1
+)
 ";
 
 // SQL used by `Gpkg::delete_layer()` to remove everything that refers to a
 // layer. It follows what GDAL's GeoPackage driver does on layer deletion.
 
 // Some GeoPackage tables are optional, so check before touching them.
-pub(crate) const SQL_TABLE_EXISTS: &str =
-    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1)";
+const SQL_TABLE_EXISTS: &str = "
+SELECT EXISTS(
+  SELECT 1 FROM sqlite_master
+  WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE
+)
+";
 
 // Whether table ?1 has a trigger of the R-tree named ?2, i.e. whether the
 // R-tree is the table's own. The name alone can't tell: layer `a` with
@@ -123,21 +148,22 @@ WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
 ORDER BY name
 ";
 
-pub(crate) const SQL_DELETE_GPKG_CONTENTS: &str = "DELETE FROM gpkg_contents WHERE table_name = ?1";
+pub(crate) const SQL_DELETE_GPKG_CONTENTS: &str =
+    "DELETE FROM gpkg_contents WHERE table_name = ?1 COLLATE NOCASE";
 
 pub(crate) const SQL_DELETE_GPKG_GEOMETRY_COLUMNS: &str =
-    "DELETE FROM gpkg_geometry_columns WHERE table_name = ?1";
+    "DELETE FROM gpkg_geometry_columns WHERE table_name = ?1 COLLATE NOCASE";
 
 pub(crate) const SQL_DELETE_GPKG_EXTENSIONS: &str =
-    "DELETE FROM gpkg_extensions WHERE table_name = ?1";
+    "DELETE FROM gpkg_extensions WHERE table_name = ?1 COLLATE NOCASE";
 
 // gpkg_data_columns: the Schema extension.
 pub(crate) const SQL_DELETE_GPKG_DATA_COLUMNS: &str =
-    "DELETE FROM gpkg_data_columns WHERE table_name = ?1";
+    "DELETE FROM gpkg_data_columns WHERE table_name = ?1 COLLATE NOCASE";
 
 // gpkg_ogr_contents: the feature counts GDAL keeps per table.
 pub(crate) const SQL_DELETE_GPKG_OGR_CONTENTS: &str =
-    "DELETE FROM gpkg_ogr_contents WHERE table_name = ?1";
+    "DELETE FROM gpkg_ogr_contents WHERE table_name = ?1 COLLATE NOCASE";
 
 // gpkg_metadata records that only the given table uses. A record is kept if
 // a reference of another table, or of the GeoPackage as a whole (`table_name`
@@ -145,18 +171,18 @@ pub(crate) const SQL_DELETE_GPKG_OGR_CONTENTS: &str =
 pub(crate) const SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE: &str = "
 SELECT DISTINCT md_file_id
 FROM gpkg_metadata_reference
-WHERE table_name = ?1 AND md_parent_id IS NULL
+WHERE table_name = ?1 COLLATE NOCASE AND md_parent_id IS NULL
   AND md_file_id NOT IN (
-    SELECT md_file_id FROM gpkg_metadata_reference WHERE table_name IS NOT ?1
+    SELECT md_file_id FROM gpkg_metadata_reference WHERE table_name IS NOT ?1 COLLATE NOCASE
   )
   AND md_file_id NOT IN (
     SELECT md_parent_id FROM gpkg_metadata_reference
-    WHERE table_name IS NOT ?1 AND md_parent_id IS NOT NULL
+    WHERE table_name IS NOT ?1 COLLATE NOCASE AND md_parent_id IS NOT NULL
   )
 ";
 
 pub(crate) const SQL_DELETE_GPKG_METADATA_REFERENCE: &str =
-    "DELETE FROM gpkg_metadata_reference WHERE table_name = ?1";
+    "DELETE FROM gpkg_metadata_reference WHERE table_name = ?1 COLLATE NOCASE";
 
 pub(crate) const SQL_DELETE_GPKG_METADATA: &str = "DELETE FROM gpkg_metadata WHERE id = ?1";
 
@@ -165,15 +191,15 @@ pub(crate) const SQL_DELETE_GPKG_METADATA: &str = "DELETE FROM gpkg_metadata WHE
 pub(crate) const SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS: &str = "
 DELETE FROM gpkg_extensions
 WHERE extension_name IN ('related_tables', 'gpkg_related_tables')
-  AND table_name IN (
+  AND table_name COLLATE NOCASE IN (
     SELECT mapping_table_name FROM gpkgext_relations
-    WHERE base_table_name = ?1 OR related_table_name = ?1 OR mapping_table_name = ?1
+    WHERE ?1 COLLATE NOCASE IN (base_table_name, related_table_name, mapping_table_name)
   )
 ";
 
 pub(crate) const SQL_DELETE_GPKGEXT_RELATIONS: &str = "
 DELETE FROM gpkgext_relations
-WHERE base_table_name = ?1 OR related_table_name = ?1 OR mapping_table_name = ?1
+WHERE ?1 COLLATE NOCASE IN (base_table_name, related_table_name, mapping_table_name)
 ";
 
 // The Related Tables extension must not stay registered once no mapping table
@@ -706,13 +732,18 @@ VALUES
 pub(crate) const SQL_SELECT_GPKG_TILE_MATRIX_SET: &str = "
 SELECT srs_id, min_x, min_y, max_x, max_y
 FROM gpkg_tile_matrix_set
-WHERE table_name = ?1
+WHERE table_name = ?1 COLLATE NOCASE
+ORDER BY table_name = ?1 DESC LIMIT 1
 ";
 
 pub(crate) const SQL_SELECT_GPKG_TILE_MATRIX: &str = "
 SELECT zoom_level, matrix_width, matrix_height, tile_width, tile_height, pixel_x_size, pixel_y_size
 FROM gpkg_tile_matrix
-WHERE table_name = ?1
+WHERE table_name = (
+  SELECT table_name FROM gpkg_tile_matrix
+  WHERE table_name = ?1 COLLATE NOCASE
+  ORDER BY table_name = ?1 DESC LIMIT 1
+)
 ORDER BY zoom_level
 ";
 
@@ -829,17 +860,14 @@ pub(crate) fn sql_select_tile_indices(table: &str) -> String {
 }
 
 pub(crate) fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1)",
-        [table],
-        |row| row.get(0),
-    )
+    conn.prepare_cached(SQL_TABLE_EXISTS)?
+        .query_row([table], |row| row.get(0))
 }
 
 // GeoPackage allows a tile pyramid to be an SQL view (Requirement 153).
 pub(crate) fn is_view(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?1 COLLATE NOCASE)",
         [name],
         |row| row.get(0),
     )
@@ -874,7 +902,7 @@ pub(crate) fn register_tile_extension(
          SELECT ?1, 'tile_data', ?2, ?3, 'read-write' \
          WHERE NOT EXISTS (\
            SELECT 1 FROM gpkg_extensions \
-           WHERE table_name = ?1 AND column_name = 'tile_data' AND extension_name = ?2)",
+           WHERE table_name = ?1 COLLATE NOCASE AND column_name = 'tile_data' AND extension_name = ?2)",
         rusqlite::params![table, extension_name, definition],
     )?;
     Ok(())

@@ -100,7 +100,12 @@ impl BoundsAccumulator {
     }
 
     fn add_point<P: PointTrait<T = f64>>(&mut self, point: &P) {
-        self.add_coords(point.coord());
+        // WKB has no other way to encode an empty point than all the values being NaN,
+        // so a point that has a coordinate can be stored as an empty point as well.
+        let coord = point
+            .coord()
+            .filter(|c| !(0..c.dim().size()).all(|i| c.nth_or_panic(i).is_nan()));
+        self.add_coords(coord);
     }
 
     fn add_polygon<P: PolygonTrait<T = f64>>(&mut self, polygon: &P) {
@@ -165,6 +170,11 @@ mod tests {
     fn empty_geometries_have_no_bounds() {
         assert_eq!(bounds(LineString::new(vec![])), None);
         assert_eq!(bounds(MultiPoint::<f64>::new(vec![])), None);
+        // This is how WKB encodes an empty point.
+        let empty_point = Point::new(f64::NAN, f64::NAN);
+        assert_eq!(bounds(empty_point), None);
+        assert_eq!(bounds(MultiPoint::new(vec![empty_point])), None);
+        assert!(bounds(Point::new(f64::NAN, 1.0)).is_some());
     }
 
     #[test]
