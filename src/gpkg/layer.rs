@@ -21,8 +21,7 @@ use crate::GpkgFeatureRef;
 pub struct GpkgLayer {
     pub(super) conn: Rc<rusqlite::Connection>,
     pub(super) is_read_only: bool,
-    // Not public: the SQL and the index below are built from these fields, so
-    // changing one of them would make the handle disagree with itself.
+    // Read-only outside the crate: the cached SQL and index below depend on these.
     pub(super) layer_name: String,
     pub(super) geometry_column: String,
     pub(super) primary_key_column: String,
