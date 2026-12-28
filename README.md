@@ -160,6 +160,29 @@ for batch in layer.features_batch(100)? {
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+If you already have WKB, use `insert_wkb()` and `update_wkb()`, which store the
+bytes without encoding the geometry again. For example, this copies the features
+of a layer to another one with the same columns and spatial reference system:
+
+```rs
+for feature in source.features()? {
+    target.insert_wkb(&feature.geometry()?, feature.properties())?;
+}
+```
+
+For WKB bytes from elsewhere, such as `ST_AsBinary()` of PostGIS, create a `Wkb`
+first:
+
+```rs
+use rusqlite_gpkg::Wkb;
+
+let wkb = Wkb::try_new(&wkb_bytes)?;
+layer.insert_wkb(&wkb, params!["alpha", 7_i64])?;
+```
+
+If you have coordinates or `geo_types` geometries, use `insert()` and `update()`.
+There is no need to create WKB from them.
+
 You might notice the `params!` macro in the example above. It is useful when
 you want to pass a fixed list of values.
 
@@ -187,6 +210,28 @@ let raw = vec!["alpha", "beta"];
 let values: Vec<Value> = raw.iter().map(|v| convert_to_value(v)).collect();
 layer.insert(Point::new(1.0, 2.0), values.iter())?;
 ```
+
+To write many features to one layer, wrap the writes in
+`GpkgLayer::bulk_write`. Normally, every `insert` is committed on its own and
+updates the R-tree spatial index of the layer. Within `bulk_write`, all the
+writes are one transaction, and the index is rebuilt once at the end, which is
+several times faster and makes a more compact index. If the closure returns an
+error, everything it wrote is rolled back.
+
+```rs
+layer.bulk_write(|| {
+    for (i, point) in points.iter().enumerate() {
+        layer.insert(*point, params![format!("point {i}"), i as i64])?;
+    }
+    Ok(())
+})?;
+```
+
+The rebuild reads every geometry of the layer and holds about 40 bytes of
+memory per feature, so `bulk_write` is for many writes, not for a few changes
+to a large layer. `GpkgLayer::rebuild_spatial_index` does the rebuild alone.
+[`docs/rtree.md`](./docs/rtree.md) explains, with figures, how the spatial
+index works and how `bulk_write` builds it.
 
 ### GpkgFeature
 

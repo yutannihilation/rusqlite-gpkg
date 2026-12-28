@@ -34,6 +34,7 @@ use std::rc::Rc;
 use super::attribute_table::GpkgAttributeTable;
 use super::layer::GpkgLayer;
 use super::tile_pyramid::{GpkgTilePyramid, has_other_zoom_intervals, validate_tile_matrix_set};
+use super::transaction::Transaction;
 
 #[derive(Debug)]
 /// GeoPackage connection wrapper for reading (and later writing) layers.
@@ -473,7 +474,7 @@ impl Gpkg {
 
         // Rolled back on drop unless committed, so a failure in any step
         // leaves the GeoPackage unchanged.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::begin(&self.conn)?;
 
         // gpkg_extensions is optional; a GeoPackage without any extension
         // doesn't have it.
@@ -533,6 +534,23 @@ impl Gpkg {
 
         tx.commit()?;
         Ok(())
+    }
+
+    /// Run a function in a transaction, which can be nested. The changes are
+    /// committed if the function returns `Ok`, and rolled back if it returns
+    /// `Err` or panics.
+    ///
+    /// The function must not ignore a database error (see [`Transaction`]).
+    //
+    // This is not public, because it's `GpkgLayer::bulk_write()` or the Arrow
+    // writers that users need. Only the latter use this.
+    #[cfg(any(feature = "arrow", test))]
+    pub(crate) fn transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        // Rolled back on drop unless committed.
+        let tx = Transaction::begin(&self.conn)?;
+        let value = f()?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Dump the GeoPackage data to `Vec<u8>`.
@@ -964,7 +982,7 @@ impl Gpkg {
 
         // All or nothing: a failure in the middle must not leave a table
         // without its metadata, or the other way around.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::begin(&self.conn)?;
 
         ensure_tile_metadata_tables(&tx)?;
         tx.execute_batch(&sql_create_tile_pyramid_table(table_name))?;
@@ -1034,7 +1052,7 @@ impl Gpkg {
             });
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::begin(&self.conn)?;
 
         tx.execute_batch(&sql_drop_tile_pyramid_table(table_name))?;
         // gpkg_contents comes last because the other tables refer to it.

@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 574" width="960" height="574" font-family='system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif' role="img">
+<title>The shadow tables of an SQLite R-tree and the bytes of a node</title>
+<desc>Three tables: node (nodeno, data), parent (nodeno, parentnode) and rowid (rowid, nodeno). The data of a node is a 4-byte header followed by cells of 24 bytes: an 8-byte id and four 4-byte floats.</desc>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.2,5 L0,9.2 z" fill="#666666"/></marker>
+<marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0.8 L9.2,5 L0,9.2 z" fill="#257de0"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="959" height="573" rx="8" fill="#ffffff" stroke="#e7e7e7"/>
+<text x="28.0" y="34.0" font-size="14" fill="#191919" font-weight="600">Three ordinary tables hold the tree</text>
+<text x="28.0" y="52.0" font-size="12" fill="#666666">The values are those of a real index of 3,000 points, built by bulk_write(). It has 69 nodes.</text>
+<text x="28.0" y="84.0" font-size="13" fill="#191919" font-weight="600" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>&lt;r&gt;_node</text>
+<rect x="28.0" y="94.0" width="280.0" height="24.0" fill="#f4f4f4" stroke="#c2c2c2" stroke-width="1"/>
+<text x="38.0" y="110.0" font-size="12" fill="#666666" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>nodeno</text>
+<text x="178.0" y="110.0" font-size="12" fill="#666666" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>data</text>
+<rect x="28.0" y="118.0" width="280.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="38.0" y="133.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>1</text>
+<text x="178.0" y="133.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>blob, 1228 bytes</text>
+<rect x="28.0" y="140.0" width="280.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="38.0" y="155.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>2</text>
+<text x="178.0" y="155.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>blob, 1228 bytes</text>
+<rect x="28.0" y="162.0" width="280.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="38.0" y="177.0" font-size="12" fill="#666666">…</text>
+<text x="178.0" y="177.0" font-size="12" fill="#666666">…</text>
+<line x1="168.0" y1="94.0" x2="168.0" y2="184.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="28.0" y="202.0" font-size="12" fill="#666666">One row per node.</text>
+<text x="28.0" y="218.0" font-size="12" fill="#666666">The root is always node 1.</text>
+<text x="350.0" y="84.0" font-size="13" fill="#191919" font-weight="600" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>&lt;r&gt;_parent</text>
+<rect x="350.0" y="94.0" width="250.0" height="24.0" fill="#f4f4f4" stroke="#c2c2c2" stroke-width="1"/>
+<text x="360.0" y="110.0" font-size="12" fill="#666666" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>nodeno</text>
+<text x="485.0" y="110.0" font-size="12" fill="#666666" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>parentnode</text>
+<rect x="350.0" y="118.0" width="250.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="360.0" y="133.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>2</text>
+<text x="485.0" y="133.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>1</text>
+<rect x="350.0" y="140.0" width="250.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="360.0" y="155.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>3</text>
+<text x="485.0" y="155.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>1</text>
+<rect x="350.0" y="162.0" width="250.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="360.0" y="177.0" font-size="12" fill="#666666">…</text>
+<text x="485.0" y="177.0" font-size="12" fill="#666666">…</text>
+<line x1="475.0" y1="94.0" x2="475.0" y2="184.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="350.0" y="202.0" font-size="12" fill="#666666">One row per node,</text>
+<text x="350.0" y="218.0" font-size="12" fill="#666666">except the root.</text>
+<text x="642.0" y="84.0" font-size="13" fill="#191919" font-weight="600" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>&lt;r&gt;_rowid</text>
+<rect x="642.0" y="94.0" width="250.0" height="24.0" fill="#f4f4f4" stroke="#c2c2c2" stroke-width="1"/>
+<text x="652.0" y="110.0" font-size="12" fill="#666666" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>rowid</text>
+<text x="777.0" y="110.0" font-size="12" fill="#666666" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>nodeno</text>
+<rect x="642.0" y="118.0" width="250.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="652.0" y="133.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>1</text>
+<text x="777.0" y="133.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>54</text>
+<rect x="642.0" y="140.0" width="250.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="652.0" y="155.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>2</text>
+<text x="777.0" y="155.0" font-size="12" fill="#191919" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>18</text>
+<rect x="642.0" y="162.0" width="250.0" height="22.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1"/>
+<text x="652.0" y="177.0" font-size="12" fill="#666666">…</text>
+<text x="777.0" y="177.0" font-size="12" fill="#666666">…</text>
+<line x1="767.0" y1="94.0" x2="767.0" y2="184.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="642.0" y="202.0" font-size="12" fill="#666666">One row per indexed row:</text>
+<text x="642.0" y="218.0" font-size="12" fill="#666666">the leaf node that it is in.</text>
+<text x="28.0" y="254.0" font-size="14" fill="#191919" font-weight="600">The data of node 1, the root</text>
+<text x="28.0" y="272.0" font-size="12" fill="#666666">Big endian. Every node of an R-tree is a blob of the same size; what the cells do not use is zero.</text>
+<rect x="28.0" y="338.0" width="46.0" height="30.0" fill="#efefef" stroke="#c2c2c2" stroke-width="1" fill-opacity="1"/>
+<text x="51.0" y="357.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>0002</text>
+<text x="29.0" y="333.0" font-size="10" fill="#666666">0</text>
+<text x="51.0" y="384.0" font-size="11" fill="#666666" text-anchor="middle">depth</text>
+<text x="51.0" y="400.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">2</text>
+<rect x="74.0" y="338.0" width="46.0" height="30.0" fill="#efefef" stroke="#c2c2c2" stroke-width="1" fill-opacity="1"/>
+<text x="97.0" y="357.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>0002</text>
+<text x="75.0" y="333.0" font-size="10" fill="#666666">2</text>
+<text x="97.0" y="384.0" font-size="11" fill="#666666" text-anchor="middle">cells</text>
+<text x="97.0" y="400.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">2</text>
+<rect x="120.0" y="338.0" width="132.0" height="30.0" fill="#257de0" stroke="#257de0" stroke-width="1" fill-opacity="0.16"/>
+<text x="186.0" y="357.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>0000000000000002</text>
+<text x="121.0" y="333.0" font-size="10" fill="#666666">4</text>
+<text x="186.0" y="384.0" font-size="11" fill="#666666" text-anchor="middle">child node</text>
+<text x="186.0" y="400.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">2</text>
+<rect x="252.0" y="338.0" width="74.0" height="30.0" fill="#f47230" stroke="#f47230" stroke-width="1" fill-opacity="0.14"/>
+<text x="289.0" y="357.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>3E4E63BB</text>
+<text x="253.0" y="333.0" font-size="10" fill="#666666">12</text>
+<text x="289.0" y="384.0" font-size="11" fill="#666666" text-anchor="middle">minx</text>
+<text x="289.0" y="400.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">0.2016</text>
+<rect x="326.0" y="338.0" width="74.0" height="30.0" fill="#f47230" stroke="#f47230" stroke-width="1" fill-opacity="0.14"/>
+<text x="363.0" y="357.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>4250A31E</text>
+<text x="327.0" y="333.0" font-size="10" fill="#666666">16</text>
+<text x="363.0" y="384.0" font-size="11" fill="#666666" text-anchor="middle">maxx</text>
+<text x="363.0" y="400.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">52.16</text>
+<rect x="400.0" y="338.0" width="74.0" height="30.0" fill="#f47230" stroke="#f47230" stroke-width="1" fill-opacity="0.14"/>
+<text x="437.0" y="357.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>3F16BC36</text>
+<text x="401.0" y="333.0" font-size="10" fill="#666666">20</text>
+<text x="437.0" y="384.0" font-size="11" fill="#666666" text-anchor="middle">miny</text>
+<text x="437.0" y="400.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">0.5888</text>
+<rect x="474.0" y="338.0" width="74.0" height="30.0" fill="#f47230" stroke="#f47230" stroke-width="1" fill-opacity="0.14"/>
+<text x="511.0" y="357.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>429FA2F8</text>
+<text x="475.0" y="333.0" font-size="10" fill="#666666">24</text>
+<text x="511.0" y="384.0" font-size="11" fill="#666666" text-anchor="middle">maxy</text>
+<text x="511.0" y="400.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">79.82</text>
+<rect x="120.0" y="442.0" width="132.0" height="30.0" fill="#257de0" stroke="#257de0" stroke-width="1" fill-opacity="0.16"/>
+<text x="186.0" y="461.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>0000000000000003</text>
+<text x="121.0" y="437.0" font-size="10" fill="#666666">28</text>
+<text x="186.0" y="488.0" font-size="11" fill="#666666" text-anchor="middle">child node</text>
+<text x="186.0" y="504.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">3</text>
+<rect x="252.0" y="442.0" width="74.0" height="30.0" fill="#f47230" stroke="#f47230" stroke-width="1" fill-opacity="0.14"/>
+<text x="289.0" y="461.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>423EA87C</text>
+<text x="253.0" y="437.0" font-size="10" fill="#666666">36</text>
+<text x="289.0" y="488.0" font-size="11" fill="#666666" text-anchor="middle">minx</text>
+<text x="289.0" y="504.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">47.66</text>
+<rect x="326.0" y="442.0" width="74.0" height="30.0" fill="#f47230" stroke="#f47230" stroke-width="1" fill-opacity="0.14"/>
+<text x="363.0" y="461.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>42C7C793</text>
+<text x="327.0" y="437.0" font-size="10" fill="#666666">40</text>
+<text x="363.0" y="488.0" font-size="11" fill="#666666" text-anchor="middle">maxx</text>
+<text x="363.0" y="504.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">99.89</text>
+<rect x="400.0" y="442.0" width="74.0" height="30.0" fill="#f47230" stroke="#f47230" stroke-width="1" fill-opacity="0.14"/>
+<text x="437.0" y="461.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>3E3EACB0</text>
+<text x="401.0" y="437.0" font-size="10" fill="#666666">44</text>
+<text x="437.0" y="488.0" font-size="11" fill="#666666" text-anchor="middle">miny</text>
+<text x="437.0" y="504.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">0.1862</text>
+<rect x="474.0" y="442.0" width="74.0" height="30.0" fill="#f47230" stroke="#f47230" stroke-width="1" fill-opacity="0.14"/>
+<text x="511.0" y="461.0" font-size="11" fill="#191919" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>429F068E</text>
+<text x="475.0" y="437.0" font-size="10" fill="#666666">48</text>
+<text x="511.0" y="488.0" font-size="11" fill="#666666" text-anchor="middle">maxy</text>
+<text x="511.0" y="504.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">79.51</text>
+<text x="558.0" y="357.0" font-size="11" fill="#666666" font-style="italic">…continued below</text>
+<path d="M29.0,321 L29.0,316 L119.0,316 L119.0,321" fill="none" stroke="#666666" stroke-width="1"/>
+<text x="74.0" y="311.0" font-size="11" fill="#666666" text-anchor="middle">header, 4 bytes</text>
+<path d="M121.0,321 L121.0,316 L547.0,316 L547.0,321" fill="none" stroke="#666666" stroke-width="1"/>
+<text x="334.0" y="311.0" font-size="11" fill="#666666" text-anchor="middle">cell 0, 24 bytes: an i64 and four f32</text>
+<path d="M121.0,425 L121.0,420 L547.0,420 L547.0,425" fill="none" stroke="#666666" stroke-width="1"/>
+<text x="334.0" y="415.0" font-size="11" fill="#666666" text-anchor="middle">cell 1, 24 bytes</text>
+<rect x="548.0" y="442.0" width="140.0" height="30.0" fill="#ffffff" stroke="#c2c2c2" stroke-width="1" stroke-dasharray="3 2"/>
+<text x="618.0" y="461.0" font-size="11" fill="#666666" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'>00 00 00 … 00</text>
+<text x="549.0" y="437.0" font-size="10" fill="#666666">52</text>
+<text x="688.0" y="437.0" font-size="10" fill="#666666" text-anchor="end">1228</text>
+<text x="618.0" y="488.0" font-size="11" fill="#666666" text-anchor="middle">unused</text>
+<text x="618.0" y="504.0" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">1176 bytes</text>
+<text x="28.0" y="538.0" font-size="12" fill="#666666">depth: how many levels are below the root. Only node 1 has it; in every other node these two bytes are zero.</text>
+<text x="28.0" y="556.0" font-size="12" fill="#666666">In a leaf node, the id of a cell is the rowid of a feature instead of the number of a child node.</text>
+</svg>

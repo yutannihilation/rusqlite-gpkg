@@ -5,8 +5,7 @@ use wkb::reader::Dimension;
 
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
-use crate::gpkg::GpkgLayer;
-use crate::gpkg::wkb_to_gpkg_geometry;
+use crate::gpkg::{GpkgLayer, wkb_to_gpkg_geometry};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 
@@ -60,10 +59,6 @@ struct WriterState {
     insert_sql: String,
     /// Column indices in the Arrow schema that map to property columns (excludes geometry).
     property_col_indices: Vec<usize>,
-    /// Whether `z` in `gpkg_geometry_columns` has been changed to optional.
-    z_optional: bool,
-    /// Whether `m` in `gpkg_geometry_columns` has been changed to optional.
-    m_optional: bool,
 }
 
 impl<'a> ArrowGpkgWriter<'a> {
@@ -84,14 +79,30 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// On the first call, the layer is created from the batch's schema. The
     /// geometry column is identified by GeoArrow extension metadata; all other
     /// columns become property columns.
+    ///
+    /// Each batch is written in a single transaction. If it fails, nothing of
+    /// the batch is written, and if it is the first one, the layer is not
+    /// created either.
+    ///
+    /// Once the first batch has created the layer, the following ones can be
+    /// written in [`GpkgLayer::bulk_write`], which is faster for many rows.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        if self.state.is_none() {
-            self.initialize(batch.schema())?;
+        match &self.state {
+            Some(state) => self.gpkg.transaction(|| self.write_batch(state, batch)),
+            None => {
+                let state = self.gpkg.transaction(|| {
+                    let state = self.initialize(batch.schema())?;
+                    self.write_batch(&state, batch)?;
+                    Ok(state)
+                })?;
+                // Keep the state only after the layer creation is committed.
+                self.state = Some(state);
+                Ok(())
+            }
         }
-        self.write_batch(batch)
     }
 
-    fn initialize(&mut self, schema: SchemaRef) -> Result<()> {
+    fn initialize(&self, schema: SchemaRef) -> Result<WriterState> {
         let (geom_index, geom_field_name, srs_id) = resolve_geometry_column(&schema)?;
         let property_columns = build_property_columns(&schema, geom_index)?;
 
@@ -115,16 +126,12 @@ impl<'a> ArrowGpkgWriter<'a> {
             .filter(|&i| i != geom_index)
             .collect();
 
-        self.state = Some(WriterState {
+        Ok(WriterState {
             geom_index,
             srs_id,
             insert_sql,
             property_col_indices,
-            z_optional: false,
-            m_optional: false,
-        });
-
-        Ok(())
+        })
     }
 
     fn ensure_srs_registered(&self, srs_id: u32) -> Result<()> {
@@ -152,15 +159,14 @@ impl<'a> ArrowGpkgWriter<'a> {
         Ok(())
     }
 
-    fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        let state = self
-            .state
-            .as_mut()
-            .expect("initialize must be called first");
-
+    /// Insert the rows. This must be called in a transaction, so that a failure
+    /// never leaves a Z or M row in a layer that prohibits it.
+    fn write_batch(&self, state: &WriterState, batch: &RecordBatch) -> Result<()> {
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
         let num_params = 1 + state.property_col_indices.len();
         let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);
+        let mut has_z = false;
+        let mut has_m = false;
 
         for row_idx in 0..batch.num_rows() {
             params.clear();
@@ -171,9 +177,11 @@ impl<'a> ArrowGpkgWriter<'a> {
                 return Err(GpkgError::NullGeometryValue);
             }
             let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
-            let wkb = wkb::reader::Wkb::try_new(&wkb_bytes)?;
+            let wkb = wkb::reader::Wkb::try_new(wkb_bytes)?;
             let dimension = wkb.dimension();
-            let geom_blob = wkb_to_gpkg_geometry(wkb, state.srs_id)?;
+            has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
+            has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
+            let geom_blob = wkb_to_gpkg_geometry(&wkb, state.srs_id)?;
             params.push(rusqlite::types::Value::Blob(geom_blob));
 
             // Property columns in schema order (skipping the geometry column)
@@ -182,22 +190,13 @@ impl<'a> ArrowGpkgWriter<'a> {
                 params.push(extract_value(array, row_idx)?);
             }
 
-            // Update the flags before inserting the row, so that a failure never
-            // leaves a Z or M row in a layer that prohibits it. The opposite, an
-            // optional flag without such a row, is valid.
-            let has_z = matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
-            let has_m = matches!(dimension, Dimension::Xym | Dimension::Xyzm);
-            for (has_value, is_optional, sql) in [
-                (has_z, &mut state.z_optional, SQL_SET_Z_OPTIONAL),
-                (has_m, &mut state.m_optional, SQL_SET_M_OPTIONAL),
-            ] {
-                if has_value && !*is_optional {
-                    self.gpkg.conn.execute(sql, [&self.layer_name])?;
-                    *is_optional = true;
-                }
-            }
-
             stmt.execute(rusqlite::params_from_iter(&params))?;
+        }
+
+        for (has_value, sql) in [(has_z, SQL_SET_Z_OPTIONAL), (has_m, SQL_SET_M_OPTIONAL)] {
+            if has_value {
+                self.gpkg.conn.execute(sql, [&self.layer_name])?;
+            }
         }
         Ok(())
     }
@@ -322,15 +321,15 @@ fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Result<ColumnType> 
 }
 
 /// Extract raw WKB bytes from a geometry array at the given row index.
-fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<Vec<u8>> {
+fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<&[u8]> {
     if let Some(binary) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-        return Ok(binary.value(row_idx).to_vec());
+        return Ok(binary.value(row_idx));
     }
     if let Some(binary) = array
         .as_any()
         .downcast_ref::<arrow_array::LargeBinaryArray>()
     {
-        return Ok(binary.value(row_idx).to_vec());
+        return Ok(binary.value(row_idx));
     }
     Err(GpkgError::GeoArrow(
         "Geometry column must be Binary or LargeBinary (WKB)".to_string(),
@@ -420,6 +419,7 @@ fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusql
 #[cfg(all(test, feature = "arrow"))]
 mod tests {
     use super::ArrowGpkgWriter;
+    use crate::GpkgError;
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
@@ -581,12 +581,24 @@ mod tests {
     }
 
     fn make_wkt_batch(wkts: &[&str]) -> RecordBatch {
-        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len());
+        make_batch(wkts, false)
+    }
+
+    /// A batch whose last geometry is null, which the writer rejects.
+    fn make_failing_batch(wkts: &[&str]) -> RecordBatch {
+        make_batch(wkts, true)
+    }
+
+    fn make_batch(wkts: &[&str], append_null: bool) -> RecordBatch {
+        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len() + 1);
         for wkt in wkts {
             let geometry = Wkt::<f64>::from_str(wkt).expect("valid WKT");
             let mut wkb_bytes = Vec::new();
             wkb::writer::write_geometry(&mut wkb_bytes, &geometry, &Default::default()).unwrap();
             builder.push_wkb(Some(&wkb_bytes)).unwrap();
+        }
+        if append_null {
+            builder.push_wkb(None).unwrap();
         }
         let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
         RecordBatch::try_new(schema, vec![builder.finish().into_array_ref()]).expect("valid batch")
@@ -616,7 +628,7 @@ mod tests {
             let geom_array = batch.column(batch.num_columns() - 1);
             for row_idx in 0..batch.num_rows() {
                 let wkb_bytes = super::extract_wkb_bytes(geom_array, row_idx)?;
-                arrow_dimensions.push(Wkb::try_new(&wkb_bytes)?.dimension());
+                arrow_dimensions.push(Wkb::try_new(wkb_bytes)?.dimension());
             }
         }
         assert_eq!(arrow_dimensions, expected_dimensions);
@@ -670,5 +682,108 @@ mod tests {
 
         writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
         assert_layer_dimensions(&gpkg, "batches", (2, 0), &[Dimension::Xy, Dimension::Xyz])
+    }
+
+    #[test]
+    fn failed_first_batch_does_not_create_layer() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+
+        let result = writer.write(&make_failing_batch(&["POINT (1 2)"]));
+        assert!(matches!(result, Err(GpkgError::NullGeometryValue)));
+        assert!(gpkg.list_layers()?.is_empty());
+
+        // The writer can still be used.
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+        assert_eq!(gpkg.get_layer("points")?.features()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_batch_is_rolled_back() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+
+        let result = writer.write(&make_failing_batch(&["POINT Z (1 2 3)"]));
+        assert!(result.is_err());
+        let layer = gpkg.get_layer("points")?;
+        assert_eq!(layer.features()?.len(), 1);
+        assert_eq!(layer.geometry_dimension, crate::DimensionSpec::xy());
+
+        // Z must become optional although the failed batch already did it once.
+        writer.write(&make_wkt_batch(&["POINT Z (1 2 3)"]))?;
+        let layer = gpkg.get_layer("points")?;
+        assert_eq!(layer.features()?.len(), 2);
+        assert_eq!(layer.geometry_dimension.to_zm(), (2, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn write_batches_in_bulk_write() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+
+        let layer = gpkg.get_layer("points")?;
+        layer.bulk_write(|| {
+            writer.write(&make_wkt_batch(&["POINT (3 4)"]))?;
+            // Only this batch is rolled back.
+            let result = writer.write(&make_failing_batch(&["POINT Z (5 6 7)"]));
+            assert!(matches!(result, Err(GpkgError::NullGeometryValue)));
+            writer.write(&make_wkt_batch(&["POINT (8 9)"]))
+        })?;
+
+        assert!(gpkg.conn.is_autocommit());
+        assert_layer_dimensions(&gpkg, "points", (0, 0), &[Dimension::Xy; 3])?;
+        let indexed: Vec<f64> = gpkg
+            .conn
+            .prepare("SELECT minx FROM rtree_points_geom ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(indexed, [1.0, 3.0, 8.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn write_converts_ewkb_to_iso_wkb() -> Result<()> {
+        // POINT Z (1 2 3) with the EWKB flags of Z and SRID
+        let mut ewkb = vec![1u8];
+        ewkb.extend_from_slice(&0xA000_0001_u32.to_le_bytes());
+        ewkb.extend_from_slice(&4326u32.to_le_bytes());
+        for v in [1.0f64, 2.0, 3.0] {
+            ewkb.extend_from_slice(&v.to_le_bytes());
+        }
+        let geoms = arrow_array::BinaryArray::from_vec(vec![ewkb.as_slice()]);
+        let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(geoms)]).expect("valid batch");
+
+        let gpkg = Gpkg::open_in_memory()?;
+        ArrowGpkgWriter::new(&gpkg, "points")?.write(&batch)?;
+
+        let features = gpkg.get_layer("points")?.features()?;
+        let mut expected = Vec::new();
+        let point = Wkt::<f64>::from_str("POINT Z (1 2 3)").expect("valid WKT");
+        wkb::writer::write_geometry(&mut expected, &point, &Default::default())?;
+        assert_eq!(features[0].geometry()?.buf(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn writer_can_be_used_after_bulk_write_is_rolled_back() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+
+        let result: Result<()> = gpkg.get_layer("points")?.bulk_write(|| {
+            writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+            Err(GpkgError::ReadOnly)
+        });
+        assert!(result.is_err());
+        assert_layer_dimensions(&gpkg, "points", (0, 0), &[Dimension::Xy])?;
+
+        // Z must become optional although it already did once.
+        writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+        assert_layer_dimensions(&gpkg, "points", (2, 0), &[Dimension::Xy, Dimension::Xyz])
     }
 }

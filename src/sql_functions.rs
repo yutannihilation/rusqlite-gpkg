@@ -9,12 +9,13 @@ use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Error};
 use wkb::reader::Wkb;
 
+/// The bounding box of a geometry.
 #[derive(Clone, Copy)]
-struct Bounds {
-    minx: f64,
-    maxx: f64,
-    miny: f64,
-    maxy: f64,
+pub(crate) struct Bounds {
+    pub(crate) minx: f64,
+    pub(crate) maxx: f64,
+    pub(crate) miny: f64,
+    pub(crate) maxy: f64,
 }
 
 /// Register all spatial SQL helper functions in the provided connection.
@@ -95,6 +96,13 @@ fn wkb_from_ctx<'a>(ctx: &'a Context<'a>) -> std::result::Result<Option<Wkb<'a>>
         }
         _ => Err(Error::InvalidParameterType(0, Type::Blob)),
     }
+}
+
+/// The bounding box of a GeoPackage geometry blob, or `None` if the geometry
+/// is empty. This is what `ST_MinX()` etc. and `ST_IsEmpty()` are based on, so
+/// it agrees with the triggers that maintain the R-tree.
+pub(crate) fn gpkg_geometry_bounds(blob: &[u8]) -> Result<Option<Bounds>> {
+    Ok(bounds_from_geometry(&gpkg_geometry_to_wkb(blob)?))
 }
 
 fn bounds_from_geometry<G: GeometryTrait<T = f64>>(geom: &G) -> Option<Bounds> {
@@ -199,19 +207,15 @@ fn merge_bounds(bounds: &mut Option<Bounds>, other: Bounds) {
 #[cfg(test)]
 mod tests {
     use super::register_spatial_functions;
-    use crate::gpkg::wkb_to_gpkg_geometry;
+    use crate::gpkg::geometry_to_gpkg_geometry;
     use geo_types::{Geometry, GeometryCollection, MultiLineString, MultiPoint};
     use geo_types::{LineString, Point};
     use rusqlite::{Connection, params};
-    use wkb::reader::Wkb;
 
     fn gpkg_blob_from_geometry<G: geo_traits::GeometryTrait<T = f64>>(
         geometry: G,
     ) -> crate::Result<Vec<u8>> {
-        let mut wkb = Vec::new();
-        wkb::writer::write_geometry(&mut wkb, &geometry, &Default::default())?;
-        let wkb = Wkb::try_new(&wkb)?;
-        wkb_to_gpkg_geometry(wkb, 4326)
+        geometry_to_gpkg_geometry(&geometry, 4326)
     }
 
     #[test]
