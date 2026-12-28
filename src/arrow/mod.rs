@@ -137,6 +137,89 @@ fn non_null_primary_key(
     }
 }
 
+/// Extract a rusqlite-compatible value from an Arrow array at the given row index.
+fn extract_value(
+    array: &dyn arrow_array::Array,
+    row_idx: usize,
+) -> crate::Result<rusqlite::types::Value> {
+    if array.is_null(row_idx) {
+        return Ok(rusqlite::types::Value::Null);
+    }
+
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::BooleanArray>() {
+        return Ok(rusqlite::types::Value::Integer(if a.value(row_idx) {
+            1
+        } else {
+            0
+        }));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int8Array>() {
+        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int16Array>() {
+        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int32Array>() {
+        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int64Array>() {
+        return Ok(rusqlite::types::Value::Integer(a.value(row_idx)));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt8Array>() {
+        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt16Array>() {
+        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt32Array>() {
+        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt64Array>() {
+        return Ok(crate::Value::try_from(a.value(row_idx))?.into());
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float32Array>() {
+        return Ok(rusqlite::types::Value::Real(a.value(row_idx) as f64));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float64Array>() {
+        return Ok(rusqlite::types::Value::Real(a.value(row_idx)));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::StringArray>() {
+        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
+    }
+    if let Some(a) = array
+        .as_any()
+        .downcast_ref::<arrow_array::LargeStringArray>()
+    {
+        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
+    }
+    if let Some(a) = array
+        .as_any()
+        .downcast_ref::<arrow_array::StringViewArray>()
+    {
+        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
+    }
+    if let Some(a) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
+        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
+    }
+    if let Some(a) = array
+        .as_any()
+        .downcast_ref::<arrow_array::LargeBinaryArray>()
+    {
+        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
+    }
+    if let Some(a) = array
+        .as_any()
+        .downcast_ref::<arrow_array::BinaryViewArray>()
+    {
+        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
+    }
+
+    Err(crate::GpkgError::GeoArrow(format!(
+        "Unsupported Arrow array type: {:?}",
+        array.data_type()
+    )))
+}
+
 #[cfg(test)]
 fn epsg_wkb_type(epsg_code: u32) -> WkbType {
     let crs = Crs::from_authority_code(format!("EPSG:{epsg_code}"));
@@ -157,10 +240,11 @@ pub(crate) fn wkb_geometry_builder(epsg_code: u32, capacity: usize) -> WkbBuilde
 
 #[cfg(test)]
 mod tests {
+    use super::extract_value;
     use crate::params;
     use crate::types::DimensionSpec;
     use crate::{ArrowGpkgReader, ArrowGpkgWriter, Gpkg, GpkgError, Result};
-    use arrow_array::RecordBatchReader;
+    use arrow_array::{RecordBatchReader, UInt64Array};
     use geo_types::Point;
     use geoarrow_schema::{Crs, CrsType, Metadata};
     use wkb::reader::GeometryType;
@@ -191,6 +275,21 @@ mod tests {
     fn projjson_id(crs: &Crs) -> &serde_json::Value {
         assert_eq!(crs.crs_type(), Some(CrsType::Projjson));
         &crs.crs_value().expect("crs")["id"]
+    }
+
+    #[test]
+    fn extract_value_rejects_uint64_above_i64_max() -> Result<()> {
+        let max = i64::MAX as u64;
+        let array = UInt64Array::from(vec![max, max + 1]);
+        assert_eq!(
+            extract_value(&array, 0)?,
+            rusqlite::types::Value::Integer(i64::MAX)
+        );
+        assert!(matches!(
+            extract_value(&array, 1),
+            Err(GpkgError::ValueOutOfRange { target: "i64" })
+        ));
+        Ok(())
     }
 
     #[test]
