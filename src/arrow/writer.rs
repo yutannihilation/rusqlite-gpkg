@@ -8,7 +8,6 @@ use geoarrow_schema::{
     CrsType, GeoArrowType, GeometryCollectionType, LineStringType, Metadata, MultiLineStringType,
     MultiPointType, MultiPolygonType, PointType, PolygonType, WkbType,
 };
-use rusqlite::types::ValueRef;
 use std::sync::Arc;
 use wkb::reader::Wkb;
 
@@ -462,11 +461,11 @@ fn encode_wkb_geometry(
     row_idx: usize,
     srs_id: i32,
 ) -> Result<Option<EncodedGeometry>> {
-    let wkb = match column.value(row_idx)? {
-        ValueRef::Null => return Ok(None),
-        ValueRef::Blob(bytes) => Wkb::try_new(bytes)?,
-        other => unreachable!("unsupported type of WKB: {}", other.data_type()),
+    let value = column.value(row_idx)?.as_blob_or_null();
+    let Some(bytes) = value.expect("a WKB column must be binary") else {
+        return Ok(None);
     };
+    let wkb = Wkb::try_new(bytes)?;
     let dimensions = wkb.dim();
     let geom_blob = if contains_ewkb(&wkb)? {
         // GeoPackage allows only ISO WKB, so encode the geometry again.

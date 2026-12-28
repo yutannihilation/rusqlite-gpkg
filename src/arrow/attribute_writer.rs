@@ -40,7 +40,6 @@ struct AttributeWriterState {
     /// The schema of the first batch, which the following ones must match.
     schema: SchemaRef,
     insert_sql: String,
-    col_indices: Vec<usize>,
 }
 
 impl<'a> ArrowGpkgAttributeWriter<'a> {
@@ -89,21 +88,15 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
 
         let insert_sql = GpkgAttributeTable::build_insert_sql(&self.table_name, &property_columns);
 
-        let col_indices: Vec<usize> = (0..schema.fields().len()).collect();
-
-        Ok(AttributeWriterState {
-            schema,
-            insert_sql,
-            col_indices,
-        })
+        Ok(AttributeWriterState { schema, insert_sql })
     }
 
     fn write_batch(&self, state: &AttributeWriterState, batch: &RecordBatch) -> Result<()> {
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
-        let columns: Vec<ColumnArray> = state
-            .col_indices
+        let columns: Vec<ColumnArray> = batch
+            .columns()
             .iter()
-            .map(|&i| ColumnArray::new(batch.column(i)))
+            .map(|array| ColumnArray::new(array))
             .collect();
 
         for row_idx in 0..batch.num_rows() {
