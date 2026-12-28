@@ -4,6 +4,7 @@ use geo_traits::{GeometryCollectionTrait, GeometryTrait, GeometryType};
 use geoarrow_schema::{CrsType, Metadata};
 use wkb::reader::{Dimension, Wkb};
 
+use super::extract_value;
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
@@ -388,99 +389,16 @@ fn contains_ewkb(wkb: &Wkb<'_>) -> Result<bool> {
     Ok(is_ewkb)
 }
 
-/// Extract a rusqlite-compatible value from an Arrow array at the given row index.
-fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusqlite::types::Value> {
-    if array.is_null(row_idx) {
-        return Ok(rusqlite::types::Value::Null);
-    }
-
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::BooleanArray>() {
-        return Ok(rusqlite::types::Value::Integer(if a.value(row_idx) {
-            1
-        } else {
-            0
-        }));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int8Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int16Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int32Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int64Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx)));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt8Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt16Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt32Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt64Array>() {
-        return i64::try_from(a.value(row_idx))
-            .map(rusqlite::types::Value::Integer)
-            .map_err(|_| GpkgError::ValueOutOfRange { target: "i64" });
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float32Array>() {
-        return Ok(rusqlite::types::Value::Real(a.value(row_idx) as f64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float64Array>() {
-        return Ok(rusqlite::types::Value::Real(a.value(row_idx)));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::StringArray>() {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::LargeStringArray>()
-    {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::StringViewArray>()
-    {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::LargeBinaryArray>()
-    {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::BinaryViewArray>()
-    {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
-
-    Err(GpkgError::GeoArrow(format!(
-        "Unsupported Arrow array type: {:?}",
-        array.data_type()
-    )))
-}
-
 #[cfg(all(test, feature = "arrow"))]
 mod tests {
     use super::{ArrowGpkgWriter, srs_id_from_crs};
     use crate::GpkgError;
     use crate::Result;
-    use crate::Value;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
     use geoarrow_schema::Crs;
 
-    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array};
+    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema};
     use geoarrow_array::GeoArrowArray;
     use std::str::FromStr;
@@ -626,38 +544,6 @@ mod tests {
         let features = layer.features()?;
         assert_eq!(features.len(), 3);
 
-        Ok(())
-    }
-
-    #[test]
-    fn write_uint64_rejects_values_above_i64_max() -> Result<()> {
-        let gpkg = Gpkg::open_in_memory()?;
-        let schema = Arc::new(Schema::new(vec![
-            Arc::new(wkb_field_4326()),
-            Arc::new(Field::new("value", arrow_schema::DataType::UInt64, true)),
-        ]));
-        let make_batch = |value: u64| {
-            let values = Arc::new(UInt64Array::from(vec![value]));
-            RecordBatch::try_new(schema.clone(), vec![make_wkb_array(&[(1.0, 2.0)]), values])
-                .expect("valid batch")
-        };
-
-        let max = i64::MAX as u64;
-        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
-        writer.write(&make_batch(max))?;
-        for value in [max + 1, u64::MAX] {
-            assert!(matches!(
-                writer.write(&make_batch(value)),
-                Err(GpkgError::ValueOutOfRange { target: "i64" })
-            ));
-        }
-
-        let features = gpkg.get_layer("points")?.features()?;
-        assert_eq!(features.len(), 1);
-        assert_eq!(
-            features[0].property("value"),
-            Some(Value::Integer(i64::MAX))
-        );
         Ok(())
     }
 

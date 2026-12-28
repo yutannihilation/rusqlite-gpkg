@@ -650,36 +650,30 @@ impl From<bool> for Value {
     }
 }
 
+// `i64::from()` accepts only the types that always fit in `i64`.
 macro_rules! impl_from_int {
     ($($t:ty),+ $(,)?) => {
         $(
             impl From<$t> for Value {
                 #[inline]
                 fn from(value: $t) -> Self {
-                    Value::Integer(value as i64)
+                    Value::Integer(i64::from(value))
                 }
             }
         )+
     };
 }
 
-macro_rules! impl_from_uint {
-    ($($t:ty),+ $(,)?) => {
-        $(
-            impl From<$t> for Value {
-                #[inline]
-                fn from(value: $t) -> Self {
-                    Value::Integer(value as i64)
-                }
-            }
-        )+
-    };
+impl_from_int!(i8, i16, i32, i64, u8, u16, u32);
+
+// `isize` always fits too, but the standard library has no `From<isize> for i64`.
+impl From<isize> for Value {
+    #[inline]
+    fn from(value: isize) -> Self {
+        Value::Integer(value as i64)
+    }
 }
 
-impl_from_int!(i8, i16, i32, i64, isize);
-impl_from_uint!(u8, u16, u32);
-
-// SQLite stores integers as `i64`, so these can be out of range.
 macro_rules! impl_try_from_uint {
     ($($t:ty),+ $(,)?) => {
         $(
