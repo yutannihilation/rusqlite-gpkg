@@ -28,13 +28,13 @@ use crate::types::{
 use crate::vfs::HybridVfsBuilder;
 use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
-use std::cell::Cell;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use std::io::{Seek, Write};
 use std::path::Path;
 use std::rc::Rc;
 
 use super::attribute_table::GpkgAttributeTable;
+use super::contents::DeferredChanges;
 use super::layer::GpkgLayer;
 use super::tile_pyramid::{GpkgTilePyramid, has_other_zoom_intervals, validate_tile_matrix_set};
 use super::transaction::Transaction;
@@ -44,6 +44,8 @@ use super::transaction::Transaction;
 pub struct Gpkg {
     pub(crate) conn: Rc<rusqlite::Connection>,
     pub(crate) read_only: bool,
+    /// Shared with the layers, like the connection.
+    deferred_changes: DeferredChanges,
 }
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -75,7 +77,11 @@ fn rusqlite_open_path_with_vfs<P: AsRef<Path>>(
 impl Gpkg {
     pub(crate) fn new_from_conn(conn: Rc<rusqlite::Connection>, read_only: bool) -> Result<Self> {
         register_spatial_functions(&conn)?;
-        Ok(Self { conn, read_only })
+        Ok(Self {
+            conn,
+            read_only,
+            deferred_changes: DeferredChanges::default(),
+        })
     }
 
     /// Open a GeoPackage in read-only mode.
@@ -347,7 +353,7 @@ impl Gpkg {
             is_primary_key_assigned: self.is_primary_key_assigned(layer_name)?,
             insert_sql,
             update_sql,
-            defers_contents_update: Cell::new(false),
+            deferred_changes: self.deferred_changes.clone(),
         })
     }
 
@@ -463,7 +469,7 @@ impl Gpkg {
             is_primary_key_assigned: true,
             insert_sql,
             update_sql,
-            defers_contents_update: Cell::new(false),
+            deferred_changes: self.deferred_changes.clone(),
         })
     }
 

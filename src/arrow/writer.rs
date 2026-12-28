@@ -15,9 +15,7 @@ use crate::Gpkg;
 use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
-use crate::gpkg::{
-    geometry_to_gpkg_geometry, gpkg_geometry_bounds, record_change, wkb_to_gpkg_geometry,
-};
+use crate::gpkg::{geometry_to_gpkg_geometry, gpkg_geometry_bounds, wkb_to_gpkg_geometry};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{DimensionSpec, GeometryTypeSpec};
 
@@ -88,8 +86,7 @@ struct WriterState {
     /// The schema of the first batch, which the following ones must match.
     schema: SchemaRef,
     geom_index: usize,
-    srs_id: i32,
-    insert_sql: String,
+    layer: GpkgLayer,
     /// Column indices in the Arrow schema that map to property columns (excludes geometry).
     property_col_indices: Vec<usize>,
 }
@@ -152,7 +149,7 @@ impl<'a> ArrowGpkgWriter<'a> {
         // Register the SRS if it's not already present (e.g. non-4326 EPSG codes).
         self.ensure_srs_registered(srs_id)?;
 
-        self.gpkg.create_layer(
+        let layer = self.gpkg.create_layer(
             &self.layer_name,
             &geom_field_name,
             // GeoPackage stores WKB, which carries its own geometry type per row.
@@ -162,14 +159,10 @@ impl<'a> ArrowGpkgWriter<'a> {
             &property_columns,
         )?;
 
-        let insert_sql =
-            GpkgLayer::build_insert_sql(&self.layer_name, &geom_field_name, &property_columns);
-
         Ok(WriterState {
             schema,
             geom_index,
-            srs_id,
-            insert_sql,
+            layer,
             property_col_indices,
         })
     }
@@ -200,7 +193,8 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// Insert the rows. This must be called in a transaction, so that a failure
     /// never leaves a Z or M row in a layer that prohibits it.
     fn write_batch(&self, state: &WriterState, batch: &RecordBatch) -> Result<()> {
-        let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
+        let srs_id = state.layer.srs_id();
+        let mut stmt = self.gpkg.conn.prepare_cached(&state.layer.insert_sql)?;
         let num_params = 1 + state.property_col_indices.len();
         let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);
         let mut has_z = false;
@@ -222,8 +216,8 @@ impl<'a> ArrowGpkgWriter<'a> {
 
             // Geometry column first (matching the layer's insert SQL column order)
             let geometry = match &native_array {
-                Some(array) => encode_native_geometry(array.as_ref(), row_idx, state.srs_id)?,
-                None => encode_wkb_geometry(geom_array, row_idx, state.srs_id)?,
+                Some(array) => encode_native_geometry(array.as_ref(), row_idx, srs_id)?,
+                None => encode_wkb_geometry(geom_array, row_idx, srs_id)?,
             };
             params.push(match geometry {
                 Some((geom_blob, dimensions)) => {
@@ -253,14 +247,7 @@ impl<'a> ArrowGpkgWriter<'a> {
         }
 
         if batch.num_rows() > 0 {
-            record_change(
-                &self.gpkg.conn,
-                &self.layer_name,
-                state.schema.field(state.geom_index).name(),
-                // `Gpkg::create_layer()` always makes this the primary key.
-                "fid",
-                batch_bounds,
-            )?;
+            state.layer.record_change(batch_bounds)?;
         }
         Ok(())
     }
@@ -279,7 +266,7 @@ fn check_batch_schema(state: &WriterState, schema: &SchemaRef) -> Result<()> {
     // types, too.
     let field = schema.field(state.geom_index);
     let reason = match geometry_srs_id(field) {
-        Ok(srs_id) if srs_id == state.srs_id => return Ok(()),
+        Ok(srs_id) if srs_id == state.layer.srs_id() => return Ok(()),
         Ok(srs_id) => format!("got srs_id {srs_id}"),
         Err(err) => err.to_string(),
     };
@@ -287,7 +274,7 @@ fn check_batch_schema(state: &WriterState, schema: &SchemaRef) -> Result<()> {
         reason: format!(
             "expected geometry column '{}' with srs_id {}: {reason}",
             field.name(),
-            state.srs_id
+            state.layer.srs_id()
         ),
     })
 }

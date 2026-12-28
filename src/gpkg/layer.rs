@@ -5,11 +5,10 @@ use crate::ogc_sql::{sql_count_rows, sql_delete_all, sql_insert_row, sql_update_
 use crate::rtree::{drop_rtree_triggers, geometry_extent, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::contents::{record_change, set_extent};
+use super::contents::{DeferredChanges, record_change, set_extent};
 use super::transaction::Transaction;
 use super::{
     GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry, gpkg_geometry_bounds,
@@ -34,27 +33,9 @@ pub struct GpkgLayer {
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
     /// Whether an inserted row gets a primary key by itself.
     pub(super) is_primary_key_assigned: bool,
-    pub(super) insert_sql: String,
+    pub(crate) insert_sql: String,
     pub(super) update_sql: String,
-    /// Whether the writes of this handle leave `gpkg_contents` alone, because
-    /// `bulk_write()` is running and will update it at the end.
-    pub(super) defers_contents_update: Cell<bool>,
-}
-
-/// Sets a flag for as long as this lives.
-struct FlagGuard<'a>(&'a Cell<bool>);
-
-impl<'a> FlagGuard<'a> {
-    fn new(flag: &'a Cell<bool>) -> Self {
-        flag.set(true);
-        Self(flag)
-    }
-}
-
-impl Drop for FlagGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
+    pub(super) deferred_changes: DeferredChanges,
 }
 
 impl GpkgLayer {
@@ -449,14 +430,11 @@ impl GpkgLayer {
     pub fn truncate(&self) -> Result<usize> {
         self.ensure_writable()?;
         let sql = sql_delete_all(&self.layer_name);
-        if self.defers_contents_update.get() {
-            return Ok(self.conn.execute(&sql, [])?);
-        }
-
+        // Rolled back on drop unless committed.
         let tx = Transaction::begin(&self.conn)?;
         let deleted = tx.execute(&sql, [])?;
         set_extent(&tx, &self.layer_name, None)?;
-        self.record_change(&tx, None)?;
+        self.record_change(None)?;
         tx.commit()?;
         Ok(deleted)
     }
@@ -556,32 +534,33 @@ impl GpkgLayer {
         properties: Vec<&Value>,
         id: Option<i64>,
     ) -> Result<()> {
-        if self.defers_contents_update.get() {
-            let params = params_from_geom_and_properties(geom, properties, id);
-            self.conn.prepare_cached(sql)?.execute(params)?;
-            return Ok(());
-        }
-
         let bounds = match &geom {
             Some(geom) => gpkg_geometry_bounds(geom)?,
             None => None,
         };
         let params = params_from_geom_and_properties(geom, properties, id);
-        // Rolled back on drop unless committed.
-        let tx = Transaction::begin(&self.conn)?;
-        let written = tx.prepare_cached(sql)?.execute(params)?;
+        // Rolled back on drop unless committed. None is needed for a single
+        // statement, which it is if the change is recorded later.
+        let tx = (!self.deferred_changes.is_deferred(&self.layer_name))
+            .then(|| Transaction::begin(&self.conn))
+            .transpose()?;
+        let written = self.conn.prepare_cached(sql)?.execute(params)?;
         // An update of a feature that doesn't exist changes nothing.
         if written > 0 {
-            self.record_change(&tx, bounds)?;
+            self.record_change(bounds)?;
         }
-        tx.commit()
+        tx.map_or(Ok(()), Transaction::commit)
     }
 
-    /// Record a change of the layer in `gpkg_contents`. `bounds` are those of
-    /// the geometry that was written, if any.
-    fn record_change(&self, conn: &rusqlite::Connection, bounds: Option<Bounds>) -> Result<()> {
+    /// Record a change of the layer in `gpkg_contents`, or later if
+    /// `bulk_write()` is running. `bounds` are those of the geometries that
+    /// were written, if any. Run this in the same transaction as the write.
+    pub(crate) fn record_change(&self, bounds: Option<Bounds>) -> Result<()> {
+        if self.deferred_changes.add(&self.layer_name, bounds) {
+            return Ok(());
+        }
         record_change(
-            conn,
+            &self.conn,
             &self.layer_name,
             &self.geometry_column,
             &self.primary_key_column,
@@ -616,7 +595,8 @@ impl GpkgLayer {
     ///   wrote, and holds about 45 bytes of memory per feature. For a few
     ///   changes to a large layer, the usual methods are faster.
     /// - On a layer without a spatial index (e.g. one created by another
-    ///   tool without it), this is only the transaction, and nothing is put off.
+    ///   tool without it), only the transaction and the update of
+    ///   `gpkg_contents` at the end remain.
     /// - Return database errors from `f` instead of ignoring them. After some
     ///   errors, such as a full disk, SQLite rolls back the whole transaction
     ///   by itself, and the later writes in `f` are committed one by one.
@@ -650,31 +630,28 @@ impl GpkgLayer {
         let tx = Transaction::begin(&self.conn)?;
         let trigger_sqls = drop_rtree_triggers(&tx, &self.layer_name, &self.geometry_column)?;
 
-        let value = {
-            // The rebuild below computes the extent. If there is none because
-            // this is nested in another `bulk_write()`, it's up to the outer one.
-            let _guard =
-                (!trigger_sqls.is_empty()).then(|| FlagGuard::new(&self.defers_contents_update));
-            f()?
-        };
+        // `None` if this is nested in another `bulk_write()` of the layer, which
+        // then does the rest.
+        let deferral = self.deferred_changes.defer(&self.layer_name);
+
+        let value = f()?;
 
         // If SQLite has rolled back the transaction by itself, the triggers are
         // already back, and the rebuild would be committed step by step.
         if tx.is_autocommit() {
             return Err(GpkgError::TransactionRolledBack);
         }
-        if !trigger_sqls.is_empty() {
-            let extent = rebuild_rtree(
-                &tx,
-                &self.layer_name,
-                &self.geometry_column,
-                &self.primary_key_column,
-            )?;
-            set_extent(&tx, &self.layer_name, extent)?;
-            self.record_change(&tx, None)?;
+        let has_index = !trigger_sqls.is_empty();
+        if has_index {
+            self.rebuild_index(&tx)?;
             for sql in &trigger_sqls {
                 tx.execute_batch(sql)?;
             }
+        }
+        if let Some(deferral) = deferral {
+            // The rebuild has already set the exact extent.
+            let bounds = deferral.finish().filter(|_| !has_index);
+            self.record_change(bounds)?;
         }
         tx.commit()?;
         Ok(value)
@@ -712,14 +689,19 @@ impl GpkgLayer {
                 layer_name: self.layer_name.clone(),
             });
         }
+        self.rebuild_index(&tx)?;
+        tx.commit()
+    }
+
+    /// Rebuild the R-tree, and set the extent, which the rebuild computes.
+    fn rebuild_index(&self, tx: &Transaction<'_>) -> Result<()> {
         let extent = rebuild_rtree(
-            &tx,
+            tx,
             &self.layer_name,
             &self.geometry_column,
             &self.primary_key_column,
         )?;
-        set_extent(&tx, &self.layer_name, extent)?;
-        tx.commit()
+        set_extent(tx, &self.layer_name, extent)
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -792,6 +774,7 @@ pub(super) mod tests {
     use crate::Result;
     use crate::Value;
     use crate::conversions::geometry_type_to_str;
+    use crate::gpkg::contents::set_extent;
     use crate::gpkg::{Gpkg, GpkgLayer};
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
@@ -2513,20 +2496,13 @@ pub(super) mod tests {
 
     fn recorded_extent(layer: &GpkgLayer) -> Result<Option<[f64; 4]>> {
         let extent: [Option<f64>; 4] = layer.conn.query_row(
-            "SELECT min_x, min_y, max_x, max_y FROM gpkg_contents WHERE table_name = ?1",
+            crate::ogc_sql::SQL_SELECT_GPKG_CONTENTS_EXTENT,
             [layer.layer_name()],
             |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
         )?;
         let known: Vec<f64> = extent.into_iter().flatten().collect();
         assert!(known.is_empty() || known.len() == 4, "{extent:?}");
         Ok(known.try_into().ok())
-    }
-
-    fn clear_recorded_extent(layer: &GpkgLayer) -> Result<()> {
-        layer.conn.execute_batch(
-            "UPDATE gpkg_contents SET min_x = NULL, min_y = NULL, max_x = NULL, max_y = NULL",
-        )?;
-        Ok(())
     }
 
     #[test]
@@ -2590,7 +2566,7 @@ pub(super) mod tests {
         let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
         layer.insert(Point::new(1.0, 2.0), params![])?;
         layer.insert(Point::new(5.0, 6.0), params![])?;
-        clear_recorded_extent(&layer)?;
+        set_extent(&layer.conn, "layer", None)?;
 
         // This says nothing about the extent of the others.
         layer.insert(None::<Point>, params![])?;
@@ -2600,7 +2576,7 @@ pub(super) mod tests {
 
         // A geometry that can't be read leaves the extent unknown, but doesn't
         // prevent the write.
-        clear_recorded_extent(&layer)?;
+        set_extent(&layer.conn, "layer", None)?;
         gpkg.conn.execute_batch(
             "DROP TRIGGER rtree_layer_geom_insert; INSERT INTO layer (geom) VALUES (x'00');",
         )?;
@@ -2616,16 +2592,15 @@ pub(super) mod tests {
         let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
         layer.insert(Point::new(1.0, 1.0), params![])?;
         reset_last_change(&layer)?;
-        let failure = || GpkgError::ReadOnly;
 
         let result: Result<()> = gpkg.transaction(|| {
             layer.insert(Point::new(2.0, 2.0), params![])?;
-            Err(failure())
+            Err(GpkgError::ReadOnly)
         });
         assert!(result.is_err());
         let result: Result<()> = layer.bulk_write(|| {
             layer.insert(Point::new(2.0, 2.0), params![])?;
-            Err(failure())
+            Err(GpkgError::ReadOnly)
         });
         assert!(result.is_err());
         assert_eq!(recorded_extent(&layer)?, Some([1.0, 1.0, 1.0, 1.0]));
@@ -2660,10 +2635,10 @@ pub(super) mod tests {
             // Nested, and through another handle.
             layer.bulk_write(|| layer.insert(Point::new(1.0, 7.0), params![]))?;
             layer.insert(Point::new(3.0, 4.0), params![])?;
-            // It is put off until the end.
-            assert!(!is_last_change_updated(&layer)?);
             gpkg.get_layer("layer")?
                 .insert(Point::new(5.0, 6.0), params![])?;
+            // It is put off until the end.
+            assert!(!is_last_change_updated(&layer)?);
             // Other layers are updated as usual.
             other.insert(Point::new(8.0, 9.0), params![])
         })?;
@@ -2675,9 +2650,24 @@ pub(super) mod tests {
         assert_eq!(recorded_extent(&layer)?, None);
 
         // Without a spatial index, there is no rebuild to compute the extent.
-        let triggers = crate::rtree::drop_rtree_triggers(&gpkg.conn, "layer", "geom")?;
-        assert!(!triggers.is_empty());
-        layer.bulk_write(|| layer.insert(Point::new(1.0, 2.0), params![]))?;
+        drop_spatial_index(&layer)?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        reset_last_change(&layer)?;
+        layer.bulk_write(|| {
+            layer.insert(Point::new(3.0, 4.0), params![])?;
+            layer.bulk_write(|| layer.insert(Point::new(5.0, 0.0), params![]))?;
+            assert!(!is_last_change_updated(&layer)?);
+            Ok(())
+        })?;
+        assert!(is_last_change_updated(&layer)?);
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 0.0, 5.0, 4.0]));
+
+        // What was written before `truncate()` doesn't count.
+        layer.bulk_write(|| {
+            layer.insert(Point::new(99.0, 99.0), params![])?;
+            layer.truncate()?;
+            layer.insert(Point::new(1.0, 2.0), params![])
+        })?;
         assert_eq!(recorded_extent(&layer)?, Some([1.0, 2.0, 1.0, 2.0]));
         Ok(())
     }

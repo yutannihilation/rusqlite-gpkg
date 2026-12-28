@@ -36,8 +36,6 @@ pub use maybe_geometry::MaybeGeometry;
 pub use tile::GpkgTile;
 pub use tile_pyramid::GpkgTilePyramid;
 
-#[cfg(feature = "arrow")]
-pub(crate) use contents::record_change;
 pub(crate) use feature::{geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_to_wkb};
 #[cfg(feature = "arrow")]
 pub(crate) use feature::{gpkg_geometry_to_wkb_bytes, wkb_to_gpkg_geometry};
