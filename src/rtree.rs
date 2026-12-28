@@ -66,6 +66,7 @@
 //! - SQLite refuses to write shadow tables on a connection in the defensive
 //!   mode (`SQLITE_DBCONFIG_DEFENSIVE`); the rebuild fails with that error.
 
+use crate::bounds::Bounds;
 use crate::error::Result;
 use crate::gpkg::gpkg_geometry_bounds;
 use crate::ogc_sql::{
@@ -437,6 +438,30 @@ fn write_packed_rtree(
     Ok(())
 }
 
+/// Call a function with the primary key and the bounding box of every row
+/// whose geometry is neither NULL nor empty.
+pub(crate) fn for_each_geometry_bounds(
+    conn: &Connection,
+    table: &str,
+    geom_column: &str,
+    id_column: &str,
+    mut f: impl FnMut(i64, Bounds),
+) -> Result<()> {
+    let mut stmt = conn.prepare(&sql_select_id_and_geometry(table, geom_column, id_column))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let geometry = row.get_ref(1)?;
+        let blob = geometry.as_blob().map_err(|_| {
+            rusqlite::Error::InvalidColumnType(1, geom_column.to_string(), geometry.data_type())
+        })?;
+        if let Some(bounds) = gpkg_geometry_bounds(blob)? {
+            f(id, bounds);
+        }
+    }
+    Ok(())
+}
+
 /// Read what the R-tree of a geometry column should contain: the bounding box
 /// of every row whose geometry is neither NULL nor empty.
 fn read_entries(
@@ -445,25 +470,10 @@ fn read_entries(
     geom_column: &str,
     id_column: &str,
 ) -> Result<Vec<Cell>> {
-    let mut stmt = conn.prepare(&sql_select_id_and_geometry(table, geom_column, id_column))?;
-    let mut rows = stmt.query([])?;
     let mut entries = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let geometry = row.get_ref(1)?;
-        let blob = geometry.as_blob().map_err(|_| {
-            rusqlite::Error::InvalidColumnType(1, geom_column.to_string(), geometry.data_type())
-        })?;
-        if let Some(bounds) = gpkg_geometry_bounds(blob)? {
-            entries.push(Cell::new(
-                id,
-                bounds.minx,
-                bounds.maxx,
-                bounds.miny,
-                bounds.maxy,
-            ));
-        }
-    }
+    for_each_geometry_bounds(conn, table, geom_column, id_column, |id, b| {
+        entries.push(Cell::new(id, b.minx, b.maxx, b.miny, b.maxy));
+    })?;
     Ok(entries)
 }
 
@@ -490,11 +500,10 @@ pub(crate) fn rebuild_rtree(
 /// Whether the feature table has triggers of the R-tree of the geometry
 /// column, i.e. whether the R-tree is its own (see `SQL_RTREE_TRIGGER_EXISTS`).
 pub(crate) fn has_rtree(conn: &Connection, table: &str, geom_column: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        SQL_RTREE_TRIGGER_EXISTS,
-        [table, &rtree_name(table, geom_column)],
-        |row| row.get(0),
-    )?)
+    // Cached, because every query by bounding box asks this.
+    Ok(conn
+        .prepare_cached(SQL_RTREE_TRIGGER_EXISTS)?
+        .query_row([table, &rtree_name(table, geom_column)], |row| row.get(0))?)
 }
 
 /// Drop the triggers that update the R-tree on every change of the feature
