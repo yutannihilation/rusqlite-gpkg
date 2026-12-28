@@ -69,11 +69,11 @@ pub(crate) fn column_type_to_str(column_type: ColumnType) -> Option<&'static str
 /// Map a declared type to a column type. Any string is a valid type in SQLite,
 /// so a type that GeoPackage does not define is not an error.
 ///
-/// Apart from the types to which GeoPackage gives a meaning of their own, this
-/// follows the rules with which SQLite determines the type affinity. Only the
-/// affinities that tell what the values are get a type of their own: a column
-/// of NUMERIC affinity (e.g. `JSON` or `TIMESTAMP`), or one without a declared
-/// type, commonly holds text as well as numbers.
+/// Apart from the types that are matched by name, this follows the rules with
+/// which SQLite determines the type affinity. An affinity does not always tell
+/// what the values are: a column of NUMERIC affinity (e.g. `JSON` or
+/// `TIMESTAMP`), or one without a declared type, commonly holds text as well as
+/// numbers. Such a column is `ColumnType::Other`.
 ///
 /// cf. <https://www.geopackage.org/spec140/index.html#_sqlite_container> and
 /// <https://www.sqlite.org/datatype3.html#determination_of_column_affinity>
@@ -87,15 +87,22 @@ pub(crate) fn column_type_from_str(column_type_str: &str) -> ColumnType {
     .to_ascii_uppercase();
     let contains_any = |names: &[&str]| names.iter().any(|name| s.contains(name));
 
-    // The order matters: `POINT` contains `INT`, and SQLite applies its rules
-    // in this order.
+    // The order matters: SQLite applies its rules in this order.
     match s.as_str() {
-        "BOOLEAN" => ColumnType::Boolean,
+        "BOOLEAN" | "BOOL" => ColumnType::Boolean,
         "DATE" => ColumnType::Date,
         "DATETIME" => ColumnType::Datetime,
         "GEOMETRY" | "POINT" | "LINESTRING" | "POLYGON" | "MULTIPOINT" | "MULTILINESTRING"
         | "MULTIPOLYGON" | "GEOMETRYCOLLECTION" => ColumnType::Geometry,
-        _ if s.contains("INT") => ColumnType::Integer,
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "INT2" | "INT4"
+        | "INT8" | "INT16" | "INT32" | "INT64" | "BIG INT" | "UNSIGNED BIG INT" => {
+            ColumnType::Integer
+        }
+        // The values can be integers too, which convert to `f64`.
+        "NUMERIC" | "DECIMAL" => ColumnType::Double,
+        // INTEGER affinity, but the name can also be e.g. `INTERVAL`, `POINTZ`,
+        // or `FLOATING POINT`, whose values are not integers.
+        _ if s.contains("INT") => ColumnType::Other,
         _ if contains_any(&["CHAR", "CLOB", "TEXT"]) => ColumnType::Varchar,
         _ if s.contains("BLOB") => ColumnType::Blob,
         _ if contains_any(&["REAL", "FLOA", "DOUB"]) => ColumnType::Double,
@@ -153,8 +160,13 @@ mod tests {
             ("character varying", ColumnType::Varchar),
             ("DOUBLE PRECISION", ColumnType::Double),
             ("LONGBLOB", ColumnType::Blob),
-            ("NUMERIC", ColumnType::Other),
-            ("DECIMAL(10, 2)", ColumnType::Other),
+            ("bool", ColumnType::Boolean),
+            ("NUMERIC", ColumnType::Double),
+            ("DECIMAL(10, 2)", ColumnType::Double),
+            ("INTERVAL", ColumnType::Other),
+            ("POINTZ", ColumnType::Other),
+            ("FLOATING POINT", ColumnType::Other),
+            ("CHARINT", ColumnType::Other),
             ("TIMESTAMP", ColumnType::Other),
             ("JSON", ColumnType::Other),
             ("", ColumnType::Other),

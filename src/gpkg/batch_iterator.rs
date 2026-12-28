@@ -38,15 +38,15 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
             return None;
         }
 
-        let result = self.query.query().and_then(|rows| {
-            rows.mapped(|row| {
+        let result = self.query.query().map_err(Into::into).and_then(|rows| {
+            rows.and_then(|row| {
                 super::layer::row_to_feature(
                     row,
                     &self.property_columns,
                     &self.property_index_by_name,
                 )
             })
-            .collect::<rusqlite::Result<Vec<GpkgFeature>>>()
+            .collect::<Result<Vec<GpkgFeature>>>()
         });
 
         let features = match result {
@@ -54,7 +54,7 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
             Err(e) => {
                 // I don't know in what case some error happens, but I bet it's unrecoverable.
                 self.end_or_invalid_state = true;
-                return Some(Err(e.into()));
+                return Some(Err(e));
             }
         };
 

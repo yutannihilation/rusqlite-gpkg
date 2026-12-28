@@ -228,9 +228,11 @@ impl AttributeArrayBuilder {
             AttributeArrayBuilder::Double(builder) => match value {
                 rusqlite::types::Value::Null => builder.append_null(),
                 rusqlite::types::Value::Real(f) => builder.append_value(f),
+                // NUMERIC and DECIMAL columns store whole numbers as integers.
+                rusqlite::types::Value::Integer(i) => builder.append_value(i as f64),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
-                        expected: "REAL or NULL",
+                        expected: "REAL, INTEGER, or NULL",
                         actual: rusqlite_value_type_name(&other),
                     });
                 }
@@ -246,7 +248,7 @@ impl AttributeArrayBuilder {
                 }
             },
             AttributeArrayBuilder::Other(builder) => {
-                builder.append_option(super::value_to_string(value)?)
+                builder.append_option(super::value_to_string(value))
             }
             AttributeArrayBuilder::Blob(builder) => match value {
                 rusqlite::types::Value::Null => builder.append_null(),
@@ -317,7 +319,7 @@ mod tests {
     use crate::gpkg::Gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType};
-    use arrow_array::{Int64Array, StringArray};
+    use arrow_array::{Float64Array, Int64Array, StringArray};
     use arrow_schema::DataType;
 
     #[test]
@@ -421,8 +423,8 @@ mod tests {
         gpkg.conn.execute_batch(
             "INSERT INTO gpkg_contents (table_name, data_type, identifier)
              VALUES ('attrs', 'attributes', 'attrs');
-             CREATE TABLE attrs (fid INTEGER PRIMARY KEY, extra NUMERIC);
-             INSERT INTO attrs (extra) VALUES (1), (2.5), ('text'), (NULL);",
+             CREATE TABLE attrs (fid INTEGER PRIMARY KEY, extra JSON, size NUMERIC);
+             INSERT INTO attrs (extra, size) VALUES (1, 1), (2.5, 2.5), ('text', NULL), (x'0A', 4);",
         )?;
 
         let mut reader = ArrowGpkgAttributeReader::new(&gpkg, "attrs", 10)?;
@@ -430,7 +432,12 @@ mod tests {
         let extra = batch.column(0).as_any().downcast_ref::<StringArray>();
         assert_eq!(
             extra.unwrap().iter().collect::<Vec<_>>(),
-            [Some("1"), Some("2.5"), Some("text"), None]
+            [Some("1"), Some("2.5"), Some("text"), Some("0A")]
+        );
+        let size = batch.column(1).as_any().downcast_ref::<Float64Array>();
+        assert_eq!(
+            size.unwrap().iter().collect::<Vec<_>>(),
+            [Some(1.0), Some(2.5), None, Some(4.0)]
         );
         Ok(())
     }

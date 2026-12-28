@@ -31,6 +31,8 @@ pub struct GpkgLayer {
     pub srs_id: i32,
     pub property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
+    /// Whether an inserted row gets a primary key by itself.
+    pub(super) is_primary_key_assigned: bool,
     pub(super) insert_sql: String,
     pub(super) update_sql: String,
 }
@@ -76,10 +78,10 @@ impl GpkgLayer {
         let sql: &str = &sql;
         let mut stmt = self.conn.prepare(sql)?;
         let features = stmt
-            .query_map([], |row| {
+            .query_and_then([], |row| {
                 row_to_feature(row, &self.property_columns, &self.property_index_by_name)
             })?
-            .collect::<rusqlite::Result<Vec<GpkgFeature>>>()?;
+            .collect::<Result<Vec<GpkgFeature>>>()?;
 
         Ok(features)
     }
@@ -230,8 +232,7 @@ impl GpkgLayer {
         let mut rows = stmt.query([]).map_err(GpkgError::from)?;
         while let Some(row) = rows.next().map_err(GpkgError::from)? {
             let feature =
-                GpkgFeatureRef::new(row, &self.property_columns, &self.property_index_by_name)
-                    .map_err(GpkgError::from)?;
+                GpkgFeatureRef::new(row, &self.property_columns, &self.property_index_by_name)?;
             f(feature)?;
         }
 
@@ -291,6 +292,10 @@ impl GpkgLayer {
     /// as a NULL geometry, for which [`GpkgFeature::geometry()`] returns
     /// [`GpkgError::NullGeometryValue`].
     ///
+    /// The ID of the feature is assigned by SQLite. If the primary key is not
+    /// declared as `INTEGER PRIMARY KEY`, SQLite doesn't do so, and this returns
+    /// [`GpkgError::PrimaryKeyNotAssigned`].
+    ///
     /// Example:
     /// ```no_run
     /// use geo_types::Point;
@@ -323,6 +328,12 @@ impl GpkgLayer {
         }
 
         let geom = self.geom_from_geometry(geometry.into_option())?;
+        if !self.is_primary_key_assigned {
+            return Err(GpkgError::PrimaryKeyNotAssigned {
+                table_name: self.layer_name.clone(),
+                column: self.primary_key_column.clone(),
+            });
+        }
         let params = params_from_geom_and_properties(geom, properties, None);
         let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
         stmt.execute(params)?;
@@ -546,13 +557,24 @@ impl GpkgLayer {
     }
 }
 
+/// Read the primary key of a row as its ID.
+pub(super) fn read_id(row: &rusqlite::Row<'_>, index: usize) -> Result<i64> {
+    match row.get_ref(index)? {
+        rusqlite::types::ValueRef::Integer(id) => Ok(id),
+        other => Err(GpkgError::NonIntegerPrimaryKey {
+            column: row.as_ref().column_name(index)?.to_string(),
+            actual: other.data_type(),
+        }),
+    }
+}
+
 pub(crate) fn row_to_feature(
     row: &rusqlite::Row<'_>,
     property_columns: &[ColumnSpec],
     property_index_by_name: &Rc<HashMap<String, usize>>,
-) -> std::result::Result<GpkgFeature, rusqlite::Error> {
+) -> Result<GpkgFeature> {
     let geometry = row.get(GEOMETRY_INDEX)?;
-    let id = row.get(PRIMARY_INDEX)?;
+    let id = read_id(row, PRIMARY_INDEX)?;
     let mut properties = Vec::with_capacity(property_columns.len());
     for i in 0..property_columns.len() {
         properties.push(row.get(i + 2)?);

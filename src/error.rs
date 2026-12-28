@@ -92,6 +92,20 @@ pub enum GpkgError {
     MissingPrimaryKeyColumn {
         layer_name: String,
     },
+    /// A row has no usable ID, because its primary key is not an integer (e.g., text or NULL).
+    /// Of the readers of this crate, only the Arrow ones, which don't return the ID, support
+    /// such keys.
+    NonIntegerPrimaryKey {
+        column: String,
+        actual: rusqlite::types::Type,
+    },
+    /// Rows cannot be inserted into the table, because SQLite would not assign a value to its
+    /// primary key. It does so only for a column declared as `INTEGER PRIMARY KEY`; one of
+    /// another type (e.g., `BIGINT`) would be NULL.
+    PrimaryKeyNotAssigned {
+        table_name: String,
+        column: String,
+    },
     /// Layer schema has no geometry column.
     MissingGeometryColumn {
         layer_name: String,
@@ -248,6 +262,14 @@ impl fmt::Display for GpkgError {
             Self::MissingPrimaryKeyColumn { layer_name } => {
                 write!(f, "no primary key column found for layer: {layer_name}")
             }
+            Self::NonIntegerPrimaryKey { column, actual } => write!(
+                f,
+                "primary key '{column}' must be an integer to be used as the ID of a row, but it is {actual}"
+            ),
+            Self::PrimaryKeyNotAssigned { table_name, column } => write!(
+                f,
+                "cannot insert into table '{table_name}', because its primary key '{column}' is not declared as INTEGER PRIMARY KEY, so SQLite does not assign a value to it"
+            ),
             Self::MissingGeometryColumn { layer_name } => {
                 write!(f, "no geometry column found for layer: {layer_name}")
             }

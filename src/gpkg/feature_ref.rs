@@ -1,4 +1,4 @@
-use super::layer::{GEOMETRY_INDEX, PRIMARY_INDEX};
+use super::layer::{GEOMETRY_INDEX, PRIMARY_INDEX, read_id};
 use super::{GpkgFeature, gpkg_geometry_to_wkb};
 use crate::Value;
 use crate::error::{GpkgError, Result};
@@ -42,8 +42,8 @@ impl<'a> GpkgFeatureRef<'a> {
         row: &'a rusqlite::Row<'a>,
         property_columns: &'a [ColumnSpec],
         property_index_by_name: &'a Rc<HashMap<String, usize>>,
-    ) -> rusqlite::Result<Self> {
-        let id = row.get(PRIMARY_INDEX)?;
+    ) -> Result<Self> {
+        let id = read_id(row, PRIMARY_INDEX)?;
         let geometry = match row.get_ref(GEOMETRY_INDEX)? {
             rusqlite::types::ValueRef::Null => None,
             rusqlite::types::ValueRef::Blob(bytes) => Some(bytes),
@@ -53,7 +53,8 @@ impl<'a> GpkgFeatureRef<'a> {
                     GEOMETRY_INDEX,
                     name.to_string(),
                     other.data_type(),
-                ));
+                )
+                .into());
             }
         };
 

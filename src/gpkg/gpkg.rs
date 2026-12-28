@@ -10,12 +10,13 @@ use crate::ogc_sql::{
     SQL_DELETE_GPKGEXT_RELATIONS, SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
     SQL_INSERT_GPKG_CONTENTS_TILES, SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_INSERT_GPKG_TILE_MATRIX,
     SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
-    SQL_LIST_TILE_PYRAMIDS, SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_GEOMETRY_COLUMN_META,
-    SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE, SQL_SELECT_GPKG_TILE_MATRIX,
-    SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_REGISTERED_TABLE, SQL_TABLE_COLUMNS,
-    ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg, is_view,
-    register_tile_extension, rtree_name, sql_create_table, sql_create_tile_pyramid_table,
-    sql_create_tile_pyramid_triggers, sql_drop_table, sql_drop_tile_pyramid_table, table_exists,
+    SQL_LIST_TILE_PYRAMIDS, SQL_PRIMARY_KEY_IS_ASSIGNED, SQL_RTREE_TRIGGER_EXISTS,
+    SQL_SELECT_GEOMETRY_COLUMN_META, SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE,
+    SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_REGISTERED_TABLE,
+    SQL_TABLE_COLUMNS, ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql,
+    initialize_gpkg, is_view, register_tile_extension, rtree_name, sql_create_table,
+    sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers, sql_drop_table,
+    sql_drop_tile_pyramid_table, table_exists,
 };
 use crate::sql_functions::register_spatial_functions;
 use crate::types::{
@@ -322,6 +323,7 @@ impl Gpkg {
             srs_id,
             property_columns: other_columns,
             property_index_by_name,
+            is_primary_key_assigned: self.is_primary_key_assigned(layer_name)?,
             insert_sql,
             update_sql,
         })
@@ -436,6 +438,7 @@ impl Gpkg {
             srs_id,
             property_columns: other_column_specs.to_vec(),
             property_index_by_name,
+            is_primary_key_assigned: true,
             insert_sql,
             update_sql,
         })
@@ -725,6 +728,7 @@ impl Gpkg {
             primary_key_column,
             property_columns: other_columns,
             property_index_by_name,
+            is_primary_key_assigned: self.is_primary_key_assigned(table_name)?,
             insert_sql,
             update_sql,
         })
@@ -800,6 +804,7 @@ impl Gpkg {
             primary_key_column: "fid".to_string(),
             property_columns: column_specs.to_vec(),
             property_index_by_name,
+            is_primary_key_assigned: true,
             insert_sql,
             update_sql,
         })
@@ -1134,6 +1139,14 @@ impl Gpkg {
             .query_row(SQL_SELECT_REGISTERED_TABLE, [table_name], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?)
+    }
+
+    /// Check whether SQLite gives a value to the primary key of an inserted row.
+    fn is_primary_key_assigned(&self, table_name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(SQL_PRIMARY_KEY_IS_ASSIGNED)?
+            .query_row([table_name], |row| row.get(0))?)
     }
 
     /// Resolve column specs for an attribute table (no geometry column expected).
@@ -1834,7 +1847,7 @@ mod tests {
     #[test]
     fn reads_columns_of_types_unknown_to_geopackage() -> Result<(), GpkgError> {
         // Mapped by the type affinity, not mapped, and without a type.
-        const COLUMNS: &str = "a BIGINT, b NUMERIC, c";
+        const COLUMNS: &str = "a BIGINT, b JSON, c";
         const VALUES: &str = "1, 1.5, 'x'";
 
         let gpkg = Gpkg::open_in_memory()?;
@@ -1875,6 +1888,77 @@ mod tests {
         assert_eq!(types, expected_types);
         let rows = table.rows()?;
         assert!(rows[0].properties.iter().eq(expected_values));
+        Ok(())
+    }
+
+    #[test]
+    fn insert_requires_assigned_primary_key() -> Result<(), GpkgError> {
+        for (primary_key, is_assigned) in [
+            ("fid INTEGER PRIMARY KEY", true),
+            ("fid INTEGER NOT NULL, PRIMARY KEY (fid)", true),
+            ("fid BIGINT DEFAULT 7 PRIMARY KEY", true),
+            ("fid BIGINT PRIMARY KEY", false),
+            ("fid INT PRIMARY KEY", false),
+            ("fid INTEGER PRIMARY KEY DESC", false),
+        ] {
+            let gpkg = Gpkg::open_in_memory()?;
+            register_without_tables(&gpkg)?;
+            // The key comes last, because it can be a table constraint.
+            gpkg.conn.execute_batch(&format!(
+                "CREATE TABLE pts (geom POINT, {primary_key});
+                 CREATE TABLE attrs (name TEXT, {primary_key});"
+            ))?;
+            let layer = gpkg.get_layer("pts")?;
+            let table = gpkg.get_attribute_table("attrs")?;
+
+            let results = [
+                layer.insert(Point::new(1.0, 2.0), params![]),
+                table.insert(params!["a"]),
+            ];
+            for result in results {
+                if is_assigned {
+                    result?;
+                } else {
+                    let err = result.expect_err(primary_key);
+                    assert!(
+                        matches!(&err, GpkgError::PrimaryKeyNotAssigned { column, .. } if column == "fid"),
+                        "{err:?}"
+                    );
+                }
+            }
+            // Whether or not the row was inserted, the table is still readable.
+            assert_eq!(layer.features()?.len(), usize::from(is_assigned));
+            assert_eq!(table.rows()?.len(), usize::from(is_assigned));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_integer_primary_key_is_reported() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        register_without_tables(&gpkg)?;
+        gpkg.conn.execute_batch(
+            "CREATE TABLE pts (code VARCHAR(36) PRIMARY KEY, geom POINT);
+             CREATE TABLE attrs (code VARCHAR(36) PRIMARY KEY, name TEXT);
+             INSERT INTO pts VALUES ('abc', NULL);
+             INSERT INTO attrs VALUES ('abc', 'a');",
+        )?;
+
+        let layer = gpkg.get_layer("pts")?;
+        for err in [
+            layer.features().err(),
+            layer
+                .features_batch(1)?
+                .next()
+                .and_then(|batch| batch.err()),
+            layer.for_each_feature(|_| Ok(())).err(),
+            gpkg.get_attribute_table("attrs")?.rows().err(),
+        ] {
+            assert!(
+                matches!(&err, Some(GpkgError::NonIntegerPrimaryKey { column, .. }) if column == "code"),
+                "{err:?}"
+            );
+        }
         Ok(())
     }
 

@@ -256,9 +256,11 @@ impl GpkgArrayBuilder {
             GpkgArrayBuilder::Double(builder) => match value {
                 rusqlite::types::Value::Null => builder.append_null(),
                 rusqlite::types::Value::Real(f) => builder.append_value(f),
+                // NUMERIC and DECIMAL columns store whole numbers as integers.
+                rusqlite::types::Value::Integer(i) => builder.append_value(i as f64),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
-                        expected: "REAL or NULL",
+                        expected: "REAL, INTEGER, or NULL",
                         actual: rusqlite_value_type_name(&other),
                     });
                 }
@@ -284,7 +286,7 @@ impl GpkgArrayBuilder {
                 }
             },
             GpkgArrayBuilder::Other(builder) => {
-                builder.append_option(super::value_to_string(value)?)
+                builder.append_option(super::value_to_string(value))
             }
             GpkgArrayBuilder::Geometry(builder) => match value {
                 rusqlite::types::Value::Null => builder
@@ -689,26 +691,58 @@ mod tests {
              INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);
              CREATE TABLE pts (fid INTEGER PRIMARY KEY, geom POINT, extra, size BIGINT);
              INSERT INTO pts (extra, size)
-             VALUES (1, 10), (2.0, 20), ('text', 30), (NULL, 40);",
+             VALUES (1, 10), (2.0, 20), ('text', 30), (NULL, 40), (x'00AF', 50);",
         )?;
 
         let batch = ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap()?;
         let extra = batch.column(0).as_any().downcast_ref::<StringArray>();
         assert_eq!(
             extra.unwrap().iter().collect::<Vec<_>>(),
-            [Some("1"), Some("2.0"), Some("text"), None]
+            [Some("1"), Some("2.0"), Some("text"), None, Some("00AF")]
         );
         let size = batch.column(1).as_any().downcast_ref::<Int64Array>();
-        assert_eq!(size.unwrap().values(), &[10, 20, 30, 40]);
+        assert_eq!(size.unwrap().values(), &[10, 20, 30, 40, 50]);
 
-        // A BLOB has no string representation.
-        gpkg.conn
-            .execute("INSERT INTO pts (extra) VALUES (x'00')", [])?;
+        Ok(())
+    }
+
+    #[test]
+    fn copies_columns_of_types_unknown_to_geopackage() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);
+             CREATE TABLE pts (fid INTEGER PRIMARY KEY, geom POINT,
+                               price DECIMAL(10, 2), flag BOOL, span INTERVAL);
+             INSERT INTO pts (price, flag, span) VALUES (9, 1, '1 day'), (10.5, 0, 2);",
+        )?;
+
+        let batch = ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap()?;
+        crate::ArrowGpkgWriter::new(&gpkg, "copy")?.write(&batch)?;
+
+        let copy = gpkg.get_layer("copy")?;
+        let types: Vec<_> = copy
+            .property_columns
+            .iter()
+            .map(|c| c.column_type)
+            .collect();
+        assert_eq!(
+            types,
+            [ColumnType::Double, ColumnType::Boolean, ColumnType::Varchar]
+        );
+        let features = copy.features()?;
         assert!(
-            ArrowGpkgReader::new(&gpkg, "pts", 10)?
-                .next()
-                .unwrap()
-                .is_err()
+            features[0]
+                .properties()
+                .iter()
+                .eq(params![9.0, true, "1 day"])
+        );
+        assert!(
+            features[1]
+                .properties()
+                .iter()
+                .eq(params![10.5, false, "2"])
         );
         Ok(())
     }

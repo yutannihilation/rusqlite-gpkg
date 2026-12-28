@@ -12,6 +12,11 @@ pub enum ColumnType {
     /// UTF-8 text column.
     Varchar,
     /// Floating point column (SQLite REAL).
+    ///
+    /// A column declared as `NUMERIC` or `DECIMAL`, which files written by other
+    /// tools have, is of this type as well. SQLite stores the whole numbers of
+    /// such a column as integers, so they are returned as
+    /// [`Value::Integer`](crate::Value::Integer), which also converts to `f64`.
     Double,
     /// Integer column (SQLite INTEGER).
     Integer,
@@ -24,12 +29,12 @@ pub enum ColumnType {
     /// ISO 8601 date-time stored as TEXT (`YYYY-MM-DDTHH:MM:SS.SSSZ`).
     Datetime,
     /// Column whose declared type does not tell what the values are, such as
-    /// `NUMERIC`, `TIMESTAMP`, `JSON`, or no type at all.
+    /// `TIMESTAMP`, `JSON`, or no type at all.
     ///
     /// These are not GeoPackage types, but files written by other tools have
     /// them. Each value is returned as it is stored, so the rows of one column
     /// can have different variants of [`Value`](crate::Value). The Arrow
-    /// readers return the values as strings, and fail on a BLOB.
+    /// readers return the values as strings, and BLOBs in hexadecimal.
     ///
     /// This is only for reading: a table cannot be created with such a column.
     Other,
