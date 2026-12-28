@@ -167,7 +167,7 @@ fn write_all(
                 .column(ColumnSpec::new(COLUMNS[1], ColumnType::Double))
                 .column(ColumnSpec::new(COLUMNS[2], ColumnType::Text(None)))
                 .geometry(
-                    GeometrySpec::new(geometry_type, SRS_ID as i32).column_name(GEOMETRY_COLUMN),
+                    GeometrySpec::new(geometry_type, SRS_ID).column_name(GEOMETRY_COLUMN),
                 ),
         )
         .expect("create_layer");

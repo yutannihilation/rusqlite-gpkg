@@ -353,7 +353,7 @@ impl Gpkg {
         geometry_column: &str,
         geometry_type: impl Into<GeometryTypeSpec>,
         geometry_dimension: DimensionSpec,
-        srs_id: u32,
+        srs_id: i32,
         other_column_specs: &[ColumnSpec],
     ) -> Result<GpkgLayer> {
         if self.read_only {
@@ -909,9 +909,7 @@ impl Gpkg {
     ///
     /// The `srs_id` must exist in `gpkg_spatial_ref_sys` (see
     /// [`Gpkg::register_srs`]). Otherwise this returns
-    /// [`GpkgError::MissingSpatialRefSysId`], or, because that error cannot
-    /// hold a negative number, [`GpkgError::InvalidTileMatrixSet`] for a
-    /// negative `srs_id`.
+    /// [`GpkgError::MissingSpatialRefSysId`].
     ///
     /// The extent in `gpkg_contents` is set to the bounding box of the tile
     /// matrix set. Use [`GpkgTilePyramid::set_extent`] to narrow it.
@@ -954,14 +952,7 @@ impl Gpkg {
             |row| row.get(0),
         )?;
         if srs_exists == 0 {
-            // `MissingSpatialRefSysId` holds a `u32`, as feature layers use,
-            // so it cannot report a negative `srs_id`.
-            return Err(match u32::try_from(srs_id) {
-                Ok(srs_id) => GpkgError::MissingSpatialRefSysId { srs_id },
-                Err(_) => GpkgError::InvalidTileMatrixSet {
-                    reason: format!("srs_id {srs_id} does not exist in gpkg_spatial_ref_sys"),
-                },
-            });
+            return Err(GpkgError::MissingSpatialRefSysId { srs_id });
         }
 
         let &TileMatrixSet {
@@ -1167,7 +1158,7 @@ impl Gpkg {
         geometry_column: &str,
         geometry_type: GeometryTypeSpec,
         geometry_dimension: DimensionSpec,
-        srs_id: u32,
+        srs_id: i32,
     ) -> Result<GpkgLayerMetadata> {
         let mut stmt = self.conn.prepare_cached(SQL_TABLE_COLUMNS)?;
 
@@ -1235,7 +1226,7 @@ impl Gpkg {
     pub(crate) fn get_geometry_column_and_srs_id(
         &self,
         layer_name: &str,
-    ) -> Result<(String, GeometryTypeSpec, DimensionSpec, u32)> {
+    ) -> Result<(String, GeometryTypeSpec, DimensionSpec, i32)> {
         let mut stmt = self.conn.prepare(SQL_SELECT_GEOMETRY_COLUMN_META)?;
 
         let (geometry_column, geometry_type_str, z, m, srs_id) =
@@ -1245,7 +1236,7 @@ impl Gpkg {
                     row.get::<_, String>(1)?,
                     row.get::<_, i8>(2)?,
                     row.get::<_, i8>(3)?,
-                    row.get::<_, u32>(4)?,
+                    row.get::<_, i32>(4)?,
                 ))
             })?;
 
@@ -1299,6 +1290,56 @@ mod tests {
             err,
             GpkgError::MissingSpatialRefSysId { srs_id: 9999 }
         ));
+    }
+
+    #[test]
+    fn layer_with_negative_srs_id() -> crate::Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let created = gpkg.create_layer(
+            "plan",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            -1,
+            &[],
+        )?;
+        assert_eq!(created.srs_id, -1);
+        created.insert(Point::new(1.0, 2.0), params![])?;
+
+        let layer = gpkg.get_layer("plan")?;
+        assert_eq!(layer.srs_id, -1);
+        assert_eq!(layer.features()?.len(), 1);
+
+        // The geometry header has the same srs_id, as a little-endian int32.
+        let blob: Vec<u8> = gpkg
+            .conn
+            .query_row("SELECT geom FROM plan", [], |row| row.get(0))?;
+        assert_eq!(blob[4..8], (-1i32).to_le_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_negative_srs_id_is_reported() -> crate::Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "layer",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            -2,
+            &[],
+        );
+        assert!(matches!(
+            layer,
+            Err(GpkgError::MissingSpatialRefSysId { srs_id: -2 })
+        ));
+
+        let tile_matrix_set = TileMatrixSet::for_raster(-2, [0.0, 0.0, 1.0, 1.0], (256, 256), 256)?;
+        assert!(matches!(
+            gpkg.create_tile_pyramid("tiles", &tile_matrix_set),
+            Err(GpkgError::MissingSpatialRefSysId { srs_id: -2 })
+        ));
+        Ok(())
     }
 
     #[test]

@@ -70,7 +70,7 @@ use std::sync::Arc;
 /// - Without a WKT, it is an authority code (e.g., `ESRI:54009`), or no CRS at all if there is
 ///   no organization, as in the undefined SRSs (0 and -1).
 /// - If `srs_id` is not registered, it is passed as an opaque SRID.
-fn crs_from_srs_id(gpkg: &Gpkg, srs_id: u32) -> crate::Result<Crs> {
+fn crs_from_srs_id(gpkg: &Gpkg, srs_id: i32) -> crate::Result<Crs> {
     let row = gpkg
         .conn
         .query_row(SQL_SELECT_GPKG_SPATIAL_REF_SYS, [srs_id], |row| {
@@ -103,7 +103,7 @@ fn crs_from_srs_id(gpkg: &Gpkg, srs_id: u32) -> crate::Result<Crs> {
     Ok(Crs::from_authority_code(format!("{organization}:{code}")))
 }
 
-pub(crate) fn wkb_type_from_srs_id(gpkg: &Gpkg, srs_id: u32) -> crate::Result<WkbType> {
+pub(crate) fn wkb_type_from_srs_id(gpkg: &Gpkg, srs_id: i32) -> crate::Result<WkbType> {
     let metadata = Metadata::new(crs_from_srs_id(gpkg, srs_id)?, None);
     Ok(WkbType::new(Arc::new(metadata)))
 }
@@ -141,7 +141,7 @@ pub(crate) fn wkb_geometry_builder(epsg_code: u32, capacity: usize) -> WkbBuilde
 mod tests {
     use crate::params;
     use crate::types::DimensionSpec;
-    use crate::{ArrowGpkgReader, ArrowGpkgWriter, Gpkg, Result};
+    use crate::{ArrowGpkgReader, ArrowGpkgWriter, Gpkg, GpkgError, Result};
     use arrow_array::RecordBatchReader;
     use geo_types::Point;
     use geoarrow_schema::{Crs, CrsType, Metadata};
@@ -151,7 +151,7 @@ mod tests {
 
     /// Create a layer with the SRS, and return the CRS that the reader reports. The CRS in the
     /// schema of the reader and in that of the record batches must be the same.
-    fn read_crs(gpkg: &Gpkg, srs_id: u32) -> Result<Crs> {
+    fn read_crs(gpkg: &Gpkg, srs_id: i32) -> Result<Crs> {
         let layer = gpkg.create_layer(
             "points",
             "geom",
@@ -225,6 +225,13 @@ mod tests {
     }
 
     #[test]
+    fn undefined_cartesian_srs_has_no_crs() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        assert_eq!(read_crs(&gpkg, -1)?, Crs::default());
+        Ok(())
+    }
+
+    #[test]
     fn unregistered_srs_id_is_an_opaque_srid() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         read_crs(&gpkg, 4326)?;
@@ -235,6 +242,32 @@ mod tests {
         let schema = ArrowGpkgReader::new(&gpkg, "points", 10)?.schema();
         let metadata = Metadata::try_from(schema.field(0))?;
         assert_eq!(metadata.crs(), &Crs::from_srid("4326".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn negative_srid_is_not_registered_as_an_epsg_code() -> Result<()> {
+        let source = Gpkg::open_in_memory()?;
+        read_crs(&source, -1)?;
+        source.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; DELETE FROM gpkg_spatial_ref_sys WHERE srs_id = -1;",
+        )?;
+        let mut reader = ArrowGpkgReader::new(&source, "points", 10)?;
+        let batch = reader.next().expect("one batch")?;
+
+        // -1 is not registered
+        let err = ArrowGpkgWriter::new(&source, "copy")?
+            .write(&batch)
+            .expect_err("unregistered srs_id");
+        assert!(matches!(
+            err,
+            GpkgError::MissingSpatialRefSysId { srs_id: -1 }
+        ));
+
+        // -1 is registered
+        let target = Gpkg::open_in_memory()?;
+        ArrowGpkgWriter::new(&target, "copy")?.write(&batch)?;
+        assert_eq!(target.get_layer("copy")?.srs_id, -1);
         Ok(())
     }
 }

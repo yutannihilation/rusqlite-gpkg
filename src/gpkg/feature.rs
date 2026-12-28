@@ -195,7 +195,7 @@ fn gpkg_geometry_envelope(b: &[u8]) -> Result<Option<Bounds>> {
 }
 
 /// Encode a geometry as a GeoPackage geometry.
-pub(crate) fn geometry_to_gpkg_geometry<G>(geometry: &G, srs_id: u32) -> Result<Vec<u8>>
+pub(crate) fn geometry_to_gpkg_geometry<G>(geometry: &G, srs_id: i32) -> Result<Vec<u8>>
 where
     G: GeometryTrait<T = f64>,
 {
@@ -217,7 +217,7 @@ where
 
 /// Wrap WKB as a GeoPackage geometry without encoding it again.
 #[cfg(any(feature = "arrow", test))]
-pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: u32) -> Result<Vec<u8>> {
+pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: i32) -> Result<Vec<u8>> {
     let mut geom = gpkg_geometry_header(&wkb, srs_id, wkb.buf().len());
     geom.extend_from_slice(wkb.buf());
     Ok(geom)
@@ -229,7 +229,7 @@ pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: u32) -> Result<Vec<
 /// the coordinates. The exceptions are points, whose bounds are cheap to compute, and
 /// geometries without valid bounds.
 // cf. https://www.geopackage.org/spec140/index.html#gpb_format
-fn gpkg_geometry_header<G>(geometry: &G, srs_id: u32, wkb_size: usize) -> Vec<u8>
+fn gpkg_geometry_header<G>(geometry: &G, srs_id: i32, wkb_size: usize) -> Vec<u8>
 where
     G: GeometryTrait<T = f64>,
 {
@@ -305,7 +305,7 @@ mod tests {
             wkb::writer::write_geometry(&mut wkb, &geometry, &Default::default())?;
 
             let mut expected = vec![0x47, 0x50, 0x00, 0b0000_0011];
-            expected.extend_from_slice(&4326u32.to_le_bytes());
+            expected.extend_from_slice(&4326i32.to_le_bytes());
             for value in [1.0f64, 3.0, -1.0, 5.0] {
                 expected.extend_from_slice(&value.to_le_bytes());
             }
