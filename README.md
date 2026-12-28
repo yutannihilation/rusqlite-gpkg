@@ -205,6 +205,15 @@ layer.insert(
 )?;
 ```
 
+`u64` and `usize` need an explicit conversion, because SQLite stores integers as
+`i64`. `Value::try_from()` returns `GpkgError::ValueOutOfRange` for a value above
+`i64::MAX`:
+
+```rs
+let count = 7_u64;
+layer.insert(Point::new(0.0, 0.0), params![1.0_f64, Value::try_from(count)?])?;
+```
+
 The geometry can be an `Option` as well. `None` is written as a NULL geometry.
 Again, `None` alone needs a type annotation:
 

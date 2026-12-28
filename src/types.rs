@@ -609,7 +609,8 @@ fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
 /// `Option<Value>`, and callers convert using `try_into()` or pattern matching.
 ///
 /// Common conversions:
-/// - Integers: `i64`, `i32`, `u64`, etc.
+/// - Integers: `i64`, `i32`, `u64`, etc. (`u64` and `usize` convert into `Value` with
+///   `Value::try_from()`, because they can be above `i64::MAX`, the largest integer in SQLite)
 /// - Floats: `f64`, `f32`
 /// - Text: `String`, `&str`
 /// - Geometry: `wkb::reader::Wkb<'_>` from `Value::Geometry` or `Value::Blob`
@@ -676,7 +677,29 @@ macro_rules! impl_from_uint {
 }
 
 impl_from_int!(i8, i16, i32, i64, isize);
-impl_from_uint!(u8, u16, u32, u64, usize);
+impl_from_uint!(u8, u16, u32);
+
+// SQLite stores integers as `i64`, so these can be out of range.
+macro_rules! impl_try_from_uint {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            /// This fails with [`GpkgError::ValueOutOfRange`] on a value above `i64::MAX`,
+            /// because SQLite cannot store it as an integer.
+            impl TryFrom<$t> for Value {
+                type Error = GpkgError;
+
+                #[inline]
+                fn try_from(value: $t) -> Result<Self, Self::Error> {
+                    i64::try_from(value)
+                        .map(Value::Integer)
+                        .map_err(|_| out_of_range("i64"))
+                }
+            }
+        )+
+    };
+}
+
+impl_try_from_uint!(u64, usize);
 
 impl From<f32> for Value {
     #[inline]
@@ -1033,6 +1056,28 @@ mod tests {
         let value = Value::Integer(42);
         let parsed: Option<i64> = (&value).try_into()?;
         assert_eq!(parsed, Some(42));
+        Ok(())
+    }
+
+    #[test]
+    fn u64_and_usize_above_i64_max_are_out_of_range() -> Result<(), GpkgError> {
+        let max = i64::MAX as u64;
+        assert_eq!(Value::try_from(max)?, Value::Integer(i64::MAX));
+        assert_eq!(Value::try_from(7_usize)?, Value::Integer(7));
+
+        let is_out_of_range = |result: Result<Value, GpkgError>| {
+            matches!(result, Err(GpkgError::ValueOutOfRange { target: "i64" }))
+        };
+        assert!(is_out_of_range(Value::try_from(max + 1)));
+        assert!(is_out_of_range(Value::try_from(u64::MAX)));
+        #[cfg(target_pointer_width = "64")]
+        assert!(is_out_of_range(Value::try_from(usize::MAX)));
+
+        let params: &[Value] = crate::params![
+            Value::try_from(7_u64)?,
+            Some(8_u64).map(Value::try_from).transpose()?,
+        ];
+        assert_eq!(params, [Value::Integer(7), Value::Integer(8)]);
         Ok(())
     }
 

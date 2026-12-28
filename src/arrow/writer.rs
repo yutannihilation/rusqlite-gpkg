@@ -423,7 +423,9 @@ fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusql
         return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
     }
     if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt64Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
+        return i64::try_from(a.value(row_idx))
+            .map(rusqlite::types::Value::Integer)
+            .map_err(|_| GpkgError::ValueOutOfRange { target: "i64" });
     }
     if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float32Array>() {
         return Ok(rusqlite::types::Value::Real(a.value(row_idx) as f64));
@@ -473,11 +475,12 @@ mod tests {
     use super::{ArrowGpkgWriter, srs_id_from_crs};
     use crate::GpkgError;
     use crate::Result;
+    use crate::Value;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
     use geoarrow_schema::Crs;
 
-    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array};
     use arrow_schema::{Field, Schema};
     use geoarrow_array::GeoArrowArray;
     use std::str::FromStr;
@@ -623,6 +626,38 @@ mod tests {
         let features = layer.features()?;
         assert_eq!(features.len(), 3);
 
+        Ok(())
+    }
+
+    #[test]
+    fn write_uint64_rejects_values_above_i64_max() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let schema = Arc::new(Schema::new(vec![
+            Arc::new(wkb_field_4326()),
+            Arc::new(Field::new("value", arrow_schema::DataType::UInt64, true)),
+        ]));
+        let make_batch = |value: u64| {
+            let values = Arc::new(UInt64Array::from(vec![value]));
+            RecordBatch::try_new(schema.clone(), vec![make_wkb_array(&[(1.0, 2.0)]), values])
+                .expect("valid batch")
+        };
+
+        let max = i64::MAX as u64;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_batch(max))?;
+        for value in [max + 1, u64::MAX] {
+            assert!(matches!(
+                writer.write(&make_batch(value)),
+                Err(GpkgError::ValueOutOfRange { target: "i64" })
+            ));
+        }
+
+        let features = gpkg.get_layer("points")?.features()?;
+        assert_eq!(features.len(), 1);
+        assert_eq!(
+            features[0].property("value"),
+            Some(Value::Integer(i64::MAX))
+        );
         Ok(())
     }
 
