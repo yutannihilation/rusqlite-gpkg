@@ -31,6 +31,7 @@
 - `cargo build`: compile the library and binaries.
 - `cargo check`: type-check quickly without producing artifacts.
 - `cargo test`: run unit tests (currently minimal; add as features grow).
+- `wasm-pack test --node -- --lib`: run the tests of `src/vfs.rs`, which is compiled only for `wasm32-unknown-unknown`. They use `#[wasm_bindgen_test]` instead of `#[test]`.
 - `cargo run --bin read_gpkg`: run the sample reader against `src/test/test_generated.gpkg`.
 
 ## Coding Style & Naming Conventions

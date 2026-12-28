@@ -3,6 +3,8 @@ name = "rusqlite-gpkg"
 description = "GeoPackage reader/writer built on top of rusqlite"
 version = "0.0.8"
 edition = "2024"
+# The minimum of rusqlite. The arrow feature needs Rust 1.95, the minimum of geoarrow-array.
+rust-version = "1.89"
 authors = ["Hiroaki Yutani"]
 license = "MIT"
 repository = "https://github.com/yutannihilation/rusqlite-gpkg/"
@@ -49,6 +51,10 @@ required-features = ["wkt"]
 [dev-dependencies]
 geo-types = "0.7"
 wkt = "0.15"
+
+# To run the tests of src/vfs.rs
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "0.3"
 
 [package.metadata.docs.rs]
 features = ["arrow", "image"]

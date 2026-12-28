@@ -502,6 +502,7 @@ impl SQLiteVfs<HybridIoMethods> for HybridVfsImpl {
 mod tests {
     use super::*;
     use std::io::{self, Cursor, Seek, Write};
+    use wasm_bindgen_test::wasm_bindgen_test;
 
     /// Test sink that delegates `Write + Seek` to a shared `Cursor<Vec<u8>>`,
     /// so the test can keep a clone to inspect the resulting bytes after the
@@ -523,14 +524,14 @@ mod tests {
         }
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn identifies_main_sqlite_file_by_suffix() {
         assert!(is_main_sqlite_file("data.sqlite"));
         assert!(!is_main_sqlite_file("data.sqlite-wal"));
         assert!(is_main_sqlite_file("data.gpkg"));
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn mem_file_read_pads_with_zero_when_beyond_end() {
         let mut file = MemFile::default();
         file.write(&[1, 2, 3], 0).expect("write should succeed");
@@ -542,7 +543,7 @@ mod tests {
         assert_eq!(buf, [2, 3, 0, 0, 0]);
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn mem_file_supports_offset_write_and_truncate() {
         let mut file = MemFile::default();
         file.write(&[10, 20], 2).expect("write should succeed");
@@ -557,7 +558,7 @@ mod tests {
         assert_eq!(file.size().expect("size should succeed"), 3);
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn handle_clear_files_drops_entries_visible_to_state() {
         let writer: SharedWriter = Rc::new(RefCell::new(WriterState::new(Box::new(Cursor::new(
             Vec::<u8>::new(),
@@ -585,7 +586,7 @@ mod tests {
         assert!(state.files.borrow().is_empty());
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn main_file_writes_forward_to_writer_at_offset() {
         let cursor = Rc::new(RefCell::new(Cursor::new(Vec::<u8>::new())));
         let writer: SharedWriter = Rc::new(RefCell::new(WriterState::new(Box::new(SharedCursor(
@@ -627,7 +628,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn main_file_skips_seek_for_sequential_writes() {
         let seek_count = Rc::new(RefCell::new(0_usize));
         let writer: SharedWriter =

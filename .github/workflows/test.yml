@@ -24,6 +24,9 @@ jobs:
       - name: Test arrow features
         run: cargo test --features arrow
 
+      - name: Test all features
+        run: cargo test --all-features
+
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
@@ -44,5 +47,48 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
 
-      - run: cargo check --target wasm32-unknown-unknown
+      - uses: ./.github/actions/install-wasm-pack
+
+      # src/vfs.rs is compiled only for this target
+      - name: Run clippy
+        run: cargo clippy --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      - name: Test the VFS
+        run: wasm-pack test --node -- --lib
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: ./.github/actions/install-wasm-pack
+
+      # The same command as in pages-demo.yml
+      - name: Build the web demo
+        run: wasm-pack build web/wasm --release --target web --out-dir ../pkg --out-name rusqlite_gpkg_web
+
+  # Check `rust-version` in Cargo.toml, and the higher version that arrow needs
+  msrv:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - toolchain: "1.89"
+            features: image,wkt
+          - toolchain: "1.95"
+            features: arrow,image,wkt
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+
+      - run: cargo check --features ${{ matrix.features }}
