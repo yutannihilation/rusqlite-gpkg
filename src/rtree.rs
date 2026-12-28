@@ -326,7 +326,8 @@ fn encode_node(blob: &mut [u8], depth: u16, cells: impl ExactSizeIterator<Item =
     blob.fill(0);
     blob[0..2].copy_from_slice(&depth.to_be_bytes());
     blob[2..4].copy_from_slice(&(cells.len() as u16).to_be_bytes());
-    for (cell, bytes) in cells.zip(blob[NODE_HEADER_SIZE..].chunks_exact_mut(CELL_SIZE)) {
+    let (cell_slots, _) = blob[NODE_HEADER_SIZE..].as_chunks_mut::<CELL_SIZE>();
+    for (cell, bytes) in cells.zip(cell_slots) {
         bytes[0..8].copy_from_slice(&cell.id.to_be_bytes());
         bytes[8..12].copy_from_slice(&cell.minx.to_be_bytes());
         bytes[12..16].copy_from_slice(&cell.maxx.to_be_bytes());

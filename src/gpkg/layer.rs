@@ -704,7 +704,7 @@ pub(super) mod tests {
                 property: "active".to_string(),
             })?
             .try_into()?;
-        assert_eq!(active, true);
+        assert!(active);
 
         let note = feature
             .property("note")
@@ -836,6 +836,8 @@ pub(super) mod tests {
         // The spatial index follows the updates from and to NULL.
         layer.update(Some(b), params![], 1)?;
         layer.update(None::<Point>, params![], 2)?;
+        // A reference to a geometry is accepted as well.
+        #[allow(clippy::needless_borrows_for_generic_args)]
         layer.update(&a, params![], 3)?;
         assert_eq!(blobs()?, [blob(b)?, None, blob(a)?]);
         let indexed = [(1, 3.0, 3.0, 4.0, 4.0), (3, 1.0, 1.0, 2.0, 2.0)];

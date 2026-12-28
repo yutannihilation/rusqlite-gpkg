@@ -319,11 +319,10 @@ struct GpkgRecordBatchBuilder {
 
 impl GpkgRecordBatchBuilder {
     pub(crate) fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
-        let n = self.builders.len();
-        for i in 0..n {
+        for (i, builder) in self.builders.iter_mut().enumerate() {
             let column_index = i + 2;
             match row.get::<usize, rusqlite::types::Value>(column_index) {
-                Ok(v) => self.builders[i].push(v)?,
+                Ok(v) => builder.push(v)?,
                 Err(e) => return Err(GpkgError::Sql(e)),
             }
         }
@@ -495,8 +494,8 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("int array");
 
-        assert_eq!(active.value(0), true);
-        assert_eq!(active.value(1), false);
+        assert!(active.value(0));
+        assert!(!active.value(1));
         assert_eq!(name.value(0), "alpha");
         assert_eq!(name.value(1), "beta");
         assert_eq!(score.value(0), 1.25);

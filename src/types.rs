@@ -1260,9 +1260,10 @@ mod tests {
         #[cfg(target_pointer_width = "64")]
         assert!(is_out_of_range(Value::try_from(usize::MAX)));
 
+        let optional: Option<u64> = Some(8);
         let params: &[Value] = crate::params![
             Value::try_from(7_u64)?,
-            Some(8_u64).map(Value::try_from).transpose()?,
+            optional.map(Value::try_from).transpose()?,
         ];
         assert_eq!(params, [Value::Integer(7), Value::Integer(8)]);
         Ok(())
