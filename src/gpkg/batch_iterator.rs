@@ -1,7 +1,7 @@
 use super::paged_query::PagedQuery;
+use crate::Result;
 use crate::gpkg::GpkgFeature;
 use crate::types::ColumnSpec;
-use crate::{GpkgLayer, Result};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -16,18 +16,6 @@ pub struct GpkgFeatureBatchIterator<'a> {
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
     pub(super) batch_size: u32,
     pub(super) end_or_invalid_state: bool,
-}
-
-impl<'a> GpkgFeatureBatchIterator<'a> {
-    pub(crate) fn new(query: PagedQuery<'a>, layer: &GpkgLayer, batch_size: u32) -> Self {
-        Self {
-            query,
-            batch_size,
-            property_columns: layer.property_columns.clone(),
-            property_index_by_name: layer.property_index_by_name.clone(),
-            end_or_invalid_state: false,
-        }
-    }
 }
 
 impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {

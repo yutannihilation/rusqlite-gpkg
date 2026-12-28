@@ -217,6 +217,27 @@ if let Some([min_x, min_y, max_x, max_y]) = layer.extent()? {
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+If you need only some of the properties, select them with `select_columns`. It
+returns a `GpkgLayerReader`, which has the same methods for reading features as
+the layer. The other columns are not read from the database, which makes a
+difference for a layer with many columns or long values. The geometry is always
+read, so `&[]` reads the geometry alone.
+
+```rs
+use rusqlite_gpkg::Gpkg;
+
+let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+let layer = gpkg.get_layer("points")?;
+for feature in layer.select_columns(&["name"])?.features()? {
+    let _geom = feature.geometry()?;
+    let _name = feature.property("name");
+}
+# Ok::<(), rusqlite_gpkg::GpkgError>(())
+```
+
+`ArrowGpkgReader::new_with_columns()` and
+`ArrowGpkgAttributeReader::new_with_columns()` do the same for Arrow.
+
 You might notice the `params!` macro in the example above. It is useful when
 you want to pass a fixed list of values.
 

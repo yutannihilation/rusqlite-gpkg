@@ -6,9 +6,10 @@ use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
 use geoarrow_schema::WkbType;
 
 use crate::{
-    ColumnSpec, Gpkg, GpkgError, GpkgLayer,
+    ColumnSpec, Gpkg, GpkgError,
     gpkg::{PagedQuery, gpkg_geometry_to_wkb_bytes},
     ogc_sql::sql_select_features,
+    types::select_columns,
 };
 
 /// Iterator that yields Arrow `RecordBatch`es of features from a GeoPackage layer.
@@ -38,46 +39,72 @@ impl<'a> ArrowGpkgReader<'a> {
     ///   connection, so the `Gpkg` must live outside this struct to define the
     ///   statement's lifetime.
     pub fn new(gpkg: &'a Gpkg, layer_name: &str, batch_size: u32) -> crate::error::Result<Self> {
+        Self::open(gpkg, layer_name, None, batch_size)
+    }
+
+    /// Create a new Arrow reader for a layer that reads only the given
+    /// property columns.
+    ///
+    /// The schema has these columns in the given order, followed by the
+    /// geometry column. The other columns are not read from the database. This
+    /// returns [`GpkgError::MissingProperty`] if there is no property column of
+    /// a given name.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::{ArrowGpkgReader, Gpkg};
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// for batch in ArrowGpkgReader::new_with_columns(&gpkg, "points", &["name"], 1024)? {
+    ///     println!("rows = {}", batch?.num_rows());
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new_with_columns(
+        gpkg: &'a Gpkg,
+        layer_name: &str,
+        columns: &[&str],
+        batch_size: u32,
+    ) -> crate::error::Result<Self> {
+        Self::open(gpkg, layer_name, Some(columns), batch_size)
+    }
+
+    /// `columns` is `None` to read all the property columns.
+    fn open(
+        gpkg: &'a Gpkg,
+        layer_name: &str,
+        columns: Option<&[&str]>,
+        batch_size: u32,
+    ) -> crate::error::Result<Self> {
         if batch_size == 0 {
             return Err(GpkgError::InvalidBatchSize);
         }
         let layer = gpkg.get_layer(layer_name)?;
+        let property_columns = match columns {
+            Some(columns) => select_columns(layer.property_columns(), columns)?,
+            None => layer.property_columns().to_vec(),
+        };
         let query = PagedQuery::new(&gpkg.conn, batch_size, |range| {
             sql_select_features(
                 layer.layer_name(),
                 layer.geometry_column(),
                 layer.primary_key_column(),
-                layer
-                    .property_columns()
-                    .iter()
-                    .map(|spec| spec.name.as_str()),
+                property_columns.iter().map(|spec| spec.name.as_str()),
                 range,
             )
         })?;
         let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id())?;
-        Ok(Self::new_inner(query, &layer, wkb_type, batch_size))
-    }
+        let schema_ref =
+            Self::construct_arrow_schema(&property_columns, layer.geometry_column(), &wkb_type);
 
-    pub(crate) fn new_inner(
-        query: PagedQuery<'a>,
-        layer: &GpkgLayer,
-        wkb_type: WkbType,
-        batch_size: u32,
-    ) -> Self {
-        let schema_ref = Self::construct_arrow_schema(
-            layer.property_columns(),
-            layer.geometry_column(),
-            &wkb_type,
-        );
-
-        Self {
+        Ok(Self {
             query,
             batch_size: batch_size as usize,
-            property_columns: layer.property_columns().to_vec(),
+            property_columns,
             wkb_type,
             end_or_invalid_state: false,
             schema_ref,
-        }
+        })
     }
 
     fn construct_arrow_schema(
@@ -462,6 +489,47 @@ mod tests {
             4326,
             &columns,
         )
+    }
+
+    #[test]
+    fn reads_only_the_selected_columns() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_test_layer(&gpkg)?;
+        layer.insert(Point::new(1.0, 2.0), params![true, "alpha", 1.25, 7])?;
+        layer.insert(Point::new(3.0, 4.0), params![false, "beta", 2.5, 9])?;
+
+        for columns in [&["count", "name"][..], &[]] {
+            let reader = ArrowGpkgReader::new_with_columns(&gpkg, "arrow_points", columns, 1)?;
+            let schema = arrow_array::RecordBatchReader::schema(&reader);
+            let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+            assert_eq!(names, [columns, &["geom"]].concat());
+
+            // One row per batch, so that the second one is read by its key.
+            let batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(batches.len(), 2);
+            let batch = &batches[1];
+            assert_eq!(batch.schema(), schema);
+
+            let geom_index = columns.len();
+            let geom =
+                WkbArray::try_from((batch.column(geom_index).as_ref(), schema.field(geom_index)))?;
+            let mut expected = Vec::new();
+            wkb::writer::write_geometry(&mut expected, &Point::new(3.0, 4.0), &Default::default())?;
+            assert_eq!(geom.value(0)?.buf(), expected);
+
+            if !columns.is_empty() {
+                let count = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                assert_eq!(count.unwrap().value(0), 9);
+                let name = batch.column(1).as_any().downcast_ref::<StringArray>();
+                assert_eq!(name.unwrap().value(0), "beta");
+            }
+        }
+
+        assert!(matches!(
+            ArrowGpkgReader::new_with_columns(&gpkg, "arrow_points", &["geom"], 1),
+            Err(GpkgError::MissingProperty { property }) if property == "geom"
+        ));
+        Ok(())
     }
 
     #[test]

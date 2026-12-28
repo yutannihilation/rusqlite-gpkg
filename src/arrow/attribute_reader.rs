@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatchReader};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, RecordBatchReader};
 use arrow_schema::{FieldRef, SchemaRef};
 
 use crate::{
-    ColumnSpec, Gpkg, GpkgAttributeTable, GpkgError, gpkg::PagedQuery,
-    ogc_sql::sql_select_attribute_rows,
+    ColumnSpec, Gpkg, GpkgError, gpkg::PagedQuery, ogc_sql::sql_select_attribute_rows,
+    types::select_columns,
 };
 
 /// Iterator that yields Arrow `RecordBatch`es from a GeoPackage attribute table.
@@ -25,34 +25,68 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
     ///
     /// `batch_size` must be greater than zero.
     pub fn new(gpkg: &'a Gpkg, table_name: &str, batch_size: u32) -> crate::error::Result<Self> {
+        Self::open(gpkg, table_name, None, batch_size)
+    }
+
+    /// Create a new Arrow reader for an attribute table that reads only the given
+    /// property columns.
+    ///
+    /// The schema has these columns in the given order. The other columns are
+    /// not read from the database. This returns [`GpkgError::MissingProperty`]
+    /// if there is no property column of a given name.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::{ArrowGpkgAttributeReader, Gpkg};
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let columns = ["name", "value"];
+    /// for batch in ArrowGpkgAttributeReader::new_with_columns(&gpkg, "observations", &columns, 1024)? {
+    ///     println!("rows = {}", batch?.num_rows());
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new_with_columns(
+        gpkg: &'a Gpkg,
+        table_name: &str,
+        columns: &[&str],
+        batch_size: u32,
+    ) -> crate::error::Result<Self> {
+        Self::open(gpkg, table_name, Some(columns), batch_size)
+    }
+
+    /// `columns` is `None` to read all the property columns.
+    fn open(
+        gpkg: &'a Gpkg,
+        table_name: &str,
+        columns: Option<&[&str]>,
+        batch_size: u32,
+    ) -> crate::error::Result<Self> {
         if batch_size == 0 {
             return Err(GpkgError::InvalidBatchSize);
         }
         let table = gpkg.get_attribute_table(table_name)?;
+        let property_columns = match columns {
+            Some(columns) => select_columns(table.property_columns(), columns)?,
+            None => table.property_columns().to_vec(),
+        };
         let query = PagedQuery::new(&gpkg.conn, batch_size, |range| {
             sql_select_attribute_rows(
                 table.table_name(),
                 table.primary_key_column(),
-                table
-                    .property_columns()
-                    .iter()
-                    .map(|spec| spec.name.as_str()),
+                property_columns.iter().map(|spec| spec.name.as_str()),
                 range,
             )
         })?;
-        Ok(Self::new_inner(query, &table, batch_size))
-    }
+        let schema_ref = Self::construct_arrow_schema(&property_columns);
 
-    fn new_inner(query: PagedQuery<'a>, table: &GpkgAttributeTable, batch_size: u32) -> Self {
-        let schema_ref = Self::construct_arrow_schema(table.property_columns());
-
-        Self {
+        Ok(Self {
             query,
             batch_size: batch_size as usize,
-            property_columns: table.property_columns().to_vec(),
+            property_columns,
             end_or_invalid_state: false,
             schema_ref,
-        }
+        })
     }
 
     fn construct_arrow_schema(property_columns: &[ColumnSpec]) -> SchemaRef {
@@ -145,7 +179,7 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
         if let Some(key) = last_key {
             self.query.advance(key);
         }
-        builders.finish()
+        builders.finish(n_rows)
     }
 }
 
@@ -286,7 +320,7 @@ impl AttributeRecordBatchBuilder {
         Ok(())
     }
 
-    fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
+    fn finish(self, n_rows: usize) -> crate::error::Result<arrow_array::RecordBatch> {
         let columns: Vec<ArrayRef> = self
             .builders
             .into_iter()
@@ -310,7 +344,13 @@ impl AttributeRecordBatchBuilder {
             })
             .collect();
 
-        Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
+        // Without any column, the number of rows cannot be told from the columns.
+        let options = RecordBatchOptions::new().with_row_count(Some(n_rows));
+        Ok(RecordBatch::try_new_with_options(
+            self.schema_ref,
+            columns,
+            &options,
+        )?)
     }
 }
 
@@ -381,6 +421,49 @@ mod tests {
         assert_eq!(values.value(0), 10);
         assert_eq!(values.value(1), 20);
 
+        Ok(())
+    }
+
+    #[test]
+    fn reads_only_the_selected_columns() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = ["a", "b", "c"].map(|name| ColumnSpec {
+            name: name.to_string(),
+            column_type: ColumnType::Integer,
+        });
+        let table = gpkg.create_attribute_table("observations", &columns)?;
+        for i in 0..3_i64 {
+            table.insert(params![i, i + 10, i + 20])?;
+        }
+
+        let mut rows = Vec::new();
+        for batch in
+            ArrowGpkgAttributeReader::new_with_columns(&gpkg, "observations", &["c", "a"], 2)?
+        {
+            let batch = batch?;
+            let schema = batch.schema();
+            assert_eq!(schema.field(0).name(), "c");
+            assert_eq!(schema.field(1).name(), "a");
+            assert_eq!(batch.num_columns(), 2);
+            let column = |i: usize| {
+                let array = batch.column(i).as_any().downcast_ref::<Int64Array>();
+                array.unwrap().values().to_vec()
+            };
+            rows.extend(column(0).into_iter().zip(column(1)));
+        }
+        assert_eq!(rows, [(20, 0), (21, 1), (22, 2)]);
+
+        // Without any column, the batches still have the number of rows.
+        let n_rows: Vec<usize> =
+            ArrowGpkgAttributeReader::new_with_columns(&gpkg, "observations", &[], 2)?
+                .map(|batch| batch.map(|batch| batch.num_rows()))
+                .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(n_rows, [2, 1]);
+
+        assert!(matches!(
+            ArrowGpkgAttributeReader::new_with_columns(&gpkg, "observations", &["d"], 2),
+            Err(GpkgError::MissingProperty { property }) if property == "d"
+        ));
         Ok(())
     }
 

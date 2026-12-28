@@ -1,18 +1,14 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
-use crate::ogc_sql::{
-    RowRange, rtree_name, sql_count_rows, sql_delete_all, sql_insert_row, sql_select_features,
-    sql_select_features_in_bbox, sql_update_row, table_exists,
-};
+use crate::ogc_sql::{sql_count_rows, sql_delete_all, sql_insert_row, sql_update_row};
 use crate::rtree::{drop_rtree_triggers, for_each_geometry_bounds, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::paged_query::PagedQuery;
 use super::transaction::Transaction;
-use super::{GpkgFeature, MaybeGeometry, geometry_to_gpkg_geometry};
+use super::{GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
 use crate::GpkgFeatureRef;
@@ -81,6 +77,42 @@ impl GpkgLayer {
         &self.property_columns
     }
 
+    /// Read only some of the property columns.
+    ///
+    /// The methods of the returned [`GpkgLayerReader`] read the features in
+    /// the same ways as those of the layer, but the features have only the
+    /// given properties, in the given order. The ID and the geometry are
+    /// always read. With an empty slice, only they are.
+    ///
+    /// The other columns are not read from the database, so this is faster if
+    /// the layer has many columns, or long text or blob values, that are not
+    /// needed.
+    ///
+    /// This returns [`GpkgError::MissingProperty`] if the layer has no property
+    /// column of a given name. The geometry column and the primary key column
+    /// are not properties.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// for feature in layer.select_columns(&["name"])?.features()? {
+    ///     let _geom = feature.geometry()?;
+    ///     let _name = feature.property("name");
+    /// }
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn select_columns(&self, columns: &[&str]) -> Result<GpkgLayerReader<'_>> {
+        GpkgLayerReader::with_columns(self, columns)
+    }
+
+    /// The reader of all the property columns.
+    fn reader(&self) -> GpkgLayerReader<'_> {
+        GpkgLayerReader::new(self)
+    }
+
     /// Return all the features in the layer.
     ///
     /// Example:
@@ -104,7 +136,7 @@ impl GpkgLayer {
     /// To visit the features one at a time without collecting them, use
     /// [`for_each_feature()`](Self::for_each_feature).
     pub fn features(&self) -> Result<Vec<GpkgFeature>> {
-        self.collect_features(&self.select_all_sql(), [])
+        self.reader().features()
     }
 
     /// Return the features whose bounding box intersects the given box,
@@ -133,49 +165,7 @@ impl GpkgLayer {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn features_in_bbox(&self, bbox: [f64; 4]) -> Result<Vec<GpkgFeature>> {
-        self.collect_features(&self.select_in_bbox_sql()?, bbox)
-    }
-
-    fn collect_features<P: rusqlite::Params>(
-        &self,
-        sql: &str,
-        params: P,
-    ) -> Result<Vec<GpkgFeature>> {
-        // Cached for the queries by bounding box, of which there can be many
-        // small ones.
-        let mut stmt = self.conn.prepare_cached(sql)?;
-        stmt.query_and_then(params, |row| {
-            row_to_feature(row, &self.property_columns, &self.property_index_by_name)
-        })?
-        .collect()
-    }
-
-    fn select_all_sql(&self) -> String {
-        sql_select_features(
-            &self.layer_name,
-            &self.geometry_column,
-            &self.primary_key_column,
-            self.property_columns.iter().map(|spec| spec.name.as_str()),
-            RowRange::All,
-        )
-    }
-
-    fn select_in_bbox_sql(&self) -> Result<String> {
-        // During `bulk_write()`, the R-tree is out of date. It has no triggers
-        // then, so it is not used. Triggers can also be left without their
-        // R-tree table, by a tool that dropped only the table.
-        let use_rtree = has_rtree(&self.conn, &self.layer_name, &self.geometry_column)?
-            && table_exists(
-                &self.conn,
-                &rtree_name(&self.layer_name, &self.geometry_column),
-            )?;
-        Ok(sql_select_features_in_bbox(
-            &self.layer_name,
-            &self.geometry_column,
-            &self.primary_key_column,
-            self.property_columns.iter().map(|spec| spec.name.as_str()),
-            use_rtree,
-        ))
+        self.reader().features_in_bbox(bbox)
     }
 
     /// Return the number of features in the layer, including the ones without
@@ -273,21 +263,7 @@ impl GpkgLayer {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn features_batch<'a>(&'a self, batch_size: u32) -> Result<GpkgFeatureBatchIterator<'a>> {
-        if batch_size == 0 {
-            return Err(GpkgError::InvalidBatchSize);
-        }
-
-        let query = PagedQuery::new(&self.conn, batch_size, |range| {
-            sql_select_features(
-                &self.layer_name,
-                &self.geometry_column,
-                &self.primary_key_column,
-                self.property_columns.iter().map(|spec| spec.name.as_str()),
-                range,
-            )
-        })?;
-
-        Ok(GpkgFeatureBatchIterator::new(query, self, batch_size))
+        self.reader().features_batch(batch_size)
     }
 
     /// Call a function for each feature in the layer, without collecting them.
@@ -376,7 +352,7 @@ impl GpkgLayer {
         F: FnMut(GpkgFeatureRef<'_>) -> std::result::Result<(), E>,
         E: From<GpkgError>,
     {
-        self.visit_features(&self.select_all_sql(), [], f)
+        self.reader().try_for_each_feature(f)
     }
 
     /// Call a function for each feature whose bounding box intersects the
@@ -416,24 +392,7 @@ impl GpkgLayer {
         F: FnMut(GpkgFeatureRef<'_>) -> std::result::Result<(), E>,
         E: From<GpkgError>,
     {
-        self.visit_features(&self.select_in_bbox_sql()?, bbox, f)
-    }
-
-    fn visit_features<P, F, E>(&self, sql: &str, params: P, mut f: F) -> std::result::Result<(), E>
-    where
-        P: rusqlite::Params,
-        F: FnMut(GpkgFeatureRef<'_>) -> std::result::Result<(), E>,
-        E: From<GpkgError>,
-    {
-        let mut stmt = self.conn.prepare_cached(sql).map_err(GpkgError::from)?;
-        let mut rows = stmt.query(params).map_err(GpkgError::from)?;
-        while let Some(row) = rows.next().map_err(GpkgError::from)? {
-            let feature =
-                GpkgFeatureRef::new(row, &self.property_columns, &self.property_index_by_name)?;
-            f(feature)?;
-        }
-
-        Ok(())
+        self.reader().try_for_each_feature_in_bbox(bbox, f)
     }
 
     /// Return the position of a property in [`GpkgFeature::properties()`].
@@ -2288,7 +2247,7 @@ pub(super) mod tests {
         let gpkg = Gpkg::open_in_memory()?;
         let layer = create_layer_of_any_geometry(&gpkg, "points")?;
         let plan = |layer: &GpkgLayer| -> Result<Vec<String>> {
-            let sql = layer.select_in_bbox_sql()?;
+            let sql = layer.reader().select_in_bbox_sql()?;
             Ok(layer
                 .conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
