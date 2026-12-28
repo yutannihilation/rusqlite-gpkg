@@ -19,7 +19,7 @@ use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec};
 /// the first batch and then inserts rows from each batch written via [`write`][Self::write].
 ///
 /// The geometry column is the first one with the extension type `geoarrow.wkb`, stored
-/// as `Binary` or `LargeBinary`. The other GeoArrow encodings, such as `geoarrow.point`,
+/// as `Binary`, `LargeBinary`, or `BinaryView`. The other GeoArrow encodings, such as `geoarrow.point`,
 /// are not supported. Columns with other extension types, such as `arrow.json`, are
 /// property columns.
 ///
@@ -297,10 +297,15 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
 /// in an encoding that `extract_wkb_bytes()` doesn't support.
 fn geometry_srs_id(field: &Field) -> Result<i32> {
     let data_type = field.data_type();
-    if !is_wkb_field(field) || !matches!(data_type, DataType::Binary | DataType::LargeBinary) {
+    if !is_wkb_field(field)
+        || !matches!(
+            data_type,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+        )
+    {
         return Err(GpkgError::GeoArrow(format!(
             "Unsupported encoding of geometry column '{}': expected geoarrow.wkb stored as \
-             Binary or LargeBinary, got {} stored as {data_type}",
+             Binary, LargeBinary, or BinaryView, got {} stored as {data_type}",
             field.name(),
             field.extension_type_name().unwrap_or("no extension type")
         )));
@@ -428,8 +433,14 @@ fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<&
     {
         return Ok(binary.value(row_idx));
     }
+    if let Some(binary) = array
+        .as_any()
+        .downcast_ref::<arrow_array::BinaryViewArray>()
+    {
+        return Ok(binary.value(row_idx));
+    }
     Err(GpkgError::GeoArrow(
-        "Geometry column must be Binary or LargeBinary (WKB)".to_string(),
+        "Geometry column must be Binary, LargeBinary, or BinaryView (WKB)".to_string(),
     ))
 }
 
@@ -781,10 +792,6 @@ mod tests {
                 "other extension type",
                 with_extension(wkb_field_4326(), "arrow.opaque"),
             ),
-            (
-                "unsupported storage type",
-                wkb_field_4326().with_data_type(arrow_schema::DataType::BinaryView),
-            ),
         ] {
             // The schema is enough to reject it.
             let batch = RecordBatch::new_empty(Arc::new(Schema::new(vec![props(), geom])));
@@ -858,8 +865,8 @@ mod tests {
                 "got geoarrow.wkt stored as Utf8",
             ),
             (
-                wkb_field_4326().with_data_type(DataType::BinaryView),
-                "got geoarrow.wkb stored as BinaryView",
+                wkb_field_4326().with_data_type(DataType::Utf8),
+                "got geoarrow.wkb stored as Utf8",
             ),
             (
                 with_extension(binary.clone(), "arrow.opaque"),
@@ -884,7 +891,10 @@ mod tests {
 
     #[test]
     fn write_accepts_other_arrow_types_of_the_same_column_type() -> Result<()> {
-        use arrow_array::{ArrayRef, Int32Array, LargeBinaryArray, LargeStringArray};
+        use arrow_array::{
+            ArrayRef, BinaryViewArray, Int32Array, LargeBinaryArray, LargeStringArray,
+            StringViewArray,
+        };
 
         let gpkg = Gpkg::open_in_memory()?;
         let make_batch = |geom: ArrayRef, name: ArrayRef, value: ArrayRef| {
@@ -910,9 +920,14 @@ mod tests {
             Arc::new(LargeStringArray::from(vec!["a"])),
             Arc::new(Int32Array::from(vec![10])),
         ))?;
+        writer.write(&make_batch(
+            Arc::new(BinaryViewArray::from(vec![wkb.as_slice()])),
+            Arc::new(StringViewArray::from(vec!["a"])),
+            Arc::new(Int32Array::from(vec![10])),
+        ))?;
 
         let features = gpkg.get_layer("layer")?.features()?;
-        assert_eq!(features.len(), 2);
+        assert_eq!(features.len(), 3);
         for feature in features {
             assert_eq!(feature.geometry()?.buf(), wkb);
             assert_eq!(feature.property("name"), Some("a".into()));
