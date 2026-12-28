@@ -179,7 +179,7 @@ impl<'a> ArrowGpkgWriter<'a> {
                 return Err(GpkgError::NullGeometryValue);
             }
             let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
-            let wkb = Wkb::try_new(&wkb_bytes)?;
+            let wkb = Wkb::try_new(wkb_bytes)?;
             let dimension = wkb.dimension();
             has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
             has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
@@ -330,15 +330,15 @@ fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Result<ColumnType> 
 }
 
 /// Extract raw WKB bytes from a geometry array at the given row index.
-fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<Vec<u8>> {
+fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<&[u8]> {
     if let Some(binary) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-        return Ok(binary.value(row_idx).to_vec());
+        return Ok(binary.value(row_idx));
     }
     if let Some(binary) = array
         .as_any()
         .downcast_ref::<arrow_array::LargeBinaryArray>()
     {
-        return Ok(binary.value(row_idx).to_vec());
+        return Ok(binary.value(row_idx));
     }
     Err(GpkgError::GeoArrow(
         "Geometry column must be Binary or LargeBinary (WKB)".to_string(),
@@ -348,22 +348,19 @@ fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<V
 /// The flags in the geometry type of EWKB: Z, M, and SRID.
 const EWKB_FLAGS: u32 = 0xE000_0000;
 
-/// Return the EWKB flags of the WKB geometry that `buf` starts with. They are 0
-/// if it is ISO WKB.
+/// Return the EWKB flags of a geometry, not looking at its members. They are 0 if
+/// it is ISO WKB.
 ///
 /// `Wkb::try_new()` looks only at the lowest 3 bits of the geometry type, so it
 /// accepts the types it doesn't support, and misreads them (e.g. a CurvePolygon,
 /// 10, as a LineString, 2). This rejects them.
-fn ewkb_flags(buf: &[u8]) -> Result<u32> {
-    let code = match *buf {
-        [0, a, b, c, d, ..] => u32::from_be_bytes([a, b, c, d]),
-        [1, a, b, c, d, ..] => u32::from_le_bytes([a, b, c, d]),
-        // Not reachable, because the reader has already checked the header.
-        _ => {
-            return Err(GpkgError::UnsupportedGeometryType(
-                "WKB geometry with an invalid header".to_string(),
-            ));
-        }
+fn ewkb_flags(wkb: &Wkb<'_>) -> Result<u32> {
+    // `Wkb` has already checked the byte order and the length of the header.
+    let buf = wkb.buf();
+    let code = [buf[1], buf[2], buf[3], buf[4]];
+    let code = match buf[0] {
+        0 => u32::from_be_bytes(code),
+        _ => u32::from_le_bytes(code),
     };
     let iso_code = code & !EWKB_FLAGS;
     // The thousands are the dimension: XY, XYZ, XYM, and XYZM.
@@ -382,7 +379,7 @@ fn ewkb_flags(buf: &[u8]) -> Result<u32> {
 /// them on any member, so the members of Multi* geometries, whose types are
 /// fixed, are not checked. Those of a collection are, because they can be curves.
 fn contains_ewkb(wkb: &Wkb<'_>) -> Result<bool> {
-    let mut is_ewkb = ewkb_flags(wkb.buf())? != 0;
+    let mut is_ewkb = ewkb_flags(wkb)? != 0;
     if let GeometryType::GeometryCollection(collection) = wkb.as_type() {
         for geometry in collection.geometries() {
             is_ewkb |= contains_ewkb(geometry)?;
@@ -683,7 +680,7 @@ mod tests {
             let geom_array = batch.column(batch.num_columns() - 1);
             for row_idx in 0..batch.num_rows() {
                 let wkb_bytes = super::extract_wkb_bytes(geom_array, row_idx)?;
-                arrow_dimensions.push(Wkb::try_new(&wkb_bytes)?.dimension());
+                arrow_dimensions.push(Wkb::try_new(wkb_bytes)?.dimension());
             }
         }
         assert_eq!(arrow_dimensions, expected_dimensions);

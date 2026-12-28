@@ -168,18 +168,19 @@ fn create_layer(gpkg: &Gpkg, kind: Kind) -> GpkgLayer {
     .expect("create_layer")
 }
 
-fn properties(row: bench_common::Row) -> [Value; 3] {
-    [
-        Value::Integer(row.num),
-        Value::Real(row.value),
-        Value::Text(row.name),
-    ]
-}
-
 /// The dataset as the values `GpkgLayer::insert()` takes.
 fn native_rows(kind: Kind, n: usize) -> Vec<(geo_types::Geometry, [Value; 3])> {
     rows(kind, n)
-        .map(|row| (geo_geometry(kind, &row.coords), properties(row)))
+        .map(|row| {
+            (
+                geo_geometry(kind, &row.coords),
+                [
+                    Value::Integer(row.num),
+                    Value::Real(row.value),
+                    Value::Text(row.name),
+                ],
+            )
+        })
         .collect()
 }
 
