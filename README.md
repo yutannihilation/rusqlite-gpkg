@@ -205,6 +205,19 @@ layer.insert(
 )?;
 ```
 
+The geometry can be an `Option` as well. `None` is written as a NULL geometry.
+Again, `None` alone needs a type annotation:
+
+```rs
+for geometry in [Some(Point::new(0.0, 0.0)), None] {
+    layer.insert(geometry, params![1.0_f64, 2_i64])?;
+}
+layer.insert(None::<Point>, params![1.0_f64, 2_i64])?;
+```
+
+`GpkgFeature::geometry()` returns `GpkgError::NullGeometryValue` for such a
+feature.
+
 When programmatically constructing parameters, build an iterator of `&Value`
 from owned values:
 

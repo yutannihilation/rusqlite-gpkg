@@ -37,6 +37,8 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 /// The layer is created with Z and M prohibited. When the first geometry with Z
 /// (or M) is written, Z (or M) of the layer becomes optional.
 ///
+/// A null in the geometry column is written as a NULL geometry.
+///
 /// ## Example
 ///
 /// ```no_run
@@ -176,20 +178,21 @@ impl<'a> ArrowGpkgWriter<'a> {
             // Geometry column first (matching the layer's insert SQL column order)
             let geom_array = batch.column(state.geom_index);
             if geom_array.is_null(row_idx) {
-                return Err(GpkgError::NullGeometryValue);
-            }
-            let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
-            let wkb = Wkb::try_new(wkb_bytes)?;
-            let dimension = wkb.dimension();
-            has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
-            has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
-            let geom_blob = if contains_ewkb(&wkb)? {
-                // GeoPackage allows only ISO WKB, so encode the geometry again.
-                geometry_to_gpkg_geometry(&wkb, state.srs_id)?
+                params.push(rusqlite::types::Value::Null);
             } else {
-                wkb_to_gpkg_geometry(wkb, state.srs_id)?
-            };
-            params.push(rusqlite::types::Value::Blob(geom_blob));
+                let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
+                let wkb = Wkb::try_new(wkb_bytes)?;
+                let dimension = wkb.dimension();
+                has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
+                has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
+                let geom_blob = if contains_ewkb(&wkb)? {
+                    // GeoPackage allows only ISO WKB, so encode the geometry again.
+                    geometry_to_gpkg_geometry(&wkb, state.srs_id)?
+                } else {
+                    wkb_to_gpkg_geometry(wkb, state.srs_id)?
+                };
+                params.push(rusqlite::types::Value::Blob(geom_blob));
+            }
 
             // Property columns in schema order (skipping the geometry column)
             for &col_idx in &state.property_col_indices {
@@ -651,24 +654,26 @@ mod tests {
     }
 
     fn make_wkt_batch(wkts: &[&str]) -> RecordBatch {
-        make_batch(wkts, false)
+        make_batch(wkts, &[])
     }
 
-    /// A batch whose last geometry is null, which the writer rejects.
+    /// A batch whose last geometry is a curve, which the writer rejects.
     fn make_failing_batch(wkts: &[&str]) -> RecordBatch {
-        make_batch(wkts, true)
+        let multi_curve = raw_wkb(11, &[&0u32.to_le_bytes()]);
+        make_batch(wkts, &[Some(&multi_curve)])
     }
 
-    fn make_batch(wkts: &[&str], append_null: bool) -> RecordBatch {
-        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len() + 1);
+    /// `others` are appended to the geometries, as WKB or null.
+    fn make_batch(wkts: &[&str], others: &[Option<&[u8]>]) -> RecordBatch {
+        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len() + others.len());
         for wkt in wkts {
             let geometry = Wkt::<f64>::from_str(wkt).expect("valid WKT");
             let mut wkb_bytes = Vec::new();
             wkb::writer::write_geometry(&mut wkb_bytes, &geometry, &Default::default()).unwrap();
             builder.push_wkb(Some(&wkb_bytes)).unwrap();
         }
-        if append_null {
-            builder.push_wkb(None).unwrap();
+        for wkb in others {
+            builder.push_wkb(*wkb).unwrap();
         }
         let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
         RecordBatch::try_new(schema, vec![builder.finish().into_array_ref()]).expect("valid batch")
@@ -755,12 +760,47 @@ mod tests {
     }
 
     #[test]
+    fn null_and_empty_geometries_roundtrip() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let batch = make_batch(&["POINT (1 2)", "LINESTRING EMPTY", "POINT EMPTY"], &[None]);
+        ArrowGpkgWriter::new(&gpkg, "original")?.write(&batch)?;
+
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "copy")?;
+        for batch in crate::ArrowGpkgReader::new(&gpkg, "original", 10)? {
+            writer.write(&batch?)?;
+        }
+
+        for layer_name in ["original", "copy"] {
+            // The flags are in the 4th byte: little endian, and the empty geometry.
+            let flags: Vec<Option<Vec<u8>>> = gpkg
+                .conn
+                .prepare(&format!(
+                    "SELECT substr(geom, 4, 1) FROM {layer_name} ORDER BY fid"
+                ))?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                flags,
+                [Some(vec![0x01]), Some(vec![0x11]), Some(vec![0x11]), None]
+            );
+
+            let indexed: Vec<i64> = gpkg
+                .conn
+                .prepare(&format!("SELECT id FROM rtree_{layer_name}_geom"))?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(indexed, [1]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failed_first_batch_does_not_create_layer() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
 
         let result = writer.write(&make_failing_batch(&["POINT (1 2)"]));
-        assert!(matches!(result, Err(GpkgError::NullGeometryValue)));
+        assert!(matches!(result, Err(GpkgError::UnsupportedGeometryType(_))));
         assert!(gpkg.list_layers()?.is_empty());
 
         // The writer can still be used.
@@ -800,7 +840,7 @@ mod tests {
             writer.write(&make_wkt_batch(&["POINT (3 4)"]))?;
             // Only this batch is rolled back.
             let result = writer.write(&make_failing_batch(&["POINT Z (5 6 7)"]));
-            assert!(matches!(result, Err(GpkgError::NullGeometryValue)));
+            assert!(matches!(result, Err(GpkgError::UnsupportedGeometryType(_))));
             writer.write(&make_wkt_batch(&["POINT (8 9)"]))
         })?;
 

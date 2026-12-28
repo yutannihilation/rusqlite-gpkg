@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::transaction::Transaction;
-use super::{GpkgFeature, geometry_to_gpkg_geometry};
+use super::{GpkgFeature, MaybeGeometry, geometry_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
 use crate::GpkgFeatureRef;
@@ -278,6 +278,10 @@ impl GpkgLayer {
 
     /// Insert a feature with geometry and ordered property values.
     ///
+    /// The geometry can be an `Option` (see [`MaybeGeometry`]). `None` is written
+    /// as a NULL geometry, for which [`GpkgFeature::geometry()`] returns
+    /// [`GpkgError::NullGeometryValue`].
+    ///
     /// Example:
     /// ```no_run
     /// use geo_types::Point;
@@ -287,11 +291,19 @@ impl GpkgLayer {
     /// let layer = gpkg.get_layer("points")?;
     ///
     /// layer.insert(Point::new(1.0, 2.0), params!["alpha", 1])?;
+    ///
+    /// // Some of the geometries are missing.
+    /// for geometry in [Some(Point::new(3.0, 4.0)), None] {
+    ///     layer.insert(geometry, params!["beta", 2])?;
+    /// }
+    ///
+    /// // `None` alone needs a type. Any type of geometry will do.
+    /// layer.insert(None::<Point>, params!["gamma", 3])?;
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
-    pub fn insert<'p, G, P>(&self, geometry: G, properties: P) -> Result<()>
+    pub fn insert<'p, G, P, Kind>(&self, geometry: G, properties: P) -> Result<()>
     where
-        G: GeometryTrait<T = f64>,
+        G: MaybeGeometry<Kind>,
         P: IntoIterator<Item = &'p Value>,
     {
         let properties: Vec<&Value> = properties.into_iter().collect();
@@ -301,7 +313,7 @@ impl GpkgLayer {
             return Err(GpkgError::InvalidPropertyCount { expected, got });
         }
 
-        let geom = self.geom_from_geometry(geometry)?;
+        let geom = self.geom_from_geometry(geometry.into_option())?;
         let params = params_from_geom_and_properties(geom, properties, None);
         let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
         stmt.execute(params)?;
@@ -309,6 +321,9 @@ impl GpkgLayer {
     }
 
     /// Update the feature with geometry and ordered property values.
+    ///
+    /// The geometry can be an `Option`, as in [`insert()`][Self::insert]. `None`
+    /// sets the geometry to NULL; it does not keep the current one.
     ///
     /// Example:
     /// ```no_run
@@ -320,9 +335,9 @@ impl GpkgLayer {
     /// layer.update(Point::new(3.0, 4.0), params!["beta", false], 1)?;
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
-    pub fn update<'p, G, P>(&self, geometry: G, properties: P, id: i64) -> Result<()>
+    pub fn update<'p, G, P, Kind>(&self, geometry: G, properties: P, id: i64) -> Result<()>
     where
-        G: GeometryTrait<T = f64>,
+        G: MaybeGeometry<Kind>,
         P: IntoIterator<Item = &'p Value>,
     {
         let properties: Vec<&Value> = properties.into_iter().collect();
@@ -332,7 +347,7 @@ impl GpkgLayer {
             return Err(GpkgError::InvalidPropertyCount { expected, got });
         }
 
-        let geom = self.geom_from_geometry(geometry)?;
+        let geom = self.geom_from_geometry(geometry.into_option())?;
         let params = params_from_geom_and_properties(geom, properties, Some(id));
         let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
         stmt.execute(params)?;
@@ -509,13 +524,16 @@ impl GpkgLayer {
         property_index_by_name
     }
 
-    fn geom_from_geometry<G>(&self, geometry: G) -> Result<Vec<u8>>
+    /// Encode the geometry. `None` is a NULL geometry.
+    fn geom_from_geometry<G>(&self, geometry: Option<G>) -> Result<Option<Vec<u8>>>
     where
         G: GeometryTrait<T = f64>,
     {
         self.ensure_writable()?;
 
-        geometry_to_gpkg_geometry(&geometry, self.srs_id)
+        geometry
+            .map(|geometry| geometry_to_gpkg_geometry(&geometry, self.srs_id))
+            .transpose()
     }
 }
 
@@ -753,6 +771,62 @@ pub(super) mod tests {
         assert_eq!(name, "beta");
         assert_eq!(value, 9);
 
+        Ok(())
+    }
+
+    #[test]
+    fn inserts_and_updates_optional_geometry() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        // `None` for a NULL geometry
+        let blobs = || -> Result<Vec<Option<Vec<u8>>>> {
+            let features = layer.features()?;
+            Ok(features.into_iter().map(|f| f.geometry).collect())
+        };
+        let blob = |point: Point| gpkg_blob_from_geometry(point, 4326).map(Some);
+
+        let a = Point::new(1.0, 2.0);
+        let b = Point::new(3.0, 4.0);
+        let geometries: Vec<Option<Geometry>> = vec![None, Some(a.into())];
+        for geometry in &geometries {
+            layer.insert(geometry.as_ref(), params![])?;
+        }
+        layer.insert(Some(b), params![])?;
+        assert_eq!(blobs()?, [None, blob(a)?, blob(b)?]);
+        assert!(matches!(
+            layer.features()?[0].geometry(),
+            Err(GpkgError::NullGeometryValue)
+        ));
+        assert_eq!(
+            rtree_rows(&layer)?,
+            [(2, 1.0, 1.0, 2.0, 2.0), (3, 3.0, 3.0, 4.0, 4.0)]
+        );
+
+        // The spatial index follows the updates from and to NULL.
+        layer.update(Some(b), params![], 1)?;
+        layer.update(None::<Point>, params![], 2)?;
+        layer.update(&a, params![], 3)?;
+        assert_eq!(blobs()?, [blob(b)?, None, blob(a)?]);
+        let indexed = [(1, 3.0, 3.0, 4.0, 4.0), (3, 1.0, 1.0, 2.0, 2.0)];
+        assert_eq!(rtree_rows(&layer)?, indexed);
+
+        // The bulk build of the index skips NULL.
+        layer.bulk_write(|| layer.insert(None::<Point>, params![]))?;
+        assert_eq!(blobs()?, [blob(b)?, None, blob(a)?, None]);
+        assert_eq!(rtree_rows(&layer)?, indexed);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn null_geometry_is_rejected_on_read_only() -> Result<()> {
+        let gpkg = Gpkg::open_read_only(generated_gpkg_path())?;
+        let layer = gpkg.get_layer("points")?;
+        let properties = vec![Value::Null; layer.property_columns.len()];
+        let result = layer.insert(None::<Point>, &properties);
+        assert!(matches!(result, Err(GpkgError::ReadOnly)));
+        let result = layer.update(None::<Point>, &properties, 1);
+        assert!(matches!(result, Err(GpkgError::ReadOnly)));
         Ok(())
     }
 
