@@ -448,6 +448,18 @@ mod tests {
         Ok(())
     }
 
+    /// The error of this crate that reading the first batch of a layer returns.
+    fn first_batch_error(gpkg: &Gpkg, layer_name: &str) -> Result<GpkgError> {
+        let err = ArrowGpkgReader::new(gpkg, layer_name, 10)?
+            .next()
+            .expect("an item")
+            .expect_err("the batch cannot be read");
+        let arrow_schema::ArrowError::ExternalError(err) = err else {
+            panic!("{err:?}");
+        };
+        Ok(*err.downcast::<GpkgError>().expect("GpkgError"))
+    }
+
     #[test]
     fn invalid_wkb_keeps_the_original_error() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
@@ -461,19 +473,12 @@ mod tests {
             [b"GP\x00\x01\x00\x00\x00\x00".as_slice()],
         )?;
 
-        let err = ArrowGpkgReader::new(&gpkg, "arrow_points", 10)?
-            .next()
-            .expect("an item")
-            .expect_err("invalid WKB");
-        let arrow_schema::ArrowError::ExternalError(err) = err else {
-            panic!("{err:?}");
-        };
-        let err = err.downcast_ref::<GpkgError>().expect("GpkgError");
+        let err = first_batch_error(&gpkg, "arrow_points")?;
         assert!(
             matches!(err, GpkgError::GeoArrow(GeoArrowError::Wkb(_))),
             "{err:?}"
         );
-        assert!(std::error::Error::source(err).is_some_and(|e| e.is::<GeoArrowError>()));
+        assert!(std::error::Error::source(&err).is_some_and(|e| e.is::<GeoArrowError>()));
         Ok(())
     }
 
@@ -482,14 +487,7 @@ mod tests {
         let gpkg = Gpkg::open_in_memory()?;
         create_curve_layer(&gpkg)?;
 
-        let err = ArrowGpkgReader::new(&gpkg, "surfaces", 10)?
-            .next()
-            .expect("an item")
-            .expect_err("a curve");
-        let arrow_schema::ArrowError::ExternalError(err) = err else {
-            panic!("{err:?}");
-        };
-        let err = err.downcast_ref::<GpkgError>().expect("GpkgError");
+        let err = first_batch_error(&gpkg, "surfaces")?;
         assert!(
             matches!(err, GpkgError::UnsupportedGeometryType(_)),
             "{err:?}"

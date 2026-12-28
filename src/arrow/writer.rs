@@ -1,22 +1,19 @@
 use arrow_array::RecordBatch;
 use arrow_schema::extension::ExtensionType;
 use arrow_schema::{Field, SchemaRef};
-use geo_traits::{Dimensions, GeometryCollectionTrait, GeometryTrait, GeometryType};
+use geo_traits::{Dimensions, GeometryTrait};
 use geoarrow_array::array::from_arrow_array;
 use geoarrow_array::{GeoArrowArray, GeoArrowArrayAccessor, downcast_geoarrow_array};
 use geoarrow_schema::{
     CrsType, GeoArrowType, GeometryCollectionType, LineStringType, Metadata, MultiLineStringType,
     MultiPointType, MultiPolygonType, PointType, PolygonType, WkbType,
 };
-use wkb::reader::Wkb;
 
 use super::{check_same_columns, extract_value, field_to_column_spec};
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
-use crate::gpkg::{
-    EWKB_FLAGS, geometry_to_gpkg_geometry, parse_wkb, wkb_to_gpkg_geometry, wkb_type_code,
-};
+use crate::gpkg::{contains_ewkb, geometry_to_gpkg_geometry, parse_wkb, wkb_to_gpkg_geometry};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{DimensionSpec, GeometryTypeSpec};
 
@@ -529,28 +526,13 @@ fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> &[u8] {
     unreachable!("unsupported type of WKB: {}", array.data_type())
 }
 
-/// Check whether a geometry is EWKB.
-///
-/// Writers of EWKB set the flags on the outermost geometry whenever they set
-/// them on any member, so the members of Multi* geometries are not checked.
-/// Those of a collection are.
-fn contains_ewkb(wkb: &Wkb<'_>) -> bool {
-    if wkb_type_code(wkb.buf()).is_some_and(|code| code & EWKB_FLAGS != 0) {
-        return true;
-    }
-    match wkb.as_type() {
-        GeometryType::GeometryCollection(collection) => collection.geometries().any(contains_ewkb),
-        _ => false,
-    }
-}
-
 #[cfg(all(test, feature = "arrow"))]
 mod tests {
     use super::{ArrowGpkgWriter, srs_id_from_crs};
     use crate::GpkgError;
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
-    use crate::gpkg::Gpkg;
+    use crate::gpkg::{Gpkg, coords, raw_wkb};
     use geoarrow_schema::{
         BoxType, CoordType, Crs, GeoArrowType, GeometryCollectionType, GeometryType,
         LineStringType, MultiLineStringType, MultiPointType, MultiPolygonType, PointType,
@@ -1554,18 +1536,6 @@ mod tests {
         // Z must become optional although it already did once.
         writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
         assert_layer_dimensions(&gpkg, "points", (2, 0), &[Dimension::Xy, Dimension::Xyz])
-    }
-
-    /// Little endian WKB with the type code, and the body.
-    fn raw_wkb(code: u32, body: &[&[u8]]) -> Vec<u8> {
-        let mut buf = vec![1];
-        buf.extend_from_slice(&code.to_le_bytes());
-        buf.extend(body.concat());
-        buf
-    }
-
-    fn coords(values: &[f64]) -> Vec<u8> {
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
     /// Write the WKB with `ArrowGpkgWriter`, and return the WKB that is stored.

@@ -1361,6 +1361,7 @@ fn ensure_table_has_columns<T>(table_name: &str, columns: &[T]) -> Result<()> {
 pub(crate) mod tests {
     use super::Gpkg;
     use crate::error::GpkgError;
+    use crate::gpkg::feature::tests::{coords, raw_wkb};
     use crate::gpkg::layer::tests::create_points;
     use crate::gpkg::transaction::tests::TempFile;
     use crate::ogc_sql::initialize_gpkg;
@@ -2122,16 +2123,17 @@ pub(crate) mod tests {
         )?;
 
         // MULTISURFACE (CURVEPOLYGON (CIRCULARSTRING (0 1, 2 1, 0 1)))
-        let mut blob = b"GP\x00\x03".to_vec();
-        blob.extend_from_slice(&4326i32.to_le_bytes());
-        blob.extend([0.0f64, 2.0, 0.0, 2.0].iter().flat_map(|v| v.to_le_bytes()));
-        for (code, count) in [(12u32, 1u32), (10, 1), (8, 3)] {
-            blob.push(1);
-            blob.extend_from_slice(&code.to_le_bytes());
-            blob.extend_from_slice(&count.to_le_bytes());
-        }
-        let coords = [0.0f64, 1.0, 2.0, 1.0, 0.0, 1.0];
-        blob.extend(coords.iter().flat_map(|v| v.to_le_bytes()));
+        let [one, three] = [1u32, 3].map(u32::to_le_bytes);
+        let circle = raw_wkb(8, &[&three, &coords(&[0.0, 1.0, 2.0, 1.0, 0.0, 1.0])]);
+        let surfaces = raw_wkb(12, &[&one, &raw_wkb(10, &[&one, &circle])]);
+        let envelope = coords(&[0.0, 2.0, 0.0, 2.0]);
+        let blob = [
+            b"GP\x00\x03",
+            &4326i32.to_le_bytes()[..],
+            &envelope,
+            &surfaces,
+        ]
+        .concat();
         gpkg.conn.execute(
             "INSERT INTO surfaces (geom, name) VALUES (?1, 'curve')",
             [blob],

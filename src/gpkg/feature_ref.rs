@@ -1,5 +1,5 @@
 use super::layer_reader::{GEOMETRY_INDEX, PRIMARY_INDEX, read_id};
-use super::{GpkgFeature, gpkg_geometry_to_wkb, parse_wkb};
+use super::{GpkgFeature, blob_to_wkb, gpkg_geometry_to_wkb};
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::types::ColumnSpec;
@@ -385,13 +385,7 @@ impl<'a> TryFrom<ValueRef<'a>> for Wkb<'a> {
     #[inline]
     fn try_from(value: ValueRef<'a>) -> Result<Self> {
         match value {
-            ValueRef::Blob(bytes) => {
-                // A GeoPackage geometry starts with the magic "GP".
-                if bytes.len() >= 4 && bytes[0] == 0x47 && bytes[1] == 0x50 {
-                    return gpkg_geometry_to_wkb(bytes);
-                }
-                parse_wkb(bytes)
-            }
+            ValueRef::Blob(bytes) => blob_to_wkb(bytes),
             _ => Err(invalid_type("Wkb", value)),
         }
     }
