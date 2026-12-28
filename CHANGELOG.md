@@ -5,6 +5,9 @@
 
 ### Added
 
+- The readers can read only some of the property columns (#141). The other columns are not read from the database, which is several times faster for a layer with many columns or with long text or blob values.
+  - `GpkgLayer::select_columns()` returns a `GpkgLayerReader`, which has the same methods for reading features as the layer: `features()`, `features_batch()`, `features_in_bbox()`, `for_each_feature()`, and so on.
+  - `ArrowGpkgReader::new_with_columns()` and `ArrowGpkgAttributeReader::new_with_columns()` do the same for Arrow. The schema has only the selected columns (and the geometry).
 - Spatial queries and layer statistics (#111).
   - `GpkgLayer::features_in_bbox()` returns the features whose bounding box intersects a box, `[min_x, min_y, max_x, max_y]`. It finds them through the R-tree spatial index. `for_each_feature_in_bbox()` and `try_for_each_feature_in_bbox()` visit them without collecting them.
   - `GpkgLayer::feature_count()` returns the number of features, and `GpkgLayer::extent()` the bounding box of all of them.
@@ -64,6 +67,7 @@
 
 ### Fixed
 
+- `ArrowGpkgAttributeReader` can now read an attribute table that has no column other than the primary key. The batches have no columns, but they have the number of rows. Previously, it returned an error.
 - `Gpkg::get_layer()` and `Gpkg::get_attribute_table()` no longer fail with `UnsupportedColumnType` when a column has a declared type that GeoPackage does not define, which files written by other tools have (#103). The type is now determined by SQLite's type affinity rules: for example, `VARCHAR(10)` is `ColumnType::Varchar`, and `DOUBLE PRECISION` is `Double`. Common names are matched before that: `BIGINT`, `INT8`, and the like are `Integer`, `BOOL` is `Boolean`, and `NUMERIC` and `DECIMAL` are `Double`. If the type does not tell what the values are, as for `TIMESTAMP`, `JSON`, `INTERVAL`, or no declared type, it is the new `ColumnType::Other`, whose values are returned as they are stored. `ArrowGpkgReader` and `ArrowGpkgAttributeReader` return them as strings, and BLOBs in hexadecimal.
 - `GpkgLayer::insert()` and `GpkgAttributeTable::insert()` now return the new `GpkgError::PrimaryKeyNotAssigned` when the primary key is not declared as `INTEGER PRIMARY KEY` and has no default value, e.g. `INT PRIMARY KEY` or `BIGINT PRIMARY KEY`. SQLite does not assign a value to such a key, so previously, the row was inserted with a NULL key, after which the features of the layer could not be read anymore (#103).
 - Reading the features or rows of a table whose primary key is not an integer now returns the new `GpkgError::NonIntegerPrimaryKey` instead of `InvalidColumnType` in `GpkgError::Sql` (#103). The Arrow readers support such keys.
