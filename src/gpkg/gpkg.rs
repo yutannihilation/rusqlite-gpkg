@@ -282,6 +282,7 @@ impl Gpkg {
     ///
     /// The name is matched ignoring ASCII case, as SQLite does for table
     /// names. The returned layer has the name as registered in `gpkg_contents`.
+    /// If there is no such layer, this returns [`GpkgError::TableNotFound`].
     ///
     /// Example:
     /// ```no_run
@@ -711,6 +712,7 @@ impl Gpkg {
     ///
     /// The name is matched ignoring ASCII case, as SQLite does for table
     /// names. The returned table has the name as registered in `gpkg_contents`.
+    /// If there is no such table, this returns [`GpkgError::TableNotFound`].
     ///
     /// Example:
     /// ```no_run
@@ -905,6 +907,7 @@ impl Gpkg {
     ///
     /// The name is matched ignoring ASCII case, as SQLite does for table
     /// names. The returned tile pyramid has the name as registered in `gpkg_contents`.
+    /// If there is no such tile pyramid, this returns [`GpkgError::TableNotFound`].
     ///
     /// Example:
     /// ```no_run
@@ -1160,11 +1163,14 @@ impl Gpkg {
     /// Look up a table in `gpkg_contents`. Returns the name as registered, which
     /// can differ from the given one in case, and the `data_type`.
     fn registered_table(&self, table_name: &str) -> Result<(String, String)> {
-        Ok(self
-            .conn
+        self.conn
             .query_row(SQL_SELECT_REGISTERED_TABLE, [table_name], |row| {
                 Ok((row.get(0)?, row.get(1)?))
-            })?)
+            })
+            .optional()?
+            .ok_or_else(|| GpkgError::TableNotFound {
+                table_name: table_name.to_string(),
+            })
     }
 
     /// Check whether SQLite gives a value to the primary key of an inserted row.
@@ -1291,8 +1297,8 @@ impl Gpkg {
     ) -> Result<(String, GeometryTypeSpec, DimensionSpec, i32)> {
         let mut stmt = self.conn.prepare(SQL_SELECT_GEOMETRY_COLUMN_META)?;
 
-        let (geometry_column, geometry_type_str, z, m, srs_id) =
-            stmt.query_one([layer_name], |row| {
+        let geometry_column_meta = stmt
+            .query_one([layer_name], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1300,7 +1306,19 @@ impl Gpkg {
                     row.get::<_, i8>(3)?,
                     row.get::<_, i32>(4)?,
                 ))
-            })?;
+            })
+            .optional()?;
+        let Some((geometry_column, geometry_type_str, z, m, srs_id)) = geometry_column_meta else {
+            // A layer can be read without gpkg_contents, so the table may not exist.
+            if self.has_table("gpkg_contents")? && self.table_exists_in_contents(layer_name)? {
+                return Err(GpkgError::MissingGeometryColumn {
+                    layer_name: layer_name.to_string(),
+                });
+            }
+            return Err(GpkgError::TableNotFound {
+                table_name: layer_name.to_string(),
+            });
+        };
 
         let geometry_type = geometry_type_from_str(&geometry_type_str)?;
         let geometry_dimension = DimensionSpec::from_zm(z, m)?;
@@ -1942,6 +1960,73 @@ mod tests {
             matches!(&err, GpkgError::MissingTable { table_name } if table_name == "attrs"),
             "{err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_name_is_reported_as_not_found() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        // A table that is not registered in the metadata is not found, either.
+        gpkg.conn
+            .execute_batch("CREATE TABLE unknown (id INTEGER PRIMARY KEY, geom POINT);")?;
+
+        for (method, err) in [
+            ("get_layer", gpkg.get_layer("unknown").err()),
+            (
+                "get_attribute_table",
+                gpkg.get_attribute_table("unknown").err(),
+            ),
+            ("get_tile_pyramid", gpkg.get_tile_pyramid("unknown").err()),
+            ("delete_layer", gpkg.delete_layer("unknown").err()),
+            (
+                "delete_attribute_table",
+                gpkg.delete_attribute_table("unknown").err(),
+            ),
+            (
+                "delete_tile_pyramid",
+                gpkg.delete_tile_pyramid("unknown").err(),
+            ),
+        ] {
+            assert!(
+                matches!(&err, Some(GpkgError::TableNotFound { table_name }) if table_name == "unknown"),
+                "{method}: {err:?}"
+            );
+        }
+        assert!(gpkg.has_table("unknown")?);
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_layer_is_reported_as_not_found_without_gpkg_contents() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn
+            .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE gpkg_contents;")?;
+
+        let err = gpkg.get_layer("unknown").expect_err("no such layer");
+        assert!(
+            matches!(&err, GpkgError::TableNotFound { table_name } if table_name == "unknown"),
+            "{err:?}"
+        );
+        // This is not about the name, so it's still an SQL error.
+        let err = gpkg
+            .get_attribute_table("unknown")
+            .expect_err("no gpkg_contents");
+        assert!(matches!(&err, GpkgError::Sql(_)), "{err:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn layer_without_geometry_columns_row_is_not_reported_as_not_found() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        register_without_tables(&gpkg)?;
+        gpkg.conn.execute("DELETE FROM gpkg_geometry_columns", [])?;
+
+        for err in [gpkg.get_layer("pts").err(), gpkg.delete_layer("pts").err()] {
+            assert!(
+                matches!(&err, Some(GpkgError::MissingGeometryColumn { layer_name }) if layer_name == "pts"),
+                "{err:?}"
+            );
+        }
         Ok(())
     }
 

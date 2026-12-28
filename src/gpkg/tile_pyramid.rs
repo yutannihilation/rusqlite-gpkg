@@ -179,11 +179,13 @@ impl GpkgTilePyramid {
     /// here, because the bounding box has to be a whole number of tiles.
     /// Returns `None` if the GeoPackage does not record it.
     pub fn extent(&self) -> Result<Option<[f64; 4]>> {
-        let extent: [Option<f64>; 4] =
-            self.conn
-                .query_row(SQL_SELECT_GPKG_CONTENTS_EXTENT, [&self.table_name], |row| {
-                    Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
-                })?;
+        let extent: [Option<f64>; 4] = self
+            .conn
+            .query_row(SQL_SELECT_GPKG_CONTENTS_EXTENT, [&self.table_name], |row| {
+                Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+            })
+            .optional()?
+            .ok_or_else(|| self.not_found())?;
         Ok(match extent {
             [Some(min_x), Some(min_y), Some(max_x), Some(max_y)] => {
                 Some([min_x, min_y, max_x, max_y])
@@ -207,12 +209,18 @@ impl GpkgTilePyramid {
             SQL_UPDATE_GPKG_CONTENTS_EXTENT,
             rusqlite::params![self.table_name, min_x, min_y, max_x, max_y],
         )?;
-        // The tile pyramid was deleted after this handle was created. This is
-        // the same error that `extent()` returns in that case.
         if updated == 0 {
-            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            return Err(self.not_found());
         }
         Ok(())
+    }
+
+    /// The error for a tile pyramid that was deleted after this handle was
+    /// created.
+    fn not_found(&self) -> GpkgError {
+        GpkgError::TableNotFound {
+            table_name: self.table_name.clone(),
+        }
     }
 
     /// Return a tile with its encoded image bytes, or `None` if the tile is
@@ -649,7 +657,16 @@ pub(super) mod tests {
         assert!(gpkg.list_tile_pyramids()?.is_empty());
         assert!(matches!(
             gpkg.get_tile_pyramid(TABLE),
-            Err(GpkgError::Sql(rusqlite::Error::QueryReturnedNoRows))
+            Err(GpkgError::TableNotFound { table_name }) if table_name == TABLE
+        ));
+        // The handles created before the deletion.
+        assert!(matches!(
+            loaded.extent(),
+            Err(GpkgError::TableNotFound { table_name }) if table_name == TABLE
+        ));
+        assert!(matches!(
+            loaded.set_extent([0.0, 0.0, 1.0, 1.0]),
+            Err(GpkgError::TableNotFound { table_name }) if table_name == TABLE
         ));
         assert_eq!(
             count(
