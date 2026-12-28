@@ -252,16 +252,25 @@ impl From<ValueRef<'_>> for Value {
     }
 }
 
+impl ValueRef<'_> {
+    /// The name of the SQLite type, for error messages.
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            ValueRef::Null => "NULL",
+            ValueRef::Integer(_) => "INTEGER",
+            ValueRef::Real(_) => "REAL",
+            ValueRef::Text(_) => "TEXT",
+            ValueRef::Blob(_) => "BLOB",
+        }
+    }
+}
+
 #[inline]
 fn invalid_type(expected: &'static str, value: ValueRef<'_>) -> GpkgError {
-    let actual = match value {
-        ValueRef::Null => "NULL",
-        ValueRef::Integer(_) => "INTEGER",
-        ValueRef::Real(_) => "REAL",
-        ValueRef::Text(_) => "TEXT",
-        ValueRef::Blob(_) => "BLOB",
-    };
-    GpkgError::ValueTypeMismatch { expected, actual }
+    GpkgError::ValueTypeMismatch {
+        expected,
+        actual: value.type_name(),
+    }
 }
 
 // The conversions below accept the same values as those of `Value`.

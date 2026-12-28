@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatchReader};
+use arrow_array::RecordBatchReader;
 use arrow_schema::{FieldRef, SchemaRef};
 
+use super::array_builder::ArrayBuilder;
 use crate::{
-    ColumnSpec, Gpkg, GpkgError, ValueRef,
+    ColumnSpec, Gpkg, GpkgError,
     gpkg::{PagedQuery, read_value},
     ogc_sql::sql_select_attribute_rows,
     types::select_columns,
@@ -133,33 +134,10 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
     }
 
     fn create_record_batch_builder(&self) -> AttributeRecordBatchBuilder {
-        let string_builder = || {
-            arrow_array::builder::StringBuilder::with_capacity(self.batch_size, 8 * self.batch_size)
-        };
-        let builders: Vec<AttributeArrayBuilder> = self
+        let builders = self
             .columns
             .iter()
-            .map(|col| match col.column_type {
-                crate::ColumnType::Boolean => AttributeArrayBuilder::Boolean(
-                    arrow_array::builder::BooleanBuilder::with_capacity(self.batch_size),
-                ),
-                crate::ColumnType::Varchar
-                | crate::ColumnType::Date
-                | crate::ColumnType::Datetime => AttributeArrayBuilder::Varchar(string_builder()),
-                crate::ColumnType::Other => AttributeArrayBuilder::Other(string_builder()),
-                crate::ColumnType::Double => AttributeArrayBuilder::Double(
-                    arrow_array::builder::Float64Builder::with_capacity(self.batch_size),
-                ),
-                crate::ColumnType::Integer => AttributeArrayBuilder::Integer(
-                    arrow_array::builder::Int64Builder::with_capacity(self.batch_size),
-                ),
-                crate::ColumnType::Blob | crate::ColumnType::Geometry => {
-                    AttributeArrayBuilder::Blob(arrow_array::builder::BinaryBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ))
-                }
-            })
+            .map(|col| ArrayBuilder::new(col.column_type, self.batch_size))
             .collect();
 
         AttributeRecordBatchBuilder {
@@ -227,82 +205,9 @@ impl<'a> RecordBatchReader for ArrowGpkgAttributeReader<'a> {
     }
 }
 
-enum AttributeArrayBuilder {
-    Boolean(arrow_array::builder::BooleanBuilder),
-    Varchar(arrow_array::builder::StringBuilder),
-    Double(arrow_array::builder::Float64Builder),
-    Integer(arrow_array::builder::Int64Builder),
-    Blob(arrow_array::builder::BinaryBuilder),
-    /// A `ColumnType::Other` column, whose values are converted to strings.
-    Other(arrow_array::builder::StringBuilder),
-}
-
-impl AttributeArrayBuilder {
-    fn push(&mut self, value: ValueRef<'_>) -> crate::error::Result<()> {
-        match self {
-            AttributeArrayBuilder::Boolean(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Integer(i) => builder.append_value(i == 1),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "INTEGER or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            AttributeArrayBuilder::Varchar(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Text(t) => builder.append_value(t),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "TEXT or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            AttributeArrayBuilder::Double(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Real(f) => builder.append_value(f),
-                // NUMERIC and DECIMAL columns store whole numbers as integers.
-                ValueRef::Integer(i) => builder.append_value(i as f64),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "REAL, INTEGER, or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            AttributeArrayBuilder::Integer(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Integer(i) => builder.append_value(i),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "INTEGER or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            AttributeArrayBuilder::Other(builder) => {
-                builder.append_option(super::value_to_string(value))
-            }
-            AttributeArrayBuilder::Blob(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Blob(b) => builder.append_value(b),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "BLOB or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-        }
-        Ok(())
-    }
-}
-
 struct AttributeRecordBatchBuilder {
     schema_ref: SchemaRef,
-    builders: Vec<AttributeArrayBuilder>,
+    builders: Vec<ArrayBuilder>,
 }
 
 impl AttributeRecordBatchBuilder {
@@ -314,27 +219,10 @@ impl AttributeRecordBatchBuilder {
     }
 
     fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let columns: Vec<ArrayRef> = self
+        let columns = self
             .builders
             .into_iter()
-            .map(|b| match b {
-                AttributeArrayBuilder::Boolean(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Varchar(mut builder)
-                | AttributeArrayBuilder::Other(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Double(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Integer(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Blob(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-            })
+            .map(ArrayBuilder::finish)
             .collect();
 
         Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)

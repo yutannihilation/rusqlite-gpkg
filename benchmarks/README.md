@@ -246,9 +246,9 @@ Reading is where it still loses time, most important first:
 
 1. **`ArrowGpkgReader` is 2 to 3 times slower than GDAL**, which reads on
    several threads, and 1.4 to 1.5 times slower than `geopackage` on a single
-   thread. It copies every value into a `rusqlite::types::Value` before
-   appending it to a builder
-   ([#102](https://github.com/yutannihilation/rusqlite-gpkg/issues/102)), and
+   thread. It copied every value into a `rusqlite::types::Value` before
+   appending it to a builder (fixed after the commit measured here,
+   [#102](https://github.com/yutannihilation/rusqlite-gpkg/issues/102)), and
    it reads on one thread
    ([#139](https://github.com/yutannihilation/rusqlite-gpkg/issues/139)).
 2. **`features()` reaches about 65% of GDAL's speed**, and about a third of the
