@@ -63,6 +63,7 @@
 - Inserting and updating features is faster, especially for geometries with many vertices. The geometry is now encoded only once, and its XY bounding box is stored as the envelope in the GeoPackage geometry header (32 bytes per geometry; not for points and empty geometries). `ST_MinX()`, `ST_MaxX()`, `ST_MinY()`, `ST_MaxY()`, and `ST_IsEmpty()`, which the R-tree triggers call for every row, now read the envelope and visit the coordinates only when there is no envelope.
 - `GpkgLayer::features_batch()`, `ArrowGpkgReader`, and `ArrowGpkgAttributeReader` now find each batch by the primary key instead of `OFFSET`, so the time to read a layer no longer grows with the square of the number of rows. If the primary key is not an `INTEGER PRIMARY KEY` (which GeoPackage requires) and is NULL in the last row of a full batch, the Arrow readers return an error, because they cannot continue from there (#100).
 - Reading from a GeoPackage opened with `Gpkg::open_read_only()` is faster. The connection is now opened with `SQLITE_OPEN_NO_MUTEX`, as `Gpkg::open()` already did, so SQLite no longer takes a mutex on every access to a row or a column (#137).
+- `ArrowGpkgReader` and `ArrowGpkgAttributeReader` are faster, because they no longer make a copy of each value before adding it to the record batch (#102).
 
 ### Fixed
 

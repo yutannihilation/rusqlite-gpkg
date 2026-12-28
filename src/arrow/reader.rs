@@ -6,8 +6,8 @@ use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
 use geoarrow_schema::WkbType;
 
 use crate::{
-    ColumnSpec, Gpkg, GpkgError,
-    gpkg::{PagedQuery, gpkg_geometry_to_wkb_bytes},
+    ColumnSpec, Gpkg, GpkgError, ValueRef,
+    gpkg::{PagedQuery, gpkg_geometry_to_wkb_bytes, read_value},
 };
 
 /// Iterator that yields Arrow `RecordBatch`es of features from a GeoPackage layer.
@@ -252,57 +252,57 @@ enum GpkgArrayBuilder {
 }
 
 impl GpkgArrayBuilder {
-    fn push(&mut self, value: rusqlite::types::Value) -> crate::error::Result<()> {
+    fn push(&mut self, value: ValueRef<'_>) -> crate::error::Result<()> {
         match self {
             GpkgArrayBuilder::Boolean(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Integer(i) => builder.append_value(i == 1),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Integer(i) => builder.append_value(i == 1),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "INTEGER or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: super::value_type_name(other),
                     });
                 }
             },
             GpkgArrayBuilder::Varchar(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Text(t) => builder.append_value(t),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Text(t) => builder.append_value(t),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "TEXT or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: super::value_type_name(other),
                     });
                 }
             },
             GpkgArrayBuilder::Double(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Real(f) => builder.append_value(f),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Real(f) => builder.append_value(f),
                 // NUMERIC and DECIMAL columns store whole numbers as integers.
-                rusqlite::types::Value::Integer(i) => builder.append_value(i as f64),
+                ValueRef::Integer(i) => builder.append_value(i as f64),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "REAL, INTEGER, or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: super::value_type_name(other),
                     });
                 }
             },
             GpkgArrayBuilder::Integer(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Integer(i) => builder.append_value(i),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Integer(i) => builder.append_value(i),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "INTEGER or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: super::value_type_name(other),
                     });
                 }
             },
             GpkgArrayBuilder::Blob(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Blob(b) => builder.append_value(b),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Blob(b) => builder.append_value(b),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "BLOB or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: super::value_type_name(other),
                     });
                 }
             },
@@ -326,13 +326,10 @@ impl GpkgRecordBatchBuilder {
     pub(crate) fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
         for (i, builder) in self.builders.iter_mut().enumerate() {
             let column_index = i + 2;
-            match row.get::<usize, rusqlite::types::Value>(column_index) {
-                Ok(v) => builder.push(v)?,
-                Err(e) => return Err(GpkgError::Sql(e)),
-            }
+            builder.push(read_value(row, column_index)?)?;
         }
 
-        push_geometry(&mut self.geo_builder, row.get(0)?)?;
+        push_geometry(&mut self.geo_builder, read_value(row, 0)?)?;
 
         Ok(())
     }
@@ -366,33 +363,20 @@ impl GpkgRecordBatchBuilder {
     }
 }
 
-fn push_geometry(
-    builder: &mut WkbBuilder<i32>,
-    value: rusqlite::types::Value,
-) -> crate::error::Result<()> {
+fn push_geometry(builder: &mut WkbBuilder<i32>, value: ValueRef<'_>) -> crate::error::Result<()> {
     match value {
-        rusqlite::types::Value::Null => builder.push_wkb(None)?,
-        rusqlite::types::Value::Blob(b) => {
-            builder.push_wkb(Some(gpkg_geometry_to_wkb_bytes(&b)?))?;
+        ValueRef::Null => builder.push_wkb(None)?,
+        ValueRef::Blob(b) => {
+            builder.push_wkb(Some(gpkg_geometry_to_wkb_bytes(b)?))?;
         }
         other => {
             return Err(GpkgError::InvalidArrowValue {
                 expected: "BLOB or NULL",
-                actual: rusqlite_value_type_name(&other),
+                actual: super::value_type_name(other),
             });
         }
     }
     Ok(())
-}
-
-fn rusqlite_value_type_name(value: &rusqlite::types::Value) -> &'static str {
-    match value {
-        rusqlite::types::Value::Null => "NULL",
-        rusqlite::types::Value::Integer(_) => "INTEGER",
-        rusqlite::types::Value::Real(_) => "REAL",
-        rusqlite::types::Value::Text(_) => "TEXT",
-        rusqlite::types::Value::Blob(_) => "BLOB",
-    }
 }
 
 #[cfg(all(test, feature = "arrow"))]
@@ -411,6 +395,32 @@ mod tests {
     use geoarrow_schema::error::GeoArrowError;
     use rusqlite::config::DbConfig;
     use wkb::reader::GeometryType;
+
+    #[test]
+    fn returns_error_for_invalid_utf8() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = [ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        gpkg.create_layer(
+            "t",
+            "geom",
+            wkb::reader::GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        gpkg.conn
+            .execute("INSERT INTO t (name) VALUES (CAST(X'FF' AS TEXT))", [])?;
+
+        let mut reader = ArrowGpkgReader::new(&gpkg, "t", 10)?;
+        let error = reader.next().expect("an item").unwrap_err();
+        assert!(error.to_string().contains("utf-8"), "{error}");
+        // The error ends the iterator.
+        assert!(reader.next().is_none());
+        Ok(())
+    }
 
     #[test]
     fn rejects_zero_batch_size() -> Result<()> {

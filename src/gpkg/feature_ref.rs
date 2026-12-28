@@ -194,7 +194,11 @@ impl<'a> GpkgFeatureRef<'a> {
 const FIRST_PROPERTY_INDEX: usize = 2;
 
 fn read_property<'a>(row: &'a rusqlite::Row<'a>, index: usize) -> Result<ValueRef<'a>> {
-    let column = index + FIRST_PROPERTY_INDEX;
+    read_value(row, index + FIRST_PROPERTY_INDEX)
+}
+
+/// Read a column of a row without copying the value.
+pub(crate) fn read_value<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> Result<ValueRef<'a>> {
     let value = match row.get_ref(column)? {
         rusqlite::types::ValueRef::Null => ValueRef::Null,
         rusqlite::types::ValueRef::Integer(value) => ValueRef::Integer(value),

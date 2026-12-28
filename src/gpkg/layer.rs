@@ -551,7 +551,7 @@ impl GpkgLayer {
     ///   [`Gpkg::to_bytes()`][crate::Gpkg::to_bytes] after `bulk_write()`, not
     ///   in `f`.
     /// - The rebuild reads every geometry of the layer, not only the ones `f`
-    ///   wrote, and holds about 40 bytes of memory per feature. For a few
+    ///   wrote, and holds about 45 bytes of memory per feature. For a few
     ///   changes to a large layer, the usual methods are faster.
     /// - On a layer without a spatial index (e.g. one created by another
     ///   tool without it), this is only the transaction.
@@ -618,7 +618,7 @@ impl GpkgLayer {
     /// makes it smaller and faster to query. [`bulk_write()`][Self::bulk_write]
     /// does this for you.
     ///
-    /// The rebuild is one transaction and needs about 40 bytes of memory per
+    /// The rebuild is one transaction and needs about 45 bytes of memory per
     /// feature. It fails with [`GpkgError::MissingSpatialIndex`] if the layer
     /// has no spatial index.
     ///
