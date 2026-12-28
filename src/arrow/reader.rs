@@ -16,9 +16,14 @@ use crate::{
 /// [`ArrowGpkgReader::new`] and then iterate to receive batches of features.
 /// The reader holds a prepared `rusqlite::Statement`, so it borrows the `Gpkg`
 /// that created it and must not outlive that `Gpkg`.
+///
+/// The columns of the record batches are the primary key (usually `fid`), the property columns, and
+/// the geometry column, in this order. The primary key is an `Int64`, unless the layer has one of
+/// another type, such as text.
 pub struct ArrowGpkgReader<'a> {
     query: PagedQuery<'a>,
-    property_columns: Vec<ColumnSpec>,
+    /// The primary key, followed by the property columns.
+    columns: Vec<ColumnSpec>,
     /// The type of the geometry columns, with the CRS of the layer.
     wkb_type: WkbType,
     batch_size: usize,
@@ -43,8 +48,8 @@ impl<'a> ArrowGpkgReader<'a> {
     /// Create a new Arrow reader for a layer that reads only the given
     /// property columns.
     ///
-    /// The schema has these columns in the given order, followed by the
-    /// geometry column. The other columns are not read from the database. This
+    /// The schema has these columns in the given order, between the primary key
+    /// and the geometry column. The other columns are not read from the database. This
     /// returns [`GpkgError::MissingProperty`] if there is no property column of
     /// a given name.
     ///
@@ -83,15 +88,16 @@ impl<'a> ArrowGpkgReader<'a> {
             None => layer.reader(),
         };
         let query = PagedQuery::new(&gpkg.conn, batch_size, |range| reader.select_sql(range))?;
-        let property_columns = reader.property_columns().to_vec();
         let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id())?;
-        let schema_ref =
-            Self::construct_arrow_schema(&property_columns, layer.geometry_column(), &wkb_type);
+        let columns: Vec<_> = std::iter::once(super::primary_key_to_read(layer.primary_key()))
+            .chain(reader.property_columns().iter().cloned())
+            .collect();
+        let schema_ref = Self::construct_arrow_schema(&columns, layer.geometry_column(), &wkb_type);
 
         Ok(Self {
             query,
             batch_size: batch_size as usize,
-            property_columns,
+            columns,
             wkb_type,
             end_or_invalid_state: false,
             schema_ref,
@@ -99,11 +105,11 @@ impl<'a> ArrowGpkgReader<'a> {
     }
 
     fn construct_arrow_schema(
-        property_columns: &[ColumnSpec],
+        columns: &[ColumnSpec],
         geometry_column: &str,
         wkb_type: &WkbType,
     ) -> SchemaRef {
-        let mut fields: Vec<FieldRef> = property_columns
+        let mut fields: Vec<FieldRef> = columns
             .iter()
             .map(|col| {
                 let field = match col.column_type {
@@ -132,6 +138,7 @@ impl<'a> ArrowGpkgReader<'a> {
             })
             .collect();
 
+        super::mark_primary_key(Arc::make_mut(&mut fields[0]));
         fields.push(Arc::new(super::wkb_field(geometry_column, wkb_type)));
 
         Arc::new(arrow_schema::Schema::new(fields))
@@ -142,7 +149,7 @@ impl<'a> ArrowGpkgReader<'a> {
             arrow_array::builder::StringBuilder::with_capacity(self.batch_size, 8 * self.batch_size)
         };
         let builders: Vec<GpkgArrayBuilder> = self
-            .property_columns
+            .columns
             .iter()
             .map(|col| match col.column_type {
                 crate::ColumnType::Boolean => GpkgArrayBuilder::Boolean(
@@ -325,7 +332,8 @@ struct GpkgRecordBatchBuilder {
 impl GpkgRecordBatchBuilder {
     pub(crate) fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
         for (i, builder) in self.builders.iter_mut().enumerate() {
-            let column_index = i + 2;
+            // Column 0 is the geometry, the primary key and the properties start at column 1.
+            let column_index = i + 1;
             builder.push(read_value(row, column_index)?)?;
         }
 
@@ -510,21 +518,21 @@ mod tests {
         assert_eq!(batches.len(), 2);
         let batch = &batches[1];
         let schema = batch.schema();
-        assert_eq!(field_names(&schema), ["count", "name", "geom"]);
+        assert_eq!(field_names(&schema), ["fid", "count", "name", "geom"]);
 
-        let count = batch.column(0).as_any().downcast_ref::<Int64Array>();
+        let count = batch.column(1).as_any().downcast_ref::<Int64Array>();
         assert_eq!(count.unwrap().value(0), 9);
-        let name = batch.column(1).as_any().downcast_ref::<StringArray>();
+        let name = batch.column(2).as_any().downcast_ref::<StringArray>();
         assert_eq!(name.unwrap().value(0), "beta");
-        let geom = WkbArray::try_from((batch.column(2).as_ref(), schema.field(2)))?;
+        let geom = WkbArray::try_from((batch.column(3).as_ref(), schema.field(3)))?;
         let mut expected = Vec::new();
         wkb::writer::write_geometry(&mut expected, &Point::new(3.0, 4.0), &Default::default())?;
         assert_eq!(geom.value(0)?.buf(), expected);
 
-        // Only the geometry
+        // Only the primary key and the geometry
         let mut reader = ArrowGpkgReader::new_with_columns(&gpkg, "arrow_points", &[], 10)?;
         let batch = reader.next().unwrap()?;
-        assert_eq!(field_names(&batch.schema()), ["geom"]);
+        assert_eq!(field_names(&batch.schema()), ["fid", "geom"]);
         assert_eq!(batch.num_rows(), 2);
 
         assert!(matches!(
@@ -550,34 +558,34 @@ mod tests {
 
         let schema = batch.schema();
         let fields = schema.fields();
-        assert_eq!(fields.len(), 5);
-        assert_eq!(fields[0].name(), "active");
-        assert_eq!(fields[1].name(), "name");
-        assert_eq!(fields[2].name(), "score");
-        assert_eq!(fields[3].name(), "count");
-        assert_eq!(fields[4].name(), "geom");
-        assert_eq!(fields[0].data_type(), &DataType::Boolean);
-        assert_eq!(fields[1].data_type(), &DataType::Utf8);
-        assert_eq!(fields[2].data_type(), &DataType::Float64);
-        assert_eq!(fields[3].data_type(), &DataType::Int64);
+        assert_eq!(fields.len(), 6);
+        assert_eq!(fields[1].name(), "active");
+        assert_eq!(fields[2].name(), "name");
+        assert_eq!(fields[3].name(), "score");
+        assert_eq!(fields[4].name(), "count");
+        assert_eq!(fields[5].name(), "geom");
+        assert_eq!(fields[1].data_type(), &DataType::Boolean);
+        assert_eq!(fields[2].data_type(), &DataType::Utf8);
+        assert_eq!(fields[3].data_type(), &DataType::Float64);
+        assert_eq!(fields[4].data_type(), &DataType::Int64);
 
         let active = batch
-            .column(0)
+            .column(1)
             .as_any()
             .downcast_ref::<BooleanArray>()
             .expect("boolean array");
         let name = batch
-            .column(1)
+            .column(2)
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("string array");
         let score = batch
-            .column(2)
+            .column(3)
             .as_any()
             .downcast_ref::<Float64Array>()
             .expect("float array");
         let count = batch
-            .column(3)
+            .column(4)
             .as_any()
             .downcast_ref::<Int64Array>()
             .expect("int array");
@@ -591,8 +599,8 @@ mod tests {
         assert_eq!(count.value(0), 7);
         assert_eq!(count.value(1), 9);
 
-        let geom_field = fields[4].as_ref();
-        let geom_array = WkbArray::try_from((batch.column(4).as_ref(), geom_field)).unwrap();
+        let geom_field = fields[5].as_ref();
+        let geom_array = WkbArray::try_from((batch.column(5).as_ref(), geom_field)).unwrap();
         let geom = geom_array.value(0).unwrap();
         let mut expected = Vec::new();
         wkb::writer::write_geometry(&mut expected, &Point::new(1.0, 2.0), &Default::default())?;
@@ -634,18 +642,18 @@ mod tests {
 
         let schema = batch.schema();
         let fields = schema.fields();
-        assert_eq!(fields[0].name(), "d");
-        assert_eq!(fields[0].data_type(), &DataType::Utf8);
-        assert_eq!(fields[1].name(), "dt");
+        assert_eq!(fields[1].name(), "d");
         assert_eq!(fields[1].data_type(), &DataType::Utf8);
+        assert_eq!(fields[2].name(), "dt");
+        assert_eq!(fields[2].data_type(), &DataType::Utf8);
 
         let d = batch
-            .column(0)
+            .column(1)
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("string array");
         let dt = batch
-            .column(1)
+            .column(2)
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("string array");
@@ -682,7 +690,7 @@ mod tests {
             let batch = batch?;
             batch_sizes.push(batch.num_rows());
             let array = batch
-                .column(0)
+                .column(1)
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .expect("int array");
@@ -701,7 +709,7 @@ mod tests {
         let mut ranks = Vec::new();
         for batch in ArrowGpkgReader::new(gpkg, "points", batch_size)? {
             let batch = batch?;
-            let array = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            let array = batch.column(1).as_any().downcast_ref::<Int64Array>();
             ranks.extend(array.expect("int array").values());
         }
         Ok(ranks)
@@ -782,12 +790,12 @@ mod tests {
         )?;
 
         let batch = ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap()?;
-        let extra = batch.column(0).as_any().downcast_ref::<StringArray>();
+        let extra = batch.column(1).as_any().downcast_ref::<StringArray>();
         assert_eq!(
             extra.unwrap().iter().collect::<Vec<_>>(),
             [Some("1"), Some("2.0"), Some("text"), None, Some("00AF")]
         );
-        let size = batch.column(1).as_any().downcast_ref::<Int64Array>();
+        let size = batch.column(2).as_any().downcast_ref::<Int64Array>();
         assert_eq!(size.unwrap().values(), &[10, 20, 30, 40, 50]);
 
         Ok(())

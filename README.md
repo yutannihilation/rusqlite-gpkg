@@ -576,6 +576,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The first column is the primary key (usually `fid`), and the last one is the
+geometry. The Arrow writers store this primary key as the `fid` of the new
+layer, so a copy keeps the ids. An id can't be written twice, so remove the
+column (e.g. `batch.remove_column(0)`) to combine layers whose ids overlap.
+
 ### Arrow writer
 
 > [!WARNING]

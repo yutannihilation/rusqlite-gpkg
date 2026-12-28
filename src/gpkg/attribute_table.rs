@@ -17,7 +17,7 @@ pub struct GpkgAttributeTable {
     pub(super) is_read_only: bool,
     // Read-only outside the crate: the cached SQL and index below depend on these.
     pub(super) table_name: String,
-    pub(super) primary_key_column: String,
+    pub(super) primary_key: ColumnSpec,
     pub(super) property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
     /// Whether an inserted row gets a primary key by itself.
@@ -34,7 +34,12 @@ impl GpkgAttributeTable {
 
     /// The name of the primary key column.
     pub fn primary_key_column(&self) -> &str {
-        &self.primary_key_column
+        &self.primary_key().name
+    }
+
+    /// The primary key column with its declared type, which can be any type.
+    pub(crate) fn primary_key(&self) -> &ColumnSpec {
+        &self.primary_key
     }
 
     /// The property columns, in the order of
@@ -50,7 +55,7 @@ impl GpkgAttributeTable {
         let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
         let sql = sql_select_attribute_rows(
             &self.table_name,
-            &self.primary_key_column,
+            &self.primary_key.name,
             columns,
             RowRange::All,
         );
@@ -92,7 +97,7 @@ impl GpkgAttributeTable {
         if !self.is_primary_key_assigned {
             return Err(GpkgError::PrimaryKeyNotAssigned {
                 table_name: self.table_name.clone(),
-                column: self.primary_key_column.clone(),
+                column: self.primary_key.name.clone(),
             });
         }
 
