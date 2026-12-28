@@ -33,6 +33,9 @@
 //! `GpkgLayer::insert` and `GpkgLayer::update` accept any geometry that implements
 //! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`).
 //!
+//! To write many rows to a file, use [`Gpkg::transaction`]; otherwise, every
+//! insert or update is committed on its own, which is slow.
+//!
 //! ## Browser usage
 //!
 //! On `wasm32-unknown-unknown`, you can open with a custom writer (for example an OPFS-backed
@@ -87,9 +90,9 @@
 //! # Ok::<(), rusqlite_gpkg::GpkgError>(())
 //! ```
 //!
-//! To write many features, wrap the writes in `GpkgLayer::bulk_write`. The
-//! writes become one transaction, and the R-tree spatial index is rebuilt once
-//! at the end instead of being updated on every write.
+//! To write many features to one layer, wrap the writes in
+//! `GpkgLayer::bulk_write`. It is a transaction, too, but the R-tree spatial
+//! index is rebuilt once at the end instead of being updated on every write.
 //!
 //! ```no_run
 //! use geo_types::Point;
