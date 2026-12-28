@@ -39,6 +39,9 @@ CREATE TABLE gpkg_extensions (
 // whose names differ only in case (e.g. a stale one). Where rows of a single
 // name are expected, `ORDER BY table_name = ?1 DESC LIMIT 1` prefers the exact
 // spelling.
+//
+// `GpkgTilePyramid` and the Arrow writer hold the name as registered, so the
+// queries only they use compare it as is.
 
 pub(crate) const SQL_LIST_LAYERS: &str =
     "SELECT table_name FROM gpkg_contents WHERE data_type = 'features'";
@@ -49,14 +52,8 @@ pub(crate) const SQL_LIST_ATTRIBUTE_TABLES: &str =
 pub(crate) const SQL_LIST_TILE_PYRAMIDS: &str =
     "SELECT table_name FROM gpkg_contents WHERE data_type = 'tiles'";
 
-pub(crate) const SQL_SELECT_TABLE_NAME: &str = "
-SELECT table_name FROM gpkg_contents
-WHERE table_name = ?1 COLLATE NOCASE
-ORDER BY table_name = ?1 DESC LIMIT 1
-";
-
-pub(crate) const SQL_SELECT_DATA_TYPE: &str = "
-SELECT data_type FROM gpkg_contents
+pub(crate) const SQL_SELECT_REGISTERED_TABLE: &str = "
+SELECT table_name, data_type FROM gpkg_contents
 WHERE table_name = ?1 COLLATE NOCASE
 ORDER BY table_name = ?1 DESC LIMIT 1
 ";
@@ -93,12 +90,14 @@ VALUES
 
 #[cfg(feature = "arrow")]
 pub(crate) const SQL_SET_Z_OPTIONAL: &str =
-    "UPDATE gpkg_geometry_columns SET z = 2 WHERE table_name = ?1 COLLATE NOCASE";
+    "UPDATE gpkg_geometry_columns SET z = 2 WHERE table_name = ?1";
 
 #[cfg(feature = "arrow")]
 pub(crate) const SQL_SET_M_OPTIONAL: &str =
-    "UPDATE gpkg_geometry_columns SET m = 2 WHERE table_name = ?1 COLLATE NOCASE";
+    "UPDATE gpkg_geometry_columns SET m = 2 WHERE table_name = ?1";
 
+// This has no LIMIT on the rows of the chosen name, so that a (non-conforming)
+// table with several geometry columns is an error.
 pub(crate) const SQL_SELECT_GEOMETRY_COLUMN_META: &str = "
 SELECT column_name, geometry_type_name, z, m, srs_id
 FROM gpkg_geometry_columns
@@ -113,7 +112,7 @@ WHERE table_name = (
 // layer. It follows what GDAL's GeoPackage driver does on layer deletion.
 
 // Some GeoPackage tables are optional, so check before touching them.
-pub(crate) const SQL_TABLE_EXISTS: &str = "
+const SQL_TABLE_EXISTS: &str = "
 SELECT EXISTS(
   SELECT 1 FROM sqlite_master
   WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE
@@ -729,16 +728,13 @@ WHERE table_name = (
 ORDER BY zoom_level
 ";
 
-pub(crate) const SQL_SELECT_GPKG_CONTENTS_EXTENT: &str = "
-SELECT min_x, min_y, max_x, max_y FROM gpkg_contents
-WHERE table_name = ?1 COLLATE NOCASE
-ORDER BY table_name = ?1 DESC LIMIT 1
-";
+pub(crate) const SQL_SELECT_GPKG_CONTENTS_EXTENT: &str =
+    "SELECT min_x, min_y, max_x, max_y FROM gpkg_contents WHERE table_name = ?1";
 
 pub(crate) const SQL_UPDATE_GPKG_CONTENTS_EXTENT: &str = "
 UPDATE gpkg_contents
 SET min_x = ?2, min_y = ?3, max_x = ?4, max_y = ?5
-WHERE table_name = ?1 COLLATE NOCASE
+WHERE table_name = ?1
 ";
 
 // A tile pyramid table name also appears inside the string literals of the
@@ -845,7 +841,8 @@ pub(crate) fn sql_select_tile_indices(table: &str) -> String {
 }
 
 pub(crate) fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
-    conn.query_row(SQL_TABLE_EXISTS, [table], |row| row.get(0))
+    conn.prepare_cached(SQL_TABLE_EXISTS)?
+        .query_row([table], |row| row.get(0))
 }
 
 // GeoPackage allows a tile pyramid to be an SQL view (Requirement 153).

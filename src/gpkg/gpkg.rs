@@ -10,13 +10,12 @@ use crate::ogc_sql::{
     SQL_DELETE_GPKGEXT_RELATIONS, SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
     SQL_INSERT_GPKG_CONTENTS_TILES, SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_INSERT_GPKG_TILE_MATRIX,
     SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
-    SQL_LIST_TILE_PYRAMIDS, SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_DATA_TYPE,
-    SQL_SELECT_GEOMETRY_COLUMN_META, SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE,
-    SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_TABLE_NAME,
-    SQL_TABLE_COLUMNS, SQL_TABLE_EXISTS, ensure_tile_metadata_tables, execute_rtree_sqls,
-    gpkg_rtree_drop_sql, initialize_gpkg, is_view, register_tile_extension, rtree_name,
-    sql_create_table, sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers,
-    sql_drop_table, sql_drop_tile_pyramid_table, table_exists,
+    SQL_LIST_TILE_PYRAMIDS, SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_GEOMETRY_COLUMN_META,
+    SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE, SQL_SELECT_GPKG_TILE_MATRIX,
+    SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_REGISTERED_TABLE, SQL_TABLE_COLUMNS,
+    ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg, is_view,
+    register_tile_extension, rtree_name, sql_create_table, sql_create_tile_pyramid_table,
+    sql_create_tile_pyramid_triggers, sql_drop_table, sql_drop_tile_pyramid_table, table_exists,
 };
 use crate::sql_functions::register_spatial_functions;
 use crate::types::{
@@ -271,15 +270,12 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn get_layer(&self, layer_name: &str) -> Result<GpkgLayer> {
-        // A layer can be read without gpkg_contents, so a failure here (and in
-        // the guard below) is not an error.
-        let layer_name = self
-            .registered_table_name(layer_name)
-            .unwrap_or_else(|_| layer_name.to_string());
-        let layer_name = layer_name.as_str();
+        // A layer can be read without gpkg_contents, so a failure here is not an error.
+        let registered = self.registered_table(layer_name).ok();
+        let layer_name = registered.as_ref().map_or(layer_name, |(name, _)| name);
 
         // Guard: if this table exists but is not a feature layer, give a clear error.
-        if let Ok(data_type) = self.get_data_type(layer_name)
+        if let Some((_, data_type)) = &registered
             && data_type != "features"
         {
             if data_type == "attributes" {
@@ -289,7 +285,7 @@ impl Gpkg {
             }
             return Err(GpkgError::UnsupportedDataType {
                 layer_name: layer_name.to_string(),
-                data_type,
+                data_type: data_type.clone(),
             });
         }
 
@@ -466,7 +462,7 @@ impl Gpkg {
         }
 
         // Guard: don't try to delete non-feature tables via delete_layer.
-        if let Ok(data_type) = self.get_data_type(layer_name)
+        if let Ok((_, data_type)) = self.registered_table(layer_name)
             && data_type != "features"
         {
             if data_type == "attributes" {
@@ -693,10 +689,8 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn get_attribute_table(&self, table_name: &str) -> Result<GpkgAttributeTable> {
-        let table_name = self.registered_table_name(table_name)?;
+        let (table_name, data_type) = self.registered_table(table_name)?;
         let table_name = table_name.as_str();
-
-        let data_type = self.get_data_type(table_name)?;
         if data_type != "attributes" {
             if data_type == "features" {
                 return Err(GpkgError::NotAnAttributeTable {
@@ -814,7 +808,7 @@ impl Gpkg {
             return Err(GpkgError::ReadOnly);
         }
 
-        let data_type = self.get_data_type(table_name)?;
+        let (_, data_type) = self.registered_table(table_name)?;
         if data_type != "attributes" {
             if data_type == "features" {
                 return Err(GpkgError::NotAnAttributeTable {
@@ -834,11 +828,7 @@ impl Gpkg {
 
     /// Check whether a table (or view) exists in the database.
     fn has_table(&self, table_name: &str) -> Result<bool> {
-        let exists: i64 = self
-            .conn
-            .prepare_cached(SQL_TABLE_EXISTS)?
-            .query_row([table_name], |row| row.get(0))?;
-        Ok(exists == 1)
+        Ok(table_exists(&self.conn, table_name)?)
     }
 
     /// List the names of the tile pyramids (tables with `data_type = 'tiles'`).
@@ -876,10 +866,8 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn get_tile_pyramid(&self, table_name: &str) -> Result<GpkgTilePyramid> {
-        let table_name = self.registered_table_name(table_name)?;
+        let table_name = self.ensure_tile_pyramid(table_name)?;
         let table_name = table_name.as_str();
-
-        self.ensure_tile_pyramid(table_name)?;
 
         let mut tile_matrix_set = self
             .conn
@@ -1091,11 +1079,12 @@ impl Gpkg {
         Ok(())
     }
 
-    /// Check that a table is registered in `gpkg_contents` as a tile pyramid.
-    fn ensure_tile_pyramid(&self, table_name: &str) -> Result<()> {
-        let data_type = self.get_data_type(table_name)?;
+    /// Check that a table is registered in `gpkg_contents` as a tile pyramid,
+    /// and return the name as registered.
+    fn ensure_tile_pyramid(&self, table_name: &str) -> Result<String> {
+        let (registered_name, data_type) = self.registered_table(table_name)?;
         match data_type.as_str() {
-            "tiles" => Ok(()),
+            "tiles" => Ok(registered_name),
             "features" | "attributes" => Err(GpkgError::NotATilePyramid {
                 table_name: table_name.to_string(),
             }),
@@ -1104,16 +1093,6 @@ impl Gpkg {
                 data_type,
             }),
         }
-    }
-
-    /// The spelling of a table name in `gpkg_contents`, which can differ from
-    /// the given one in case. A name that is not registered is returned as is.
-    fn registered_table_name(&self, table_name: &str) -> Result<String> {
-        let registered = self
-            .conn
-            .query_row(SQL_SELECT_TABLE_NAME, [table_name], |row| row.get(0))
-            .optional()?;
-        Ok(registered.unwrap_or_else(|| table_name.to_string()))
     }
 
     /// Check whether a table name already exists in `gpkg_contents` (any data_type).
@@ -1126,11 +1105,14 @@ impl Gpkg {
         Ok(exists == 1)
     }
 
-    /// Look up the `data_type` for a table in `gpkg_contents`.
-    pub(crate) fn get_data_type(&self, table_name: &str) -> Result<String> {
-        let mut stmt = self.conn.prepare(SQL_SELECT_DATA_TYPE)?;
-        let data_type = stmt.query_one([table_name], |row| row.get::<_, String>(0))?;
-        Ok(data_type)
+    /// Look up a table in `gpkg_contents`. Returns the name as registered, which
+    /// can differ from the given one in case, and the `data_type`.
+    fn registered_table(&self, table_name: &str) -> Result<(String, String)> {
+        Ok(self
+            .conn
+            .query_row(SQL_SELECT_REGISTERED_TABLE, [table_name], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?)
     }
 
     /// Resolve column specs for an attribute table (no geometry column expected).
@@ -1865,30 +1847,28 @@ mod tests {
         let tile_matrix_set =
             TileMatrixSet::for_raster(4326, [139.0, 35.0, 140.0, 36.0], (512, 512), 256)?;
         let gpkg = Gpkg::open_in_memory()?;
-        // Stale rows, which come before the ones of the actual tables.
-        gpkg.conn.execute_batch(
-            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
-             VALUES ('POINTS', 'attributes', 'stale1', 4326),
-                    ('OBSERVATIONS', 'features', 'stale2', 4326),
-                    ('IMAGERY', 'features', 'stale3', 4326);
-             INSERT INTO gpkg_geometry_columns VALUES ('POINTS', 'old', 'POINT', 4326, 0, 0);
-             INSERT INTO gpkg_tile_matrix_set VALUES ('IMAGERY', 4326, 0, 0, 1, 1);
-             INSERT INTO gpkg_tile_matrix VALUES ('IMAGERY', 0, 1, 1, 256, 256, 1, 1);
-             CREATE TABLE points (fid INTEGER PRIMARY KEY, geom POINT);
-             CREATE TABLE observations (fid INTEGER PRIMARY KEY);
-             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
-             VALUES ('points', 'features', 'points', 4326),
-                    ('observations', 'attributes', 'observations', NULL);
-             INSERT INTO gpkg_geometry_columns VALUES ('points', 'geom', 'POINT', 4326, 0, 0);",
+        gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[],
         )?;
-        // `create_tile_pyramid()` rejects the name, so rename the rows of another one.
-        gpkg.create_tile_pyramid("tmp", &tile_matrix_set)?;
+        gpkg.create_attribute_table("observations", &[])?;
+        gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+        // Stale rows. The negative rowids put them before the actual ones.
         gpkg.conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             ALTER TABLE tmp RENAME TO imagery;
-             UPDATE gpkg_contents SET table_name = 'imagery' WHERE table_name = 'tmp';
-             UPDATE gpkg_tile_matrix_set SET table_name = 'imagery' WHERE table_name = 'tmp';
-             UPDATE gpkg_tile_matrix SET table_name = 'imagery' WHERE table_name = 'tmp';",
+            "INSERT INTO gpkg_contents (rowid, table_name, data_type, identifier, srs_id)
+             VALUES (-3, 'POINTS', 'attributes', 'stale1', 4326),
+                    (-2, 'OBSERVATIONS', 'features', 'stale2', 4326),
+                    (-1, 'IMAGERY', 'features', 'stale3', 4326);
+             INSERT INTO gpkg_geometry_columns
+               (rowid, table_name, column_name, geometry_type_name, srs_id, z, m)
+             VALUES (-1, 'POINTS', 'old', 'POINT', 4326, 0, 0);
+             INSERT INTO gpkg_tile_matrix_set (rowid, table_name, srs_id, min_x, min_y, max_x, max_y)
+             VALUES (-1, 'IMAGERY', 4326, 0, 0, 1, 1);
+             INSERT INTO gpkg_tile_matrix VALUES ('IMAGERY', 0, 1, 1, 256, 256, 1, 1);",
         )?;
 
         let layer = gpkg.get_layer("points")?;
