@@ -15,8 +15,7 @@
   - `TileMatrixSet::for_raster()` builds the tile matrix set of a raster from its extent, its size in pixels, and the tile size, laid out the way GDAL does. `TileMatrixSet::web_mercator()` builds the tile matrix set of web map tiles (XYZ tiles, MBTiles).
   - `put_tile()` rejects an image whose size in pixels differs from the tile size of the zoom level. The size is read from the image header; the image is not decoded.
   - The `gpkg_webp` extension is declared when a WebP tile is stored, and the `gpkg_zoom_other` extension when zoom levels differ by a factor other than 2.
-- `Gpkg::transaction()` runs a function in a transaction. Writing many rows to a file in one transaction is much faster than committing each row, which is what `insert()` and `update()` do outside a transaction. Transactions can be nested. If SQLite rolls back the transaction by itself (e.g. because of a full disk), the following writes in it fail with the new `GpkgError::TransactionRolledBack`.
-- `GpkgLayer::bulk_write()` runs a closure in a transaction with the maintenance of the R-tree spatial index put off, for writing many features. The index is rebuilt once at the end instead of being updated on every write. If the closure fails, everything is rolled back.
+- `GpkgLayer::bulk_write()` runs a closure in a transaction with the maintenance of the R-tree spatial index put off, for writing many features. The index is rebuilt once at the end instead of being updated on every write. If the closure fails, everything is rolled back. If the closure ignores an error on which SQLite rolls back the transaction by itself (e.g. a full disk), `bulk_write()` returns the new `GpkgError::TransactionRolledBack`.
   - `GpkgLayer::rebuild_spatial_index()` rebuilds the index of a layer in the same way. It returns the new `GpkgError::MissingSpatialIndex` if the layer has none.
 
 ### Changed

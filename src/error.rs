@@ -163,8 +163,8 @@ pub enum GpkgError {
     },
     ReadOnly,
     /// SQLite rolled back the whole transaction by itself because of an earlier error (e.g. a
-    /// full disk), so nothing can be written until [`Gpkg::transaction`][crate::Gpkg::transaction]
-    /// returns.
+    /// full disk), and the closure of [`GpkgLayer::bulk_write`][crate::GpkgLayer::bulk_write]
+    /// ignored that error.
     TransactionRolledBack,
 }
 
