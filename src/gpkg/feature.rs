@@ -1,9 +1,6 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
-use geo_traits::{
-    GeometryCollectionTrait, GeometryTrait, GeometryType, MultiLineStringTrait, MultiPointTrait,
-    MultiPolygonTrait,
-};
+use geo_traits::{GeometryCollectionTrait, GeometryTrait, GeometryType};
 use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Wkb;
@@ -185,7 +182,6 @@ pub(crate) fn wkb_to_gpkg_geometry(wkb: &Wkb<'_>, srs_id: u32) -> Result<Vec<u8>
 
 /// The flags in the geometry type of EWKB: Z, M, and SRID.
 const EWKB_FLAGS: u32 = 0xE000_0000;
-const EWKB_FLAG_SRID: u32 = 0x2000_0000;
 
 /// Return the EWKB flags of the WKB geometry that `buf` starts with. They are 0
 /// if it is ISO WKB.
@@ -197,7 +193,7 @@ fn ewkb_flags(buf: &[u8]) -> Result<u32> {
     let code = match *buf {
         [0, a, b, c, d, ..] => u32::from_be_bytes([a, b, c, d]),
         [1, a, b, c, d, ..] => u32::from_le_bytes([a, b, c, d]),
-        // The reader has already checked the header of the outermost geometry.
+        // Not reachable, because the reader has already checked the header.
         _ => {
             return Err(GpkgError::UnsupportedGeometryType(
                 "WKB geometry with an invalid header".to_string(),
@@ -214,41 +210,18 @@ fn ewkb_flags(buf: &[u8]) -> Result<u32> {
     Ok(code & EWKB_FLAGS)
 }
 
-/// Check whether a geometry, or any geometry in it, is EWKB. This fails if there
-/// is one that can't be stored.
+/// Check whether a geometry is EWKB. This fails if it is, or contains, one of an
+/// unsupported type.
+///
+/// Writers of EWKB set the flags on the outermost geometry whenever they set
+/// them on any member, so the members of Multi* geometries, whose types are
+/// fixed, are not checked. Those of a collection are, because they can be curves.
 fn contains_ewkb(wkb: &Wkb<'_>) -> Result<bool> {
     let mut is_ewkb = ewkb_flags(wkb.buf())? != 0;
-    match wkb.as_type() {
-        GeometryType::MultiPoint(points) => {
-            for i in 0..points.num_points() {
-                let offset = points.point_offset(i as u64) as usize;
-                let flags = ewkb_flags(&points.buf()[offset..])?;
-                // The reader assumes that the points don't have an SRID, so it
-                // would misread them.
-                if flags & EWKB_FLAG_SRID != 0 {
-                    return Err(GpkgError::UnsupportedGeometryType(
-                        "EWKB MultiPoint whose points have an SRID".to_string(),
-                    ));
-                }
-                is_ewkb |= flags != 0;
-            }
+    if let GeometryType::GeometryCollection(collection) = wkb.as_type() {
+        for geometry in collection.geometries() {
+            is_ewkb |= contains_ewkb(geometry)?;
         }
-        GeometryType::MultiLineString(lines) => {
-            for line in lines.line_strings() {
-                is_ewkb |= ewkb_flags(line.buf())? != 0;
-            }
-        }
-        GeometryType::MultiPolygon(polygons) => {
-            for polygon in polygons.polygons() {
-                is_ewkb |= ewkb_flags(polygon.buf())? != 0;
-            }
-        }
-        GeometryType::GeometryCollection(collection) => {
-            for geometry in collection.geometries() {
-                is_ewkb |= contains_ewkb(geometry)?;
-            }
-        }
-        _ => {}
     }
     Ok(is_ewkb)
 }
@@ -260,7 +233,7 @@ mod tests {
     };
     use crate::error::GpkgError;
     use crate::{Result, Value};
-    use geo_types::{Geometry, GeometryCollection, LineString, MultiPoint, Point, Polygon};
+    use geo_types::{Geometry, GeometryCollection, LineString, Point};
     use wkb::reader::Wkb;
 
     #[test]
@@ -348,25 +321,17 @@ mod tests {
     }
 
     #[test]
-    fn converts_ewkb_nested_in_iso_wkb() -> Result<()> {
+    fn converts_ewkb_in_collection() -> Result<()> {
         let one = &1u32.to_le_bytes();
         let line = LineString::from(vec![(0.0, 0.0), (1.0, 2.0)]);
-        let polygon = Polygon::new(
-            LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]),
-            vec![],
-        );
-        for (code, member) in [
-            (5, Geometry::from(line.clone())),
-            (6, polygon.into()),
-            (7, Point::new(1.0, 2.0).into()),
-            (7, line.into()),
-            (7, MultiPoint::from(vec![(1.0, 2.0), (3.0, 4.0)]).into()),
-        ] {
+        for member in [Geometry::from(Point::new(1.0, 2.0)), line.into()] {
             let member = iso_wkb(member);
-            let expected = raw_wkb(code, &[one, &member]);
+            let expected = raw_wkb(7, &[one, &member]);
             assert_eq!(convert(&expected)?, expected);
 
-            let ewkb = raw_wkb(code, &[one, &with_srid(&member)]);
+            // Usually, the SRID is only on the outermost geometry.
+            assert_eq!(convert(&with_srid(&expected))?, expected);
+            let ewkb = raw_wkb(7, &[one, &with_srid(&member)]);
             assert_eq!(convert(&ewkb)?, expected);
 
             // Nested more deeply
@@ -378,7 +343,7 @@ mod tests {
 
     #[test]
     fn converts_ewkb_multi_point() -> Result<()> {
-        // PostGIS sets the Z flag also on the points, but the SRID only on the whole.
+        // GEOS sets the Z flag also on the points, but the SRID only on the whole.
         let coords: Vec<u8> = [1.0f64, 2.0, 3.0]
             .iter()
             .flat_map(|v| v.to_le_bytes())
@@ -390,11 +355,6 @@ mod tests {
         ));
         let expected = raw_wkb(1004, &[one, &raw_wkb(1001, &[&coords])]);
         assert_eq!(convert(&ewkb)?, expected);
-
-        // The reader can't read this.
-        let point = with_srid(&iso_wkb(Point::new(1.0, 2.0)));
-        let result = convert(&raw_wkb(4, &[one, &point]));
-        assert!(matches!(result, Err(GpkgError::UnsupportedGeometryType(_))));
         Ok(())
     }
 
