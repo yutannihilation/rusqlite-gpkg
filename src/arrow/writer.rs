@@ -831,7 +831,7 @@ mod tests {
         let gpkg = Gpkg::open_in_memory()?;
 
         let geom_array = make_wkb_array(&[(1.0, 2.0)]);
-        let score_array = Arc::new(Float64Array::from(vec![3.14]));
+        let score_array = Arc::new(Float64Array::from(vec![1.25]));
 
         let schema = Arc::new(Schema::new(vec![
             Arc::new(wkb_field_4326()),
@@ -848,7 +848,7 @@ mod tests {
         let features = layer.features()?;
         assert_eq!(features.len(), 1);
         let score: f64 = features[0].property("score").unwrap().try_into()?;
-        assert!((score - 3.14).abs() < f64::EPSILON);
+        assert!((score - 1.25).abs() < f64::EPSILON);
 
         Ok(())
     }

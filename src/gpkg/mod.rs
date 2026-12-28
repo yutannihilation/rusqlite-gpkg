@@ -13,6 +13,7 @@ mod attribute_table;
 mod batch_iterator;
 mod feature;
 mod feature_ref;
+#[allow(clippy::module_inception)]
 mod gpkg;
 mod layer;
 mod maybe_geometry;
