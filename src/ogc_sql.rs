@@ -334,18 +334,23 @@ where
 }
 
 pub(crate) fn initialize_gpkg(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    // Rolled back on drop unless committed, so a failure in any step doesn't
+    // leave a half-initialized GeoPackage. This runs only on a connection that
+    // was just opened, so no transaction is active yet.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+
     // 0x47504B47 = ASCII "GPKG" (GeoPackage 1.2+)
-    conn.execute_batch("PRAGMA application_id = 0x47504B47;")?;
+    tx.execute_batch("PRAGMA application_id = 0x47504B47;")?;
     // 10400 = spec version 1.4.0 in MMNNPP format
-    conn.execute_batch("PRAGMA user_version = 10400;")?;
-    conn.execute_batch(SQL_GPKG_SPATIAL_REF_SYS)?;
-    register_default_srs_ids(conn)?;
-    conn.execute_batch(SQL_GPKG_CONTENTS)?;
-    conn.execute_batch(SQL_GPKG_GEOMETRY_COLUMNS)?;
-    conn.execute_batch(SQL_GPKG_TILE_MATRIX_SET)?;
-    conn.execute_batch(SQL_GPKG_TILE_MATRIX)?;
-    conn.execute_batch(SQL_GPKG_EXTENSIONS)?;
-    Ok(())
+    tx.execute_batch("PRAGMA user_version = 10400;")?;
+    tx.execute_batch(SQL_GPKG_SPATIAL_REF_SYS)?;
+    register_default_srs_ids(&tx)?;
+    tx.execute_batch(SQL_GPKG_CONTENTS)?;
+    tx.execute_batch(SQL_GPKG_GEOMETRY_COLUMNS)?;
+    tx.execute_batch(SQL_GPKG_TILE_MATRIX_SET)?;
+    tx.execute_batch(SQL_GPKG_TILE_MATRIX)?;
+    tx.execute_batch(SQL_GPKG_EXTENSIONS)?;
+    tx.commit()
 }
 
 // gpkg_geometry_columns: identifies geometry columns and geometry types for
