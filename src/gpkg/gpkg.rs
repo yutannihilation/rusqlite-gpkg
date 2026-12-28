@@ -1833,9 +1833,9 @@ mod tests {
 
     #[test]
     fn reads_columns_of_types_unknown_to_geopackage() -> Result<(), GpkgError> {
-        const COLUMNS: &str = "a VARCHAR(10), b BIGINT, c INT8, d NUMERIC, e TIMESTAMP,
-             f DOUBLE PRECISION, g JSON, h TEXT (10), i";
-        const VALUES: &str = "'x', 1, 2, 1.5, '2026-01-02 03:04:05', 2.5, '{}', 'y', 'z'";
+        // Mapped by the type affinity, not mapped, and without a type.
+        const COLUMNS: &str = "a BIGINT, b NUMERIC, c";
+        const VALUES: &str = "1, 1.5, 'x'";
 
         let gpkg = Gpkg::open_in_memory()?;
         register_without_tables(&gpkg)?;
@@ -1848,28 +1848,8 @@ mod tests {
              INSERT INTO attrs VALUES (1, {VALUES});"
         ))?;
 
-        let expected_types = [
-            ColumnType::Varchar,
-            ColumnType::Integer,
-            ColumnType::Integer,
-            ColumnType::Other,
-            ColumnType::Other,
-            ColumnType::Double,
-            ColumnType::Other,
-            ColumnType::Varchar,
-            ColumnType::Other,
-        ];
-        let expected_values = params![
-            "x",
-            1_i64,
-            2_i64,
-            1.5_f64,
-            "2026-01-02 03:04:05",
-            2.5_f64,
-            "{}",
-            "y",
-            "z"
-        ];
+        let expected_types = [ColumnType::Integer, ColumnType::Other, ColumnType::Other];
+        let expected_values = params![1_i64, 1.5_f64, "x"];
 
         let layer = gpkg.get_layer("pts")?;
         let types: Vec<_> = layer

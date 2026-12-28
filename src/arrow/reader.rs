@@ -89,16 +89,14 @@ impl<'a> ArrowGpkgReader<'a> {
                     crate::ColumnType::Boolean => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Boolean, true)
                     }
-                    crate::ColumnType::Varchar => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
-                    }
                     crate::ColumnType::Double => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Float64, true)
                     }
                     crate::ColumnType::Integer => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Int64, true)
                     }
-                    crate::ColumnType::Date
+                    crate::ColumnType::Varchar
+                    | crate::ColumnType::Date
                     | crate::ColumnType::Datetime
                     | crate::ColumnType::Other => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
@@ -119,6 +117,9 @@ impl<'a> ArrowGpkgReader<'a> {
     }
 
     fn create_record_batch_builder(&self) -> GpkgRecordBatchBuilder {
+        let string_builder = || {
+            arrow_array::builder::StringBuilder::with_capacity(self.batch_size, 8 * self.batch_size)
+        };
         let builders: Vec<GpkgArrayBuilder> = self
             .property_columns
             .iter()
@@ -126,32 +127,18 @@ impl<'a> ArrowGpkgReader<'a> {
                 crate::ColumnType::Boolean => GpkgArrayBuilder::Boolean(
                     arrow_array::builder::BooleanBuilder::with_capacity(self.batch_size),
                 ),
-                crate::ColumnType::Varchar => {
-                    GpkgArrayBuilder::Varchar(arrow_array::builder::StringBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ))
-                }
+                crate::ColumnType::Varchar
+                | crate::ColumnType::Date
+                | crate::ColumnType::Datetime => GpkgArrayBuilder::Varchar(string_builder()),
+                crate::ColumnType::Other => GpkgArrayBuilder::Other(string_builder()),
                 crate::ColumnType::Double => GpkgArrayBuilder::Double(
                     arrow_array::builder::Float64Builder::with_capacity(self.batch_size),
                 ),
                 crate::ColumnType::Integer => GpkgArrayBuilder::Integer(
                     arrow_array::builder::Int64Builder::with_capacity(self.batch_size),
                 ),
-                crate::ColumnType::Date | crate::ColumnType::Datetime => {
-                    GpkgArrayBuilder::Varchar(arrow_array::builder::StringBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ))
-                }
                 crate::ColumnType::Blob => {
                     GpkgArrayBuilder::Blob(arrow_array::builder::BinaryBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ))
-                }
-                crate::ColumnType::Other => {
-                    GpkgArrayBuilder::Other(arrow_array::builder::StringBuilder::with_capacity(
                         self.batch_size,
                         8 * self.batch_size,
                     ))
@@ -371,7 +358,7 @@ impl GpkgRecordBatchBuilder {
                 GpkgArrayBuilder::Boolean(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
-                GpkgArrayBuilder::Varchar(mut builder) => {
+                GpkgArrayBuilder::Varchar(mut builder) | GpkgArrayBuilder::Other(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 GpkgArrayBuilder::Double(mut builder) => {
@@ -381,9 +368,6 @@ impl GpkgRecordBatchBuilder {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 GpkgArrayBuilder::Blob(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Other(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 GpkgArrayBuilder::Geometry(builder) => builder.finish().into_array_ref(),

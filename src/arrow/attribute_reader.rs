@@ -60,16 +60,14 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                     crate::ColumnType::Boolean => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Boolean, true)
                     }
-                    crate::ColumnType::Varchar => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
-                    }
                     crate::ColumnType::Double => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Float64, true)
                     }
                     crate::ColumnType::Integer => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Int64, true)
                     }
-                    crate::ColumnType::Date
+                    crate::ColumnType::Varchar
+                    | crate::ColumnType::Date
                     | crate::ColumnType::Datetime
                     | crate::ColumnType::Other => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
@@ -90,6 +88,9 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
     }
 
     fn create_record_batch_builder(&self) -> AttributeRecordBatchBuilder {
+        let string_builder = || {
+            arrow_array::builder::StringBuilder::with_capacity(self.batch_size, 8 * self.batch_size)
+        };
         let builders: Vec<AttributeArrayBuilder> = self
             .property_columns
             .iter()
@@ -99,18 +100,8 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                 ),
                 crate::ColumnType::Varchar
                 | crate::ColumnType::Date
-                | crate::ColumnType::Datetime => AttributeArrayBuilder::Varchar(
-                    arrow_array::builder::StringBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ),
-                ),
-                crate::ColumnType::Other => AttributeArrayBuilder::Other(
-                    arrow_array::builder::StringBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ),
-                ),
+                | crate::ColumnType::Datetime => AttributeArrayBuilder::Varchar(string_builder()),
+                crate::ColumnType::Other => AttributeArrayBuilder::Other(string_builder()),
                 crate::ColumnType::Double => AttributeArrayBuilder::Double(
                     arrow_array::builder::Float64Builder::with_capacity(self.batch_size),
                 ),
@@ -298,16 +289,14 @@ impl AttributeRecordBatchBuilder {
                 AttributeArrayBuilder::Boolean(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
-                AttributeArrayBuilder::Varchar(mut builder) => {
+                AttributeArrayBuilder::Varchar(mut builder)
+                | AttributeArrayBuilder::Other(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 AttributeArrayBuilder::Double(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 AttributeArrayBuilder::Integer(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Other(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 AttributeArrayBuilder::Blob(mut builder) => {
