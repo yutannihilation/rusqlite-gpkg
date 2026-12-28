@@ -41,9 +41,9 @@
 - **Breaking:** `GpkgError` is now `#[non_exhaustive]`, so that adding a variant is no longer a breaking change. A `match` on it needs a wildcard arm (#114).
 - **Breaking:** `GpkgError::GeoArrow` now wraps `geoarrow_schema::error::GeoArrowError` instead of the message as a `String`, and returns it from `source()`. It is no longer used for errors that don't come from GeoArrow, which have new variants (#114):
   - `UnsupportedArrowType`: a column passed to an Arrow writer is of a data type that is not supported.
-  - `InvalidArrowGeometryColumn`: the schema passed to `ArrowGpkgWriter` has no geometry column, or has one in an unsupported encoding.
+  - `UnsupportedGeometryEncoding`: the geometry column passed to `ArrowGpkgWriter` is not WKB stored as `Binary` or `LargeBinary`.
   - `UnsupportedCrs`: the `srs_id` cannot be determined from the CRS of the geometry column.
-  - Extension metadata that cannot be parsed is reported as `GpkgError::Arrow`.
+  - A schema without a geometry column is reported as the existing `MissingGeometryColumn`, and extension metadata that cannot be parsed as `Arrow`.
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
 - `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now write each batch in a single transaction, which is much faster on a file. If a batch fails, none of its rows are written, and if it is the first batch, the table is not created. Previously, the rows before the failure were kept.

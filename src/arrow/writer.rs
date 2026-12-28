@@ -10,7 +10,7 @@ use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::{geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
-use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec};
+use crate::types::{DimensionSpec, GeometryTypeSpec};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage layer.
 ///
@@ -123,8 +123,15 @@ impl<'a> ArrowGpkgWriter<'a> {
     }
 
     fn initialize(&self, schema: SchemaRef) -> Result<WriterState> {
-        let (geom_index, geom_field_name, srs_id) = resolve_geometry_column(&schema)?;
-        let property_columns = build_property_columns(&schema, geom_index)?;
+        let (geom_index, geom_field_name, srs_id) =
+            resolve_geometry_column(&schema, &self.layer_name)?;
+        let property_col_indices: Vec<usize> = (0..schema.fields().len())
+            .filter(|&i| i != geom_index)
+            .collect();
+        let property_columns = property_col_indices
+            .iter()
+            .map(|&i| field_to_column_spec(schema.field(i)))
+            .collect::<Result<Vec<_>>>()?;
 
         // Register the SRS if it's not already present (e.g. non-4326 EPSG codes).
         self.ensure_srs_registered(srs_id)?;
@@ -141,10 +148,6 @@ impl<'a> ArrowGpkgWriter<'a> {
 
         let insert_sql =
             GpkgLayer::build_insert_sql(&self.layer_name, &geom_field_name, &property_columns);
-
-        let property_col_indices: Vec<usize> = (0..schema.fields().len())
-            .filter(|&i| i != geom_index)
-            .collect();
 
         Ok(WriterState {
             schema,
@@ -196,7 +199,12 @@ impl<'a> ArrowGpkgWriter<'a> {
             if geom_array.is_null(row_idx) {
                 params.push(rusqlite::types::Value::Null);
             } else {
-                let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
+                let wkb_bytes = extract_wkb_bytes(geom_array, row_idx).ok_or_else(|| {
+                    GpkgError::UnsupportedGeometryEncoding {
+                        column: batch.schema_ref().field(state.geom_index).name().clone(),
+                        encoding: geom_array.data_type().to_string(),
+                    }
+                })?;
                 let wkb = Wkb::try_new(wkb_bytes)?;
                 let dimension = wkb.dimension();
                 has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
@@ -212,7 +220,8 @@ impl<'a> ArrowGpkgWriter<'a> {
 
             // Property columns in schema order (skipping the geometry column)
             for &col_idx in &state.property_col_indices {
-                params.push(extract_value(batch, col_idx, row_idx)?);
+                let array = batch.column(col_idx);
+                params.push(extract_value(array, row_idx)?);
             }
 
             stmt.execute(rusqlite::params_from_iter(&params))?;
@@ -264,14 +273,14 @@ const UNDEFINED_GEOGRAPHIC_SRS_ID: i32 = 0;
 const WGS84_SRS_ID: i32 = 4326;
 
 /// Identify the geometry column from GeoArrow extension metadata and extract its EPSG srs_id.
-fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
+fn resolve_geometry_column(schema: &SchemaRef, layer_name: &str) -> Result<(usize, String, i32)> {
     for (i, field) in schema.fields().iter().enumerate() {
         if field.extension_type_name().is_some() {
             return Ok((i, field.name().clone(), srs_id_from_field(field)?));
         }
     }
-    Err(GpkgError::InvalidArrowGeometryColumn {
-        reason: "no column has GeoArrow extension metadata".to_string(),
+    Err(GpkgError::MissingGeometryColumn {
+        layer_name: layer_name.to_string(),
     })
 }
 
@@ -297,6 +306,12 @@ fn is_wkt2_ogc_crs84(crs: &epsg_utils::Crs) -> bool {
     })
 }
 
+fn unsupported_crs(reason: impl Into<String>) -> GpkgError {
+    GpkgError::UnsupportedCrs {
+        reason: reason.into(),
+    }
+}
+
 /// Convert GeoArrow CRS metadata to an srs_id: the EPSG code (4326 for `OGC:CRS84`), or 0
 /// if there is no CRS.
 fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
@@ -304,14 +319,13 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
         return Ok(UNDEFINED_GEOGRAPHIC_SRS_ID);
     };
 
-    let unsupported = |reason: String| GpkgError::UnsupportedCrs { reason };
     match crs.crs_type() {
         Some(CrsType::Projjson) => {
             // Extract EPSG code directly from the PROJJSON "id" field:
             // {"id": {"authority": "EPSG", "code": 4326}}
             let id = crs_value
                 .get("id")
-                .ok_or_else(|| unsupported("PROJJSON has no 'id' field".to_string()))?;
+                .ok_or_else(|| unsupported_crs("PROJJSON has no 'id' field"))?;
             let authority = id.get("authority").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(code) = id.get("code").and_then(|v| v.as_str())
                 && is_ogc_crs84(authority, code)
@@ -319,88 +333,72 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
                 return Ok(WGS84_SRS_ID);
             }
             if !authority.eq_ignore_ascii_case("EPSG") {
-                return Err(unsupported(format!(
+                return Err(unsupported_crs(format!(
                     "PROJJSON authority '{authority}' is neither EPSG nor OGC:CRS84"
                 )));
             }
             id.get("code")
                 .and_then(|v| v.as_u64())
                 .and_then(|c| i32::try_from(c).ok())
-                .ok_or_else(|| unsupported("PROJJSON 'id' has no valid numeric 'code'".to_string()))
+                .ok_or_else(|| unsupported_crs("PROJJSON 'id' has no valid numeric 'code'"))
         }
         Some(CrsType::Wkt2_2019) => {
             let wkt_str = crs_value
                 .as_str()
-                .ok_or_else(|| unsupported("WKT2 CRS value is not a string".to_string()))?;
+                .ok_or_else(|| unsupported_crs("WKT2 CRS value is not a string"))?;
             let parsed = epsg_utils::parse_wkt2(wkt_str)
-                .map_err(|e| unsupported(format!("failed to parse WKT2: {e}")))?;
+                .map_err(|e| unsupported_crs(format!("failed to parse WKT2: {e}")))?;
             if is_wkt2_ogc_crs84(&parsed) {
                 return Ok(WGS84_SRS_ID);
             }
-            parsed.to_epsg().ok_or_else(|| {
-                unsupported("WKT2 CRS does not contain an EPSG identifier".to_string())
-            })
+            parsed
+                .to_epsg()
+                .ok_or_else(|| unsupported_crs("WKT2 CRS does not contain an EPSG identifier"))
         }
         Some(CrsType::AuthorityCode) => {
-            let code_str = crs_value.as_str().ok_or_else(|| {
-                unsupported("authority:code CRS value is not a string".to_string())
-            })?;
+            let code_str = crs_value
+                .as_str()
+                .ok_or_else(|| unsupported_crs("authority:code CRS value is not a string"))?;
             let (authority, code) = code_str.split_once(':').ok_or_else(|| {
-                unsupported(format!("invalid authority:code format: '{code_str}'"))
+                unsupported_crs(format!("invalid authority:code format: '{code_str}'"))
             })?;
             if is_ogc_crs84(authority, code) {
                 return Ok(WGS84_SRS_ID);
             }
             if !authority.eq_ignore_ascii_case("EPSG") {
-                return Err(unsupported(format!(
+                return Err(unsupported_crs(format!(
                     "'{code_str}' is neither EPSG nor OGC:CRS84"
                 )));
             }
             code.parse::<i32>()
                 .ok()
                 .filter(|code| *code >= 0)
-                .ok_or_else(|| unsupported(format!("invalid EPSG code in '{code_str}'")))
+                .ok_or_else(|| unsupported_crs(format!("invalid EPSG code in '{code_str}'")))
         }
         Some(CrsType::Srid) | None => {
             let srid_str = crs_value
                 .as_str()
-                .ok_or_else(|| unsupported("SRID CRS value is not a string".to_string()))?;
+                .ok_or_else(|| unsupported_crs("SRID CRS value is not a string"))?;
             srid_str
                 .parse::<i32>()
-                .map_err(|_| unsupported(format!("cannot parse SRID '{srid_str}' as i32")))
+                .map_err(|_| unsupported_crs(format!("cannot parse SRID '{srid_str}' as i32")))
         }
     }
 }
 
-/// Build property column specs from the Arrow schema, skipping the geometry column.
-fn build_property_columns(schema: &SchemaRef, geom_index: usize) -> Result<Vec<ColumnSpec>> {
-    let mut columns = Vec::new();
-    for (i, field) in schema.fields().iter().enumerate() {
-        if i == geom_index {
-            continue;
-        }
-        columns.push(field_to_column_spec(field)?);
-    }
-    Ok(columns)
-}
-
-/// Extract raw WKB bytes from a geometry array at the given row index.
-fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<&[u8]> {
+/// Extract raw WKB bytes from a geometry array at the given row index. Returns `None` if the
+/// array is neither `Binary` nor `LargeBinary`.
+fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Option<&[u8]> {
     if let Some(binary) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-        return Ok(binary.value(row_idx));
+        return Some(binary.value(row_idx));
     }
     if let Some(binary) = array
         .as_any()
         .downcast_ref::<arrow_array::LargeBinaryArray>()
     {
-        return Ok(binary.value(row_idx));
+        return Some(binary.value(row_idx));
     }
-    Err(GpkgError::InvalidArrowGeometryColumn {
-        reason: format!(
-            "expected WKB stored as Binary or LargeBinary, got {}",
-            array.data_type()
-        ),
-    })
+    None
 }
 
 /// The flags in the geometry type of EWKB: Z, M, and SRID.
@@ -564,7 +562,7 @@ mod tests {
         let plain = Field::new("geom", DataType::Binary, true);
         let err = write(vec![plain], vec![geom()]).unwrap_err();
         assert!(
-            matches!(err, GpkgError::InvalidArrowGeometryColumn { .. }),
+            matches!(&err, GpkgError::MissingGeometryColumn { layer_name } if layer_name == "layer"),
             "{err:?}"
         );
 
@@ -573,7 +571,7 @@ mod tests {
         let wkt = Arc::new(StringArray::from(vec!["POINT (1 2)"]));
         let err = write(vec![text], vec![wkt]).unwrap_err();
         assert!(
-            matches!(err, GpkgError::InvalidArrowGeometryColumn { .. }),
+            matches!(&err, GpkgError::UnsupportedGeometryEncoding { column, .. } if column == "geom"),
             "{err:?}"
         );
 
@@ -945,7 +943,7 @@ mod tests {
             let batch = batch?;
             let geom_array = batch.column(batch.num_columns() - 1);
             for row_idx in 0..batch.num_rows() {
-                let wkb_bytes = super::extract_wkb_bytes(geom_array, row_idx)?;
+                let wkb_bytes = super::extract_wkb_bytes(geom_array, row_idx).expect("WKB");
                 arrow_dimensions.push(Wkb::try_new(wkb_bytes)?.dimension());
             }
         }

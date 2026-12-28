@@ -288,19 +288,7 @@ impl GpkgArrayBuilder {
             GpkgArrayBuilder::Other(builder) => {
                 builder.append_option(super::value_to_string(value))
             }
-            GpkgArrayBuilder::Geometry(builder) => match value {
-                rusqlite::types::Value::Null => builder.push_wkb(None)?,
-                rusqlite::types::Value::Blob(b) => {
-                    let wkb_bytes = gpkg_geometry_to_wkb_bytes(&b)?;
-                    builder.push_wkb(Some(wkb_bytes))?;
-                }
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "BLOB or NULL",
-                        actual: rusqlite_value_type_name(&other),
-                    });
-                }
-            },
+            GpkgArrayBuilder::Geometry(builder) => push_geometry(builder, value)?,
         }
 
         Ok(())
@@ -323,22 +311,7 @@ impl GpkgRecordBatchBuilder {
             }
         }
 
-        match row.get::<usize, rusqlite::types::Value>(0) {
-            Ok(rusqlite::types::Value::Blob(b)) => {
-                let wkb_bytes = gpkg_geometry_to_wkb_bytes(&b)?;
-                self.geo_builder.push_wkb(Some(wkb_bytes))?;
-            }
-            Ok(rusqlite::types::Value::Null) => {
-                self.geo_builder.push_wkb(None)?;
-            }
-            Ok(other) => {
-                return Err(GpkgError::InvalidArrowValue {
-                    expected: "BLOB or NULL",
-                    actual: rusqlite_value_type_name(&other),
-                });
-            }
-            Err(e) => return Err(GpkgError::Sql(e)),
-        }
+        push_geometry(&mut self.geo_builder, row.get(0)?)?;
 
         Ok(())
     }
@@ -370,6 +343,25 @@ impl GpkgRecordBatchBuilder {
 
         Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
     }
+}
+
+fn push_geometry(
+    builder: &mut WkbBuilder<i32>,
+    value: rusqlite::types::Value,
+) -> crate::error::Result<()> {
+    match value {
+        rusqlite::types::Value::Null => builder.push_wkb(None)?,
+        rusqlite::types::Value::Blob(b) => {
+            builder.push_wkb(Some(gpkg_geometry_to_wkb_bytes(&b)?))?;
+        }
+        other => {
+            return Err(GpkgError::InvalidArrowValue {
+                expected: "BLOB or NULL",
+                actual: rusqlite_value_type_name(&other),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn rusqlite_value_type_name(value: &rusqlite::types::Value) -> &'static str {

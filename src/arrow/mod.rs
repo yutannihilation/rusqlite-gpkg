@@ -225,13 +225,13 @@ fn value_to_string(value: rusqlite::types::Value) -> Option<String> {
     }
 }
 
-/// Extract a rusqlite-compatible value from a column of a batch at the given row index.
+/// Extract a rusqlite-compatible value from an Arrow array at the given row index.
+///
+/// The array must be of a type that [`arrow_type_to_column_type`] supports.
 fn extract_value(
-    batch: &arrow_array::RecordBatch,
-    col_idx: usize,
+    array: &dyn arrow_array::Array,
     row_idx: usize,
 ) -> crate::Result<rusqlite::types::Value> {
-    let array = batch.column(col_idx);
     if array.is_null(row_idx) {
         return Ok(rusqlite::types::Value::Null);
     }
@@ -304,10 +304,8 @@ fn extract_value(
         return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
     }
 
-    Err(GpkgError::UnsupportedArrowType {
-        column: batch.schema_ref().field(col_idx).name().clone(),
-        data_type: array.data_type().clone(),
-    })
+    // The writers reject the other types from the schema, before they read any value.
+    unreachable!("unsupported Arrow data type: {}", array.data_type())
 }
 
 #[cfg(test)]
@@ -334,10 +332,9 @@ mod tests {
     use crate::params;
     use crate::types::DimensionSpec;
     use crate::{ArrowGpkgReader, ArrowGpkgWriter, Gpkg, GpkgError, Result};
-    use arrow_array::{RecordBatch, RecordBatchReader, UInt64Array};
+    use arrow_array::{RecordBatchReader, UInt64Array};
     use geo_types::Point;
     use geoarrow_schema::{Crs, CrsType, Metadata};
-    use std::sync::Arc;
     use wkb::reader::GeometryType;
 
     const LOCAL_WKT: &str = r#"LOCAL_CS["Site grid",UNIT["metre",1]]"#;
@@ -371,14 +368,13 @@ mod tests {
     #[test]
     fn extract_value_rejects_uint64_above_i64_max() -> Result<()> {
         let max = i64::MAX as u64;
-        let array = Arc::new(UInt64Array::from(vec![max, max + 1])) as _;
-        let batch = RecordBatch::try_from_iter([("n", array)]).expect("valid batch");
+        let array = UInt64Array::from(vec![max, max + 1]);
         assert_eq!(
-            extract_value(&batch, 0, 0)?,
+            extract_value(&array, 0)?,
             rusqlite::types::Value::Integer(i64::MAX)
         );
         assert!(matches!(
-            extract_value(&batch, 0, 1),
+            extract_value(&array, 1),
             Err(GpkgError::ValueOutOfRange { target: "i64" })
         ));
         Ok(())

@@ -76,7 +76,8 @@ pub enum GpkgError {
     /// primary key. It does so only for a column declared as `INTEGER PRIMARY KEY`; one of
     /// another type (e.g., `BIGINT`) would be NULL.
     PrimaryKeyNotAssigned { table_name: String, column: String },
-    /// Layer schema has no geometry column.
+    /// Layer schema has no geometry column. For an Arrow schema, that is a column with GeoArrow
+    /// extension metadata.
     MissingGeometryColumn { layer_name: String },
     /// The layer has no R-tree spatial index (e.g., `rebuild_spatial_index()` on a layer that
     /// was created without one).
@@ -142,10 +143,10 @@ pub enum GpkgError {
         column: String,
         data_type: arrow_schema::DataType,
     },
-    /// The schema passed to [`ArrowGpkgWriter`](crate::ArrowGpkgWriter) has no geometry column,
-    /// or has one in an encoding that is not supported.
+    /// The geometry column passed to [`ArrowGpkgWriter`](crate::ArrowGpkgWriter) is not WKB
+    /// stored as `Binary` or `LargeBinary`.
     #[cfg(feature = "arrow")]
-    InvalidArrowGeometryColumn { reason: String },
+    UnsupportedGeometryEncoding { column: String, encoding: String },
     /// The `srs_id` cannot be determined from the CRS of a GeoArrow geometry column, because the
     /// CRS is malformed, or is identified by neither an EPSG code nor `OGC:CRS84`.
     #[cfg(feature = "arrow")]
@@ -348,9 +349,10 @@ impl fmt::Display for GpkgError {
                 )
             }
             #[cfg(feature = "arrow")]
-            Self::InvalidArrowGeometryColumn { reason } => {
-                write!(f, "invalid geometry column in the Arrow schema: {reason}")
-            }
+            Self::UnsupportedGeometryEncoding { column, encoding } => write!(
+                f,
+                "geometry column '{column}' must be WKB stored as Binary or LargeBinary, got {encoding}"
+            ),
             #[cfg(feature = "arrow")]
             Self::UnsupportedCrs { reason } => write!(f, "unsupported CRS: {reason}"),
             Self::ReadOnly => write!(f, "operation not allowed on read-only connection"),

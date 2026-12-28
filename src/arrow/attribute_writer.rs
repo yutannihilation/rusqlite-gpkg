@@ -107,7 +107,8 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
             params.clear();
 
             for &col_idx in &state.col_indices {
-                params.push(extract_value(batch, col_idx, row_idx)?);
+                let array = batch.column(col_idx);
+                params.push(extract_value(array, row_idx)?);
             }
 
             stmt.execute(rusqlite::params_from_iter(&params))?;
