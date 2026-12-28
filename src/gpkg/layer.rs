@@ -777,22 +777,11 @@ pub(super) mod tests {
         let gpkg = Gpkg::open_in_memory()?;
         let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
         // `None` for a NULL geometry
-        let points = || -> Result<Vec<Option<Vec<u8>>>> {
-            layer
-                .features()?
-                .iter()
-                .map(|feature| match feature.geometry() {
-                    Ok(geometry) => Ok(Some(geometry.buf().to_vec())),
-                    Err(GpkgError::NullGeometryValue) => Ok(None),
-                    Err(err) => Err(err),
-                })
-                .collect()
+        let blobs = || -> Result<Vec<Option<Vec<u8>>>> {
+            let features = layer.features()?;
+            Ok(features.into_iter().map(|f| f.geometry).collect())
         };
-        let wkb = |point: Point| {
-            let mut buf = Vec::new();
-            wkb::writer::write_geometry(&mut buf, &point, &Default::default()).unwrap();
-            Some(buf)
-        };
+        let blob = |point: Point| gpkg_blob_from_geometry(point, 4326).map(Some);
 
         let a = Point::new(1.0, 2.0);
         let b = Point::new(3.0, 4.0);
@@ -801,7 +790,11 @@ pub(super) mod tests {
             layer.insert(geometry.as_ref(), params![])?;
         }
         layer.insert(Some(b), params![])?;
-        assert_eq!(points()?, [None, wkb(a), wkb(b)]);
+        assert_eq!(blobs()?, [None, blob(a)?, blob(b)?]);
+        assert!(matches!(
+            layer.features()?[0].geometry(),
+            Err(GpkgError::NullGeometryValue)
+        ));
         assert_eq!(
             rtree_rows(&layer)?,
             [(2, 1.0, 1.0, 2.0, 2.0), (3, 3.0, 3.0, 4.0, 4.0)]
@@ -811,13 +804,13 @@ pub(super) mod tests {
         layer.update(Some(b), params![], 1)?;
         layer.update(None::<Point>, params![], 2)?;
         layer.update(&a, params![], 3)?;
-        assert_eq!(points()?, [wkb(b), None, wkb(a)]);
+        assert_eq!(blobs()?, [blob(b)?, None, blob(a)?]);
         let indexed = [(1, 3.0, 3.0, 4.0, 4.0), (3, 1.0, 1.0, 2.0, 2.0)];
         assert_eq!(rtree_rows(&layer)?, indexed);
 
         // The bulk build of the index skips NULL.
         layer.bulk_write(|| layer.insert(None::<Point>, params![]))?;
-        assert_eq!(points()?, [wkb(b), None, wkb(a), None]);
+        assert_eq!(blobs()?, [blob(b)?, None, blob(a)?, None]);
         assert_eq!(rtree_rows(&layer)?, indexed);
         assert_eq!(rtreecheck(&layer)?, "ok");
         Ok(())

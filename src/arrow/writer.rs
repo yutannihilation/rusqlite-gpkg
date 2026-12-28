@@ -632,26 +632,26 @@ mod tests {
     }
 
     fn make_wkt_batch(wkts: &[&str]) -> RecordBatch {
-        make_batch(wkts, None)
+        make_batch(wkts, &[])
     }
 
     /// A batch whose last geometry is a curve, which the writer rejects.
     fn make_failing_batch(wkts: &[&str]) -> RecordBatch {
         let multi_curve = raw_wkb(11, &[&0u32.to_le_bytes()]);
-        make_batch(wkts, Some(Some(&multi_curve)))
+        make_batch(wkts, &[Some(&multi_curve)])
     }
 
-    /// `last` is the WKB, or null, to append to the geometries.
-    fn make_batch(wkts: &[&str], last: Option<Option<&[u8]>>) -> RecordBatch {
-        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len() + 1);
+    /// `others` are appended to the geometries, as WKB or null.
+    fn make_batch(wkts: &[&str], others: &[Option<&[u8]>]) -> RecordBatch {
+        let mut builder = super::super::wkb_geometry_builder(4326, wkts.len() + others.len());
         for wkt in wkts {
             let geometry = Wkt::<f64>::from_str(wkt).expect("valid WKT");
             let mut wkb_bytes = Vec::new();
             wkb::writer::write_geometry(&mut wkb_bytes, &geometry, &Default::default()).unwrap();
             builder.push_wkb(Some(&wkb_bytes)).unwrap();
         }
-        if let Some(wkb) = last {
-            builder.push_wkb(wkb).unwrap();
+        for wkb in others {
+            builder.push_wkb(*wkb).unwrap();
         }
         let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
         RecordBatch::try_new(schema, vec![builder.finish().into_array_ref()]).expect("valid batch")
@@ -740,10 +740,7 @@ mod tests {
     #[test]
     fn null_and_empty_geometries_roundtrip() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
-        let batch = make_batch(
-            &["POINT (1 2)", "LINESTRING EMPTY", "POINT EMPTY"],
-            Some(None),
-        );
+        let batch = make_batch(&["POINT (1 2)", "LINESTRING EMPTY", "POINT EMPTY"], &[None]);
         ArrowGpkgWriter::new(&gpkg, "original")?.write(&batch)?;
 
         let mut writer = ArrowGpkgWriter::new(&gpkg, "copy")?;
@@ -753,16 +750,17 @@ mod tests {
 
         for layer_name in ["original", "copy"] {
             // The flags are in the 4th byte: little endian, and the empty geometry.
-            let flags: Vec<Option<String>> = gpkg
+            let flags: Vec<Option<Vec<u8>>> = gpkg
                 .conn
                 .prepare(&format!(
-                    "SELECT hex(substr(geom, 4, 1)) FROM {layer_name} WHERE geom NOT NULL
-                     UNION ALL SELECT geom FROM {layer_name} WHERE geom ISNULL"
+                    "SELECT substr(geom, 4, 1) FROM {layer_name} ORDER BY fid"
                 ))?
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            let flags: Vec<Option<&str>> = flags.iter().map(Option::as_deref).collect();
-            assert_eq!(flags, [Some("01"), Some("11"), Some("11"), None]);
+            assert_eq!(
+                flags,
+                [Some(vec![0x01]), Some(vec![0x11]), Some(vec![0x11]), None]
+            );
 
             let indexed: Vec<i64> = gpkg
                 .conn

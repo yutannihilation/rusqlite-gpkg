@@ -252,8 +252,7 @@ pub use arrow::writer::ArrowGpkgWriter;
 pub use error::{GpkgError, Result};
 pub use gpkg::{
     Gpkg, GpkgAttributeRow, GpkgAttributeTable, GpkgFeature, GpkgFeatureBatchIterator,
-    GpkgFeatureRef, GpkgLayer, GpkgTile, GpkgTilePyramid, MaybeGeometry, OptionalGeometry,
-    PlainGeometry, ValueRef,
+    GpkgFeatureRef, GpkgLayer, GpkgTile, GpkgTilePyramid, MaybeGeometry, ValueRef,
 };
 pub use sql_functions::register_spatial_functions;
 pub use types::{

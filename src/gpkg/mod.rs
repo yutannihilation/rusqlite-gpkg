@@ -27,7 +27,7 @@ pub use feature::GpkgFeature;
 pub use feature_ref::{GpkgFeatureRef, ValueRef};
 pub use gpkg::Gpkg;
 pub use layer::GpkgLayer;
-pub use maybe_geometry::{MaybeGeometry, OptionalGeometry, PlainGeometry};
+pub use maybe_geometry::MaybeGeometry;
 pub use tile::GpkgTile;
 pub use tile_pyramid::GpkgTilePyramid;
 

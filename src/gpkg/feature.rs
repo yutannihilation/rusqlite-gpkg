@@ -267,7 +267,6 @@ where
     G: GeometryTrait<T = f64>,
 {
     let bounds = Bounds::from_geometry(geometry);
-    let is_empty = bounds.is_none();
     let envelope = match geometry.as_type() {
         GeometryType::Point(_) => None,
         _ => bounds.filter(Bounds::is_valid),
@@ -277,7 +276,7 @@ where
     if envelope.is_some() {
         flags |= GPKG_FLAG_ENVELOPE_XY;
     }
-    if is_empty {
+    if bounds.is_none() {
         flags |= GPKG_FLAG_EMPTY;
     }
 
