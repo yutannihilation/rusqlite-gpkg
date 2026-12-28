@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::attribute_row::GpkgAttributeRow;
-use super::layer::read_id;
+use super::layer_reader::read_id;
 
 #[derive(Debug)]
 /// A GeoPackage attribute table (non-spatial, no geometry column).

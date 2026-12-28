@@ -47,6 +47,25 @@ pub struct ColumnSpec {
     pub column_type: ColumnType,
 }
 
+/// Pick the columns with the given names, in the order of `names`.
+pub(crate) fn select_columns(
+    columns: &[ColumnSpec],
+    names: &[&str],
+) -> crate::Result<Vec<ColumnSpec>> {
+    names
+        .iter()
+        .map(|name| {
+            columns
+                .iter()
+                .find(|column| column.name == *name)
+                .cloned()
+                .ok_or_else(|| GpkgError::MissingProperty {
+                    property: name.to_string(),
+                })
+        })
+        .collect()
+}
+
 /// Whether the geometries of a layer have values on an axis (`z` or `m` in
 /// `gpkg_geometry_columns`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

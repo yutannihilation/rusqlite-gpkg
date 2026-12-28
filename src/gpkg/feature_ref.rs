@@ -1,4 +1,4 @@
-use super::layer::{GEOMETRY_INDEX, PRIMARY_INDEX, read_id};
+use super::layer_reader::{GEOMETRY_INDEX, PRIMARY_INDEX, read_id};
 use super::{GpkgFeature, gpkg_geometry_to_wkb};
 use crate::Value;
 use crate::error::{GpkgError, Result};
@@ -123,6 +123,12 @@ impl<'a> GpkgFeatureRef<'a> {
     /// Looking it up once before the loop avoids hashing the name for every
     /// feature.
     ///
+    /// If the feature was read with
+    /// [`GpkgLayer::select_columns()`](crate::GpkgLayer::select_columns), the
+    /// position is among the selected columns. Get it from
+    /// [`GpkgLayerReader::property_index()`](crate::GpkgLayerReader::property_index)
+    /// instead: the one of the layer can be that of another column.
+    ///
     /// This returns [`GpkgError::MissingProperty`] if `index` is out of range.
     ///
     /// Example:
@@ -159,7 +165,9 @@ impl<'a> GpkgFeatureRef<'a> {
     }
 
     /// Iterate over the property values, in the order of
-    /// [`GpkgLayer::property_columns`](crate::GpkgLayer::property_columns).
+    /// [`GpkgLayer::property_columns`](crate::GpkgLayer::property_columns), or
+    /// of [`GpkgLayerReader::property_columns`](crate::GpkgLayerReader::property_columns)
+    /// if only some of the columns were selected.
     pub fn properties(&self) -> impl Iterator<Item = Result<ValueRef<'a>>> + use<'a> {
         let row = self.row;
         (0..self.property_columns.len()).map(move |index| read_property(row, index))
@@ -405,6 +413,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::ValueRef;
+    use crate::gpkg::layer_reader::tests::assert_same_features;
     use crate::params;
     use crate::{ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg, GpkgError, GpkgLayer};
     use crate::{Result, Value};
@@ -559,13 +568,8 @@ mod tests {
         })?;
 
         let expected = layer.features()?;
-        assert_eq!(owned.len(), expected.len());
-        for (owned, expected) in owned.iter().zip(&expected) {
-            assert_eq!(owned.id(), expected.id());
-            assert_eq!(owned.geometry()?.buf(), expected.geometry()?.buf());
-            assert_eq!(owned.properties(), expected.properties());
-            assert_eq!(owned.property("name"), expected.property("name"));
-        }
+        assert_same_features(&owned, &expected)?;
+        assert_eq!(owned[0].property("name"), Some(Value::from("alpha")));
         assert_eq!(owned[1].property("name"), Some(Value::Null));
         Ok(())
     }
