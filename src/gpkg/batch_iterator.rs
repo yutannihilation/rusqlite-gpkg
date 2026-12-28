@@ -28,7 +28,7 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
 
         let result = self.query.query().map_err(Into::into).and_then(|rows| {
             rows.and_then(|row| {
-                super::layer::row_to_feature(
+                super::layer_reader::row_to_feature(
                     row,
                     &self.property_columns,
                     &self.property_index_by_name,

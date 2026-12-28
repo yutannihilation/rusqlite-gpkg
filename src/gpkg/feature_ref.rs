@@ -1,4 +1,4 @@
-use super::layer::{GEOMETRY_INDEX, PRIMARY_INDEX, read_id};
+use super::layer_reader::{GEOMETRY_INDEX, PRIMARY_INDEX, read_id};
 use super::{GpkgFeature, gpkg_geometry_to_wkb};
 use crate::Value;
 use crate::error::{GpkgError, Result};
@@ -401,6 +401,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::ValueRef;
+    use crate::gpkg::layer_reader::tests::assert_same_features;
     use crate::params;
     use crate::{ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg, GpkgError, GpkgLayer};
     use crate::{Result, Value};
@@ -555,13 +556,8 @@ mod tests {
         })?;
 
         let expected = layer.features()?;
-        assert_eq!(owned.len(), expected.len());
-        for (owned, expected) in owned.iter().zip(&expected) {
-            assert_eq!(owned.id(), expected.id());
-            assert_eq!(owned.geometry()?.buf(), expected.geometry()?.buf());
-            assert_eq!(owned.properties(), expected.properties());
-            assert_eq!(owned.property("name"), expected.property("name"));
-        }
+        assert_same_features(&owned, &expected)?;
+        assert_eq!(owned[0].property("name"), Some(Value::from("alpha")));
         assert_eq!(owned[1].property("name"), Some(Value::Null));
         Ok(())
     }

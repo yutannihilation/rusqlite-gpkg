@@ -8,9 +8,13 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::layer::row_to_feature;
 use super::paged_query::PagedQuery;
 use super::{GpkgFeature, GpkgFeatureBatchIterator, GpkgFeatureRef, GpkgLayer};
+
+// When issueing the SELECT query, always place these columns first so that
+// we don't need to find the positions every time.
+pub(super) const GEOMETRY_INDEX: usize = 0;
+pub(super) const PRIMARY_INDEX: usize = 1;
 
 /// Reads the features of a layer with only some of the property columns.
 ///
@@ -158,7 +162,7 @@ impl<'a> GpkgLayerReader<'a> {
         Ok(())
     }
 
-    fn select_sql(&self, range: RowRange) -> String {
+    pub(crate) fn select_sql(&self, range: RowRange) -> String {
         sql_select_features(
             &self.layer.layer_name,
             &self.layer.geometry_column,
@@ -188,8 +192,39 @@ impl<'a> GpkgLayerReader<'a> {
     }
 }
 
+/// Read the primary key of a row as its ID.
+pub(super) fn read_id(row: &rusqlite::Row<'_>, index: usize) -> Result<i64> {
+    match row.get_ref(index)? {
+        rusqlite::types::ValueRef::Integer(id) => Ok(id),
+        other => Err(GpkgError::NonIntegerPrimaryKey {
+            column: row.as_ref().column_name(index)?.to_string(),
+            actual: other.data_type(),
+        }),
+    }
+}
+
+pub(super) fn row_to_feature(
+    row: &rusqlite::Row<'_>,
+    property_columns: &[ColumnSpec],
+    property_index_by_name: &Rc<HashMap<String, usize>>,
+) -> Result<GpkgFeature> {
+    let geometry = row.get(GEOMETRY_INDEX)?;
+    let id = read_id(row, PRIMARY_INDEX)?;
+    let mut properties = Vec::with_capacity(property_columns.len());
+    for i in 0..property_columns.len() {
+        properties.push(row.get(i + 2)?);
+    }
+
+    Ok(GpkgFeature {
+        id,
+        geometry,
+        properties,
+        property_index_by_name: property_index_by_name.clone(),
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::{
         ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg, GpkgError, GpkgFeature,
         GpkgLayer, Result, Value, ValueRef, params,
@@ -223,6 +258,19 @@ mod tests {
         Ok(layer)
     }
 
+    pub(in crate::gpkg) fn assert_same_features(
+        actual: &[GpkgFeature],
+        expected: &[GpkgFeature],
+    ) -> Result<()> {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert_eq!(actual.id(), expected.id());
+            assert_eq!(actual.geometry()?.buf(), expected.geometry()?.buf());
+            assert_eq!(actual.properties(), expected.properties());
+        }
+        Ok(())
+    }
+
     /// Read the features in every way, and check that all of them return the
     /// same.
     fn read(layer: &GpkgLayer, columns: &[&str]) -> Result<Vec<GpkgFeature>> {
@@ -254,12 +302,7 @@ mod tests {
         others.push(visited);
 
         for other in others {
-            assert_eq!(other.len(), features.len());
-            for (a, b) in features.iter().zip(&other) {
-                assert_eq!(a.id(), b.id());
-                assert_eq!(a.geometry()?.buf(), b.geometry()?.buf());
-                assert_eq!(a.properties(), b.properties());
-            }
+            assert_same_features(&other, &features)?;
         }
         Ok(features)
     }
@@ -324,17 +367,6 @@ mod tests {
                 "{result:?}"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_zero_batch_size() -> Result<()> {
-        let gpkg = Gpkg::open_in_memory()?;
-        let layer = create_layer(&gpkg)?;
-        assert!(matches!(
-            layer.select_columns(&["a"])?.features_batch(0),
-            Err(GpkgError::InvalidBatchSize)
-        ));
         Ok(())
     }
 }

@@ -33,11 +33,6 @@ pub struct GpkgLayer {
     pub(super) update_sql: String,
 }
 
-// When issueing the SELECT query, always place these columns first so that
-// we don't need to find the positions every time.
-pub(super) const GEOMETRY_INDEX: usize = 0;
-pub(super) const PRIMARY_INDEX: usize = 1;
-
 impl GpkgLayer {
     /// The name of the layer, which is also the name of its table.
     pub fn layer_name(&self) -> &str {
@@ -109,7 +104,7 @@ impl GpkgLayer {
     }
 
     /// The reader of all the property columns.
-    fn reader(&self) -> GpkgLayerReader<'_> {
+    pub(crate) fn reader(&self) -> GpkgLayerReader<'_> {
         GpkgLayerReader::new(self)
     }
 
@@ -711,37 +706,6 @@ impl GpkgLayer {
             .map(|geometry| geometry_to_gpkg_geometry(&geometry, self.srs_id))
             .transpose()
     }
-}
-
-/// Read the primary key of a row as its ID.
-pub(super) fn read_id(row: &rusqlite::Row<'_>, index: usize) -> Result<i64> {
-    match row.get_ref(index)? {
-        rusqlite::types::ValueRef::Integer(id) => Ok(id),
-        other => Err(GpkgError::NonIntegerPrimaryKey {
-            column: row.as_ref().column_name(index)?.to_string(),
-            actual: other.data_type(),
-        }),
-    }
-}
-
-pub(crate) fn row_to_feature(
-    row: &rusqlite::Row<'_>,
-    property_columns: &[ColumnSpec],
-    property_index_by_name: &Rc<HashMap<String, usize>>,
-) -> Result<GpkgFeature> {
-    let geometry = row.get(GEOMETRY_INDEX)?;
-    let id = read_id(row, PRIMARY_INDEX)?;
-    let mut properties = Vec::with_capacity(property_columns.len());
-    for i in 0..property_columns.len() {
-        properties.push(row.get(i + 2)?);
-    }
-
-    Ok(GpkgFeature {
-        id,
-        geometry,
-        properties,
-        property_index_by_name: property_index_by_name.clone(),
-    })
 }
 
 #[cfg(test)]
