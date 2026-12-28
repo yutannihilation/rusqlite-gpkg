@@ -53,8 +53,8 @@ closing it.
   WKB. The WKB is not decoded.
 - **Write in one transaction, feature by feature**: a bulk load. Create a file
   and a layer, then write every feature in a single transaction. The features
-  are built in each API's own types (`geo_types` geometries, `OGRGeometry`, WKB
-  for `insert_wkb()`) before the clock starts.
+  are built in each API's own types (`geo_types` geometries, `OGRGeometry`)
+  before the clock starts.
 - **Write in one transaction, from Arrow record batches**: the same, from record
   batches of 65,536 rows built before the clock starts.
 - **Write with a commit per feature**: not a bulk load, but features that arrive
@@ -137,7 +137,6 @@ GDAL 3.13.4, Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39; Intel(R) Xeon(R) Proc
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
 | rusqlite-gpkg | `GpkgLayer::insert()` in `bulk_write()` | 1.714 | 583,408 | 1.42x | 222 MB |
-| rusqlite-gpkg | `GpkgLayer::insert_wkb()` in `bulk_write()` | 1.671 | 598,547 | 1.45x | 237 MB |
 | GDAL | `OGR_L_CreateFeature()` | 2.428 | 411,824 | 1.00x | 224 MB |
 | GDAL | `OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO` | 0.923 | 1,083,942 | 2.63x | 188 MB |
 | geopackage | `Layer::write_all()` | 1.203 | 831,210 | 2.02x | 273 MB |
@@ -196,7 +195,6 @@ GDAL 3.13.4, Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39; Intel(R) Xeon(R) Proc
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
 | rusqlite-gpkg | `GpkgLayer::insert()` in `bulk_write()` | 1.045 | 478,522 | 1.25x | 252 MB |
-| rusqlite-gpkg | `GpkgLayer::insert_wkb()` in `bulk_write()` | 1.031 | 484,922 | 1.27x | 351 MB |
 | GDAL | `OGR_L_CreateFeature()` | 1.309 | 382,068 | 1.00x | 317 MB |
 | GDAL | `OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO` | 0.720 | 694,043 | 1.82x | 299 MB |
 | geopackage | `Layer::write_all()` | 0.817 | 611,720 | 1.60x | 277 MB |
@@ -231,7 +229,7 @@ GDAL 3.13.4, Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39; Intel(R) Xeon(R) Proc
 
 Writing, how often to commit matters far more than the implementation:
 
-1. **In one transaction, `bulk_write()` is faster than GDAL**: 1.2 to 1.5 times
+1. **In one transaction, `bulk_write()` is faster than GDAL**: 1.2 to 1.4 times
    its speed. It reaches 70 to 80% of the speed of `geopackage`.
 2. **With a commit per feature, all three are about as slow**: 1,400 to 2,000
    features per second, because they wait for the disk. This is what `insert()`
@@ -242,9 +240,6 @@ Writing, how often to commit matters far more than the implementation:
    times faster because it builds the R-tree only when the file is closed. The
    two plain `rusqlite` rows show the cost of the triggers alone: 13 to 21 times
    slower with them.
-4. **`insert_wkb()` is no faster than `insert()`** with geometries this simple.
-   What it saves is decoding WKB that the caller already has, which is not part
-   of the measured time.
 
 Reading is where it still loses time, most important first:
 

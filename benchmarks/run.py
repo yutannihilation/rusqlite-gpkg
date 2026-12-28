@@ -65,7 +65,6 @@ GROUPS = [
     ]),
     Group("Write in one transaction, feature by feature", "write-features", False, [
         Case("rusqlite-gpkg", "write-insert-bulk", "`GpkgLayer::insert()` in `bulk_write()`", OURS),
-        Case("rusqlite-gpkg", "write-insert-wkb-bulk", "`GpkgLayer::insert_wkb()` in `bulk_write()`", OURS),
         Case("gdal", "write-features", "`OGR_L_CreateFeature()`", GDAL),
         Case("gdal", "write-features-no-spatial-index", "`OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO`", GDAL),
         Case("geopackage", "write-all", "`Layer::write_all()`", GEOPACKAGE),
