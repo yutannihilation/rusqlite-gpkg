@@ -1,16 +1,16 @@
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field, SchemaRef};
 use geo_traits::{GeometryCollectionTrait, GeometryTrait, GeometryType};
 use geoarrow_schema::{CrsType, Metadata};
 use wkb::reader::{Dimension, Wkb};
 
-use super::check_same_columns;
+use super::{arrow_type_to_column_type, check_same_columns};
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::{geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
-use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
+use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage layer.
 ///
@@ -41,8 +41,9 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 /// A null in the geometry column is written as a NULL geometry.
 ///
 /// All batches must have the same columns as the first one: the same names and
-/// data types in the same order, and the same CRS. Otherwise,
-/// [`write`][Self::write] returns [`GpkgError::ArrowSchemaMismatch`].
+/// GeoPackage column types in the same order, and the same CRS. Otherwise,
+/// [`write`][Self::write] returns [`GpkgError::ArrowSchemaMismatch`]. Arrow types
+/// that are stored in the same way, such as `Utf8` and `LargeUtf8`, can be mixed.
 ///
 /// ## Example
 ///
@@ -231,25 +232,29 @@ fn check_batch_schema(state: &WriterState, schema: &SchemaRef) -> Result<()> {
     check_same_columns(&state.schema, schema)?;
 
     // The CRS is not part of the data type. The geometries are stored with the
-    // srs_id of the first batch, so another CRS would silently be lost.
-    let (geom_index, geom_field_name, srs_id) = resolve_geometry_column(schema)?;
-    if geom_index != state.geom_index {
-        return Err(GpkgError::ArrowSchemaMismatch {
-            reason: format!(
-                "expected geometry column '{}', got '{geom_field_name}'",
-                state.schema.field(state.geom_index).name()
-            ),
-        });
+    // srs_id of the first batch, so another CRS would silently be lost. Look
+    // only at the geometry column, because others can have extension types, too.
+    let field = schema.field(state.geom_index);
+    let mismatch = |reason| Err(GpkgError::ArrowSchemaMismatch { reason });
+    if field.extension_type_name().is_none() {
+        return mismatch(format!(
+            "geometry column '{}' has no GeoArrow extension metadata",
+            field.name()
+        ));
     }
-    if srs_id != state.srs_id {
-        return Err(GpkgError::ArrowSchemaMismatch {
-            reason: format!(
-                "expected srs_id {} for geometry column '{geom_field_name}', got {srs_id}",
-                state.srs_id
-            ),
-        });
+    match srs_id_from_field(field) {
+        Ok(srs_id) if srs_id == state.srs_id => Ok(()),
+        Ok(srs_id) => mismatch(format!(
+            "expected srs_id {} for geometry column '{}', got {srs_id}",
+            state.srs_id,
+            field.name()
+        )),
+        Err(err) => mismatch(format!(
+            "expected srs_id {} for geometry column '{}', but its CRS cannot be resolved: {err}",
+            state.srs_id,
+            field.name()
+        )),
     }
-    Ok(())
 }
 
 const UNDEFINED_GEOGRAPHIC_SRS_ID: i32 = 0;
@@ -258,16 +263,19 @@ const UNDEFINED_GEOGRAPHIC_SRS_ID: i32 = 0;
 fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
     for (i, field) in schema.fields().iter().enumerate() {
         if field.extension_type_name().is_some() {
-            let metadata = Metadata::try_from(field.as_ref())
-                .map_err(|e| GpkgError::GeoArrow(format!("{e}")))?;
-            let srs_id = srs_id_from_crs(metadata.crs())?;
-            return Ok((i, field.name().clone(), srs_id));
+            return Ok((i, field.name().clone(), srs_id_from_field(field)?));
         }
     }
     Err(GpkgError::GeoArrow(
         "No geometry column found in Arrow schema (missing GeoArrow extension metadata)"
             .to_string(),
     ))
+}
+
+/// Get the srs_id from the GeoArrow extension metadata of a geometry field.
+fn srs_id_from_field(field: &Field) -> Result<i32> {
+    let metadata = Metadata::try_from(field).map_err(|e| GpkgError::GeoArrow(format!("{e}")))?;
+    srs_id_from_crs(metadata.crs())
 }
 
 /// Convert GeoArrow CRS metadata to an srs_id: the EPSG code, or 0 if there is no CRS.
@@ -348,25 +356,6 @@ fn build_property_columns(schema: &SchemaRef, geom_index: usize) -> Result<Vec<C
         });
     }
     Ok(columns)
-}
-
-fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Result<ColumnType> {
-    use arrow_schema::DataType;
-    match dt {
-        DataType::Boolean => Ok(ColumnType::Boolean),
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-            Ok(ColumnType::Integer)
-        }
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-            Ok(ColumnType::Integer)
-        }
-        DataType::Float32 | DataType::Float64 => Ok(ColumnType::Double),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(ColumnType::Varchar),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Ok(ColumnType::Blob),
-        other => Err(GpkgError::GeoArrow(format!(
-            "Unsupported Arrow data type for GeoPackage column: {other:?}"
-        ))),
-    }
 }
 
 /// Extract raw WKB bytes from a geometry array at the given row index.
@@ -728,6 +717,118 @@ mod tests {
         for feature in features {
             assert_eq!(feature.property("a"), Some("a".into()));
             assert_eq!(feature.property("b"), Some("b".into()));
+        }
+        Ok(())
+    }
+
+    /// A batch of a text column `props` and a geometry column `geom`, one row each.
+    fn make_props_geom_batch(props: Field, geom: Field) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![props, geom])),
+            vec![
+                Arc::new(StringArray::from(vec!["{}"])),
+                make_wkb_array(&[(1.0, 2.0)]),
+            ],
+        )
+        .expect("valid batch")
+    }
+
+    fn wkb_field_with_crs(crs: Crs) -> Field {
+        let metadata = Arc::new(geoarrow_schema::Metadata::new(crs, None));
+        super::super::wkb_field("geom", &geoarrow_schema::WkbType::new(metadata))
+    }
+
+    #[test]
+    fn write_rejects_batch_with_unknown_crs() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let props = || Field::new("props", arrow_schema::DataType::Utf8, true);
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "layer")?;
+        writer.write(&make_props_geom_batch(props(), wkb_field_4326()))?;
+
+        for (case, geom) in [
+            (
+                "not EPSG",
+                wkb_field_with_crs(Crs::from_authority_code("OGC:CRS84".to_string())),
+            ),
+            ("no CRS", wkb_field_with_crs(Crs::default())),
+            (
+                "no extension metadata",
+                Field::new("geom", arrow_schema::DataType::Binary, true),
+            ),
+        ] {
+            let err = writer
+                .write(&make_props_geom_batch(props(), geom))
+                .expect_err(case);
+            assert!(
+                matches!(err, GpkgError::ArrowSchemaMismatch { .. }),
+                "{case}: {err:?}"
+            );
+        }
+
+        // The same CRS in another representation is fine.
+        let geom = wkb_field_with_crs(Crs::from_srid("4326".to_string()));
+        writer.write(&make_props_geom_batch(props(), geom))?;
+        assert_eq!(gpkg.get_layer("layer")?.features()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn write_accepts_extension_type_added_to_property_column() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let props = Field::new("props", arrow_schema::DataType::Utf8, true);
+        let json = props
+            .clone()
+            .with_metadata(std::collections::HashMap::from([(
+                "ARROW:extension:name".to_string(),
+                "arrow.json".to_string(),
+            )]));
+
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "layer")?;
+        writer.write(&make_props_geom_batch(props, wkb_field_4326()))?;
+        writer.write(&make_props_geom_batch(json, wkb_field_4326()))?;
+
+        let features = gpkg.get_layer("layer")?.features()?;
+        assert_eq!(features.len(), 2);
+        assert_eq!(features[1].property("props"), Some("{}".into()));
+        assert!(features[1].geometry().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn write_accepts_other_arrow_types_of_the_same_column_type() -> Result<()> {
+        use arrow_array::{ArrayRef, Int32Array, LargeBinaryArray, LargeStringArray};
+
+        let gpkg = Gpkg::open_in_memory()?;
+        let make_batch = |geom: ArrayRef, name: ArrayRef, value: ArrayRef| {
+            let schema = Schema::new(vec![
+                wkb_field_4326().with_data_type(geom.data_type().clone()),
+                Field::new("name", name.data_type().clone(), true),
+                Field::new("value", value.data_type().clone(), true),
+            ]);
+            RecordBatch::try_new(Arc::new(schema), vec![geom, name, value]).expect("valid batch")
+        };
+        let mut wkb = Vec::new();
+        let point = geo_types::Point::new(1.0, 2.0);
+        wkb::writer::write_geometry(&mut wkb, &point, &Default::default()).unwrap();
+
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "layer")?;
+        writer.write(&make_batch(
+            make_wkb_array(&[(1.0, 2.0)]),
+            Arc::new(StringArray::from(vec!["a"])),
+            Arc::new(Int64Array::from(vec![10])),
+        ))?;
+        writer.write(&make_batch(
+            Arc::new(LargeBinaryArray::from(vec![wkb.as_slice()])),
+            Arc::new(LargeStringArray::from(vec!["a"])),
+            Arc::new(Int32Array::from(vec![10])),
+        ))?;
+
+        let features = gpkg.get_layer("layer")?.features()?;
+        assert_eq!(features.len(), 2);
+        for feature in features {
+            assert_eq!(feature.geometry()?.buf(), wkb);
+            assert_eq!(feature.property("name"), Some("a".into()));
+            assert_eq!(feature.property("value"), Some(10_i64.into()));
         }
         Ok(())
     }

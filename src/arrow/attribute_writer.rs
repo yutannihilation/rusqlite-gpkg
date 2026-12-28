@@ -1,11 +1,11 @@
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
-use super::check_same_columns;
+use super::{arrow_type_to_column_type, check_same_columns};
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgAttributeTable;
-use crate::types::{ColumnSpec, ColumnType};
+use crate::types::ColumnSpec;
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage attribute table (no geometry).
 ///
@@ -14,8 +14,9 @@ use crate::types::{ColumnSpec, ColumnType};
 /// via [`write`][Self::write].
 ///
 /// All batches must have the same columns as the first one: the same names and
-/// data types in the same order. Otherwise, [`write`][Self::write] returns
-/// [`GpkgError::ArrowSchemaMismatch`].
+/// GeoPackage column types in the same order. Otherwise, [`write`][Self::write]
+/// returns [`GpkgError::ArrowSchemaMismatch`]. Arrow types that are stored in the
+/// same way, such as `Utf8` and `LargeUtf8`, can be mixed.
 ///
 /// ## Example
 ///
@@ -125,25 +126,6 @@ fn build_property_columns(schema: &SchemaRef) -> Result<Vec<ColumnSpec>> {
         });
     }
     Ok(columns)
-}
-
-fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Result<ColumnType> {
-    use arrow_schema::DataType;
-    match dt {
-        DataType::Boolean => Ok(ColumnType::Boolean),
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-            Ok(ColumnType::Integer)
-        }
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-            Ok(ColumnType::Integer)
-        }
-        DataType::Float32 | DataType::Float64 => Ok(ColumnType::Double),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(ColumnType::Varchar),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Ok(ColumnType::Blob),
-        other => Err(GpkgError::GeoArrow(format!(
-            "Unsupported Arrow data type for GeoPackage column: {other:?}"
-        ))),
-    }
 }
 
 fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusqlite::types::Value> {
@@ -345,6 +327,15 @@ mod tests {
 
         writer.write(&make_batch(&["a", "b"]))?;
         assert_eq!(gpkg.get_attribute_table("attrs")?.rows()?.len(), 2);
+
+        // Another Arrow type of the same column type is fine.
+        let large = |value| Arc::new(arrow_array::LargeStringArray::from(vec![value])) as _;
+        let batch = RecordBatch::try_from_iter([("a", large("a")), ("b", large("b"))])
+            .expect("valid batch");
+        writer.write(&batch)?;
+        let rows = gpkg.get_attribute_table("attrs")?.rows()?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].property("b"), Some("b".into()));
         Ok(())
     }
 
