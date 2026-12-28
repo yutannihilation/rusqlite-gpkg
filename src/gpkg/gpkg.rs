@@ -388,11 +388,8 @@ impl Gpkg {
         let geometry_type_name = geometry_type_to_str(geometry_type);
         let (z, m) = geometry_dimension.to_zm();
 
-        let columns = std::iter::once((geometry_column, geometry_type_name)).chain(
-            other_column_specs
-                .iter()
-                .map(|spec| (spec.name.as_str(), column_type_to_str(spec.column_type))),
-        );
+        let columns = std::iter::once((geometry_column, geometry_type_name))
+            .chain(column_definitions(other_column_specs)?);
 
         let create_sql = sql_create_table(layer_name, columns);
 
@@ -776,10 +773,7 @@ impl Gpkg {
             });
         }
 
-        let columns = column_specs
-            .iter()
-            .map(|spec| (spec.name.as_str(), column_type_to_str(spec.column_type)));
-        let create_sql = sql_create_table(table_name, columns);
+        let create_sql = sql_create_table(table_name, column_definitions(column_specs)?);
 
         // Rolled back on drop unless committed, so a failure in any step
         // leaves the GeoPackage unchanged.
@@ -1163,12 +1157,6 @@ impl Gpkg {
         let mut primary_key_column: Option<String> = None;
         let mut other_columns = Vec::new();
         for (name, column_type_str, is_primary_key) in result {
-            let column_type = crate::conversions::column_type_from_str(&column_type_str)
-                .ok_or_else(|| GpkgError::UnsupportedColumnType {
-                    column: name.clone(),
-                    declared_type: column_type_str,
-                })?;
-
             if is_primary_key {
                 if primary_key_column.is_some() {
                     return Err(GpkgError::CompositePrimaryKeyUnsupported {
@@ -1178,6 +1166,7 @@ impl Gpkg {
                 primary_key_column = Some(name);
                 continue;
             }
+            let column_type = column_type_from_str(&column_type_str);
             if column_type == crate::types::ColumnType::Geometry {
                 return Err(GpkgError::GeometryColumnInAttributeTable { column: name });
             }
@@ -1219,14 +1208,6 @@ impl Gpkg {
         ensure_table_has_columns(layer_name, &result)?;
         let mut other_columns = Vec::new();
         for (name, column_type_str, is_primary_key) in result {
-            // cf. https://www.geopackage.org/spec140/index.html#_sqlite_container
-            let column_type = column_type_from_str(&column_type_str).ok_or_else(|| {
-                GpkgError::UnsupportedColumnType {
-                    column: name.clone(),
-                    declared_type: column_type_str,
-                }
-            })?;
-
             if is_primary_key {
                 if primary_key_column.is_some() {
                     return Err(GpkgError::CompositePrimaryKeyUnsupported {
@@ -1239,6 +1220,7 @@ impl Gpkg {
             if name == geometry_column {
                 geometry_column_name = Some(name.clone());
             } else {
+                let column_type = column_type_from_str(&column_type_str);
                 other_columns.push(ColumnSpec { name, column_type });
             }
         }
@@ -1286,6 +1268,22 @@ impl Gpkg {
 
         Ok((geometry_column, geometry_type, geometry_dimension, srs_id))
     }
+}
+
+/// The names and the declared types of the columns of a new table.
+fn column_definitions(column_specs: &[ColumnSpec]) -> Result<Vec<(&str, &'static str)>> {
+    column_specs
+        .iter()
+        .map(|spec| {
+            let declared_type = column_type_to_str(spec.column_type).ok_or_else(|| {
+                GpkgError::UnsupportedColumnType {
+                    column: spec.name.clone(),
+                    declared_type: format!("{:?}", spec.column_type),
+                }
+            })?;
+            Ok((spec.name.as_str(), declared_type))
+        })
+        .collect()
 }
 
 /// `pragma_table_info` returns no rows for a table that does not exist (and a table has at
@@ -1828,6 +1826,105 @@ mod tests {
             .expect_err("no primary key");
         assert!(
             matches!(&err, GpkgError::MissingPrimaryKeyColumn { layer_name } if layer_name == "attrs"),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_columns_of_types_unknown_to_geopackage() -> Result<(), GpkgError> {
+        const COLUMNS: &str = "a VARCHAR(10), b BIGINT, c INT8, d NUMERIC, e TIMESTAMP,
+             f DOUBLE PRECISION, g JSON, h TEXT (10), i";
+        const VALUES: &str = "'x', 1, 2, 1.5, '2026-01-02 03:04:05', 2.5, '{}', 'y', 'z'";
+
+        let gpkg = Gpkg::open_in_memory()?;
+        register_without_tables(&gpkg)?;
+        // The type of the geometry column doesn't matter, because it is known
+        // from gpkg_geometry_columns.
+        gpkg.conn.execute_batch(&format!(
+            "CREATE TABLE pts (fid INTEGER PRIMARY KEY, geom UNKNOWN_TYPE, {COLUMNS});
+             CREATE TABLE attrs (fid BIGINT PRIMARY KEY, {COLUMNS});
+             INSERT INTO pts VALUES (1, NULL, {VALUES});
+             INSERT INTO attrs VALUES (1, {VALUES});"
+        ))?;
+
+        let expected_types = [
+            ColumnType::Varchar,
+            ColumnType::Integer,
+            ColumnType::Integer,
+            ColumnType::Other,
+            ColumnType::Other,
+            ColumnType::Double,
+            ColumnType::Other,
+            ColumnType::Varchar,
+            ColumnType::Other,
+        ];
+        let expected_values = params![
+            "x",
+            1_i64,
+            2_i64,
+            1.5_f64,
+            "2026-01-02 03:04:05",
+            2.5_f64,
+            "{}",
+            "y",
+            "z"
+        ];
+
+        let layer = gpkg.get_layer("pts")?;
+        let types: Vec<_> = layer
+            .property_columns
+            .iter()
+            .map(|c| c.column_type)
+            .collect();
+        assert_eq!(types, expected_types);
+        let features = layer.features()?;
+        assert!(features[0].properties().iter().eq(expected_values));
+
+        // The layer can also be written to.
+        layer.insert(Point::new(1.0, 2.0), expected_values)?;
+        let features = layer.features()?;
+        assert_eq!(features.len(), 2);
+
+        let table = gpkg.get_attribute_table("attrs")?;
+        let types: Vec<_> = table
+            .property_columns
+            .iter()
+            .map(|c| c.column_type)
+            .collect();
+        assert_eq!(types, expected_types);
+        let rows = table.rows()?;
+        assert!(rows[0].properties.iter().eq(expected_values));
+        Ok(())
+    }
+
+    #[test]
+    fn table_with_other_column_cannot_be_created() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = [ColumnSpec {
+            name: "extra".to_string(),
+            column_type: ColumnType::Other,
+        }];
+
+        let err = gpkg
+            .create_layer(
+                "pts",
+                "geom",
+                GeometryType::Point,
+                DimensionSpec::xy(),
+                4326,
+                &columns,
+            )
+            .expect_err("unsupported type");
+        assert!(
+            matches!(&err, GpkgError::UnsupportedColumnType { column, .. } if column == "extra"),
+            "{err:?}"
+        );
+        let err = gpkg
+            .create_attribute_table("attrs", &columns)
+            .expect_err("unsupported type");
+        assert!(
+            matches!(&err, GpkgError::UnsupportedColumnType { column, .. } if column == "extra"),
             "{err:?}"
         );
         Ok(())

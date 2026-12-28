@@ -20,7 +20,8 @@ pub enum GpkgError {
     Image(image::ImageError),
     /// A geometry type in metadata or WKB is not supported.
     UnsupportedGeometryType(String),
-    /// A column type declared in SQLite metadata is not supported by this crate.
+    /// A table cannot be created with a column of this type, because GeoPackage has no such
+    /// type ([`ColumnType::Other`](crate::ColumnType::Other)).
     UnsupportedColumnType {
         column: String,
         declared_type: String,

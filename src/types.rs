@@ -23,6 +23,16 @@ pub enum ColumnType {
     Date,
     /// ISO 8601 date-time stored as TEXT (`YYYY-MM-DDTHH:MM:SS.SSSZ`).
     Datetime,
+    /// Column whose declared type does not tell what the values are, such as
+    /// `NUMERIC`, `TIMESTAMP`, `JSON`, or no type at all.
+    ///
+    /// These are not GeoPackage types, but files written by other tools have
+    /// them. Each value is returned as it is stored, so the rows of one column
+    /// can have different variants of [`Value`](crate::Value). The Arrow
+    /// readers return the values as strings, and fail on a BLOB.
+    ///
+    /// This is only for reading: a table cannot be created with such a column.
+    Other,
 }
 
 /// Column definition used when creating or describing layer properties.

@@ -69,7 +69,9 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                     crate::ColumnType::Integer => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Int64, true)
                     }
-                    crate::ColumnType::Date | crate::ColumnType::Datetime => {
+                    crate::ColumnType::Date
+                    | crate::ColumnType::Datetime
+                    | crate::ColumnType::Other => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
                     }
                     crate::ColumnType::Blob => {
@@ -98,6 +100,12 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                 crate::ColumnType::Varchar
                 | crate::ColumnType::Date
                 | crate::ColumnType::Datetime => AttributeArrayBuilder::Varchar(
+                    arrow_array::builder::StringBuilder::with_capacity(
+                        self.batch_size,
+                        8 * self.batch_size,
+                    ),
+                ),
+                crate::ColumnType::Other => AttributeArrayBuilder::Other(
                     arrow_array::builder::StringBuilder::with_capacity(
                         self.batch_size,
                         8 * self.batch_size,
@@ -189,6 +197,8 @@ enum AttributeArrayBuilder {
     Double(arrow_array::builder::Float64Builder),
     Integer(arrow_array::builder::Int64Builder),
     Blob(arrow_array::builder::BinaryBuilder),
+    /// A `ColumnType::Other` column, whose values are converted to strings.
+    Other(arrow_array::builder::StringBuilder),
 }
 
 fn rusqlite_value_type_name(value: &rusqlite::types::Value) -> &'static str {
@@ -244,6 +254,9 @@ impl AttributeArrayBuilder {
                     });
                 }
             },
+            AttributeArrayBuilder::Other(builder) => {
+                builder.append_option(super::value_to_string(value)?)
+            }
             AttributeArrayBuilder::Blob(builder) => match value {
                 rusqlite::types::Value::Null => builder.append_null(),
                 rusqlite::types::Value::Blob(b) => builder.append_value(b),
@@ -292,6 +305,9 @@ impl AttributeRecordBatchBuilder {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 AttributeArrayBuilder::Integer(mut builder) => {
+                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
+                }
+                AttributeArrayBuilder::Other(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 AttributeArrayBuilder::Blob(mut builder) => {
@@ -407,6 +423,26 @@ mod tests {
         assert_eq!(reader.next().unwrap()?.num_rows(), 2);
         assert_eq!(reader.next().unwrap()?.num_rows(), 1);
         assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_columns_of_other_type_as_strings() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier)
+             VALUES ('attrs', 'attributes', 'attrs');
+             CREATE TABLE attrs (fid INTEGER PRIMARY KEY, extra NUMERIC);
+             INSERT INTO attrs (extra) VALUES (1), (2.5), ('text'), (NULL);",
+        )?;
+
+        let mut reader = ArrowGpkgAttributeReader::new(&gpkg, "attrs", 10)?;
+        let batch = reader.next().unwrap()?;
+        let extra = batch.column(0).as_any().downcast_ref::<StringArray>();
+        assert_eq!(
+            extra.unwrap().iter().collect::<Vec<_>>(),
+            [Some("1"), Some("2.5"), Some("text"), None]
+        );
         Ok(())
     }
 }

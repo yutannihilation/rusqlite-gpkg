@@ -98,7 +98,9 @@ impl<'a> ArrowGpkgReader<'a> {
                     crate::ColumnType::Integer => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Int64, true)
                     }
-                    crate::ColumnType::Date | crate::ColumnType::Datetime => {
+                    crate::ColumnType::Date
+                    | crate::ColumnType::Datetime
+                    | crate::ColumnType::Other => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
                     }
                     crate::ColumnType::Blob => {
@@ -144,6 +146,12 @@ impl<'a> ArrowGpkgReader<'a> {
                 }
                 crate::ColumnType::Blob => {
                     GpkgArrayBuilder::Blob(arrow_array::builder::BinaryBuilder::with_capacity(
+                        self.batch_size,
+                        8 * self.batch_size,
+                    ))
+                }
+                crate::ColumnType::Other => {
+                    GpkgArrayBuilder::Other(arrow_array::builder::StringBuilder::with_capacity(
                         self.batch_size,
                         8 * self.batch_size,
                     ))
@@ -229,6 +237,8 @@ enum GpkgArrayBuilder {
     Double(arrow_array::builder::Float64Builder),
     Integer(arrow_array::builder::Int64Builder),
     Blob(arrow_array::builder::BinaryBuilder),
+    /// A `ColumnType::Other` column, whose values are converted to strings.
+    Other(arrow_array::builder::StringBuilder),
     // Note: Since WkbBuilder doesn't implement ArrayBuilder trait, we cannot use Box<dyn ArrayBuilder> to unify this
     Geometry(WkbBuilder<i32>),
 }
@@ -286,6 +296,9 @@ impl GpkgArrayBuilder {
                     });
                 }
             },
+            GpkgArrayBuilder::Other(builder) => {
+                builder.append_option(super::value_to_string(value)?)
+            }
             GpkgArrayBuilder::Geometry(builder) => match value {
                 rusqlite::types::Value::Null => builder
                     .push_wkb(None)
@@ -368,6 +381,9 @@ impl GpkgRecordBatchBuilder {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 GpkgArrayBuilder::Blob(mut builder) => {
+                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
+                }
+                GpkgArrayBuilder::Other(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 GpkgArrayBuilder::Geometry(builder) => builder.finish().into_array_ref(),
@@ -677,6 +693,39 @@ mod tests {
         assert_eq!(reader.next().unwrap()?.num_rows(), 2);
         assert_eq!(reader.next().unwrap()?.num_rows(), 1);
         assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_columns_of_other_type_as_strings() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);
+             CREATE TABLE pts (fid INTEGER PRIMARY KEY, geom POINT, extra, size BIGINT);
+             INSERT INTO pts (extra, size)
+             VALUES (1, 10), (2.0, 20), ('text', 30), (NULL, 40);",
+        )?;
+
+        let batch = ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap()?;
+        let extra = batch.column(0).as_any().downcast_ref::<StringArray>();
+        assert_eq!(
+            extra.unwrap().iter().collect::<Vec<_>>(),
+            [Some("1"), Some("2.0"), Some("text"), None]
+        );
+        let size = batch.column(1).as_any().downcast_ref::<Int64Array>();
+        assert_eq!(size.unwrap().values(), &[10, 20, 30, 40]);
+
+        // A BLOB has no string representation.
+        gpkg.conn
+            .execute("INSERT INTO pts (extra) VALUES (x'00')", [])?;
+        assert!(
+            ArrowGpkgReader::new(&gpkg, "pts", 10)?
+                .next()
+                .unwrap()
+                .is_err()
+        );
         Ok(())
     }
 }

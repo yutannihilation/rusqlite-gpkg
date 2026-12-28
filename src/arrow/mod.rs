@@ -137,6 +137,22 @@ fn non_null_primary_key(
     }
 }
 
+/// Convert a value of a `ColumnType::Other` column, which can be of any type, to
+/// a string. NULL is `None`.
+fn value_to_string(value: rusqlite::types::Value) -> crate::Result<Option<String>> {
+    match value {
+        rusqlite::types::Value::Null => Ok(None),
+        rusqlite::types::Value::Integer(i) => Ok(Some(i.to_string())),
+        // `{:?}` keeps `.0`, and uses an exponent for very large and small numbers.
+        rusqlite::types::Value::Real(f) => Ok(Some(format!("{f:?}"))),
+        rusqlite::types::Value::Text(t) => Ok(Some(t)),
+        rusqlite::types::Value::Blob(_) => Err(crate::GpkgError::InvalidArrowValue {
+            expected: "INTEGER, REAL, TEXT, or NULL",
+            actual: "BLOB",
+        }),
+    }
+}
+
 /// Extract a rusqlite-compatible value from an Arrow array at the given row index.
 fn extract_value(
     array: &dyn arrow_array::Array,

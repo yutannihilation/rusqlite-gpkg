@@ -48,9 +48,11 @@ pub(crate) fn geometry_type_from_str(
     Ok(GeometryTypeSpec::Only(geometry_type))
 }
 
+/// The declared type for a new column. `None` for `ColumnType::Other`, which has
+/// no corresponding GeoPackage type.
 #[inline]
-pub(crate) fn column_type_to_str(column_type: ColumnType) -> &'static str {
-    match column_type {
+pub(crate) fn column_type_to_str(column_type: ColumnType) -> Option<&'static str> {
+    let s = match column_type {
         ColumnType::Integer => "INTEGER",
         ColumnType::Double => "DOUBLE",
         ColumnType::Varchar => "TEXT",
@@ -59,16 +61,23 @@ pub(crate) fn column_type_to_str(column_type: ColumnType) -> &'static str {
         ColumnType::Blob => "BLOB",
         ColumnType::Date => "DATE",
         ColumnType::Datetime => "DATETIME",
-    }
+        ColumnType::Other => return None,
+    };
+    Some(s)
 }
 
+/// Map a declared type to a column type. Any string is a valid type in SQLite,
+/// so a type that GeoPackage does not define is not an error.
+///
+/// cf. <https://www.geopackage.org/spec140/index.html#_sqlite_container>
 #[inline]
-pub(crate) fn column_type_from_str(column_type_str: &str) -> Option<ColumnType> {
+pub(crate) fn column_type_from_str(column_type_str: &str) -> ColumnType {
     // Split off type arguments, if any
     let s = match column_type_str.split_once('(') {
         Some((prefix, _)) => prefix,
         None => column_type_str,
-    };
+    }
+    .trim();
 
     if s.eq_ignore_ascii_case("TINYINT")
         || s.eq_ignore_ascii_case("SMALLINT")
@@ -76,22 +85,22 @@ pub(crate) fn column_type_from_str(column_type_str: &str) -> Option<ColumnType> 
         || s.eq_ignore_ascii_case("INT")
         || s.eq_ignore_ascii_case("INTEGER")
     {
-        Some(ColumnType::Integer)
+        ColumnType::Integer
     } else if s.eq_ignore_ascii_case("DOUBLE")
         || s.eq_ignore_ascii_case("FLOAT")
         || s.eq_ignore_ascii_case("REAL")
     {
-        Some(ColumnType::Double)
+        ColumnType::Double
     } else if s.eq_ignore_ascii_case("TEXT") {
-        Some(ColumnType::Varchar)
+        ColumnType::Varchar
     } else if s.eq_ignore_ascii_case("BOOLEAN") {
-        Some(ColumnType::Boolean)
+        ColumnType::Boolean
     } else if s.eq_ignore_ascii_case("DATE") {
-        Some(ColumnType::Date)
+        ColumnType::Date
     } else if s.eq_ignore_ascii_case("DATETIME") {
-        Some(ColumnType::Datetime)
+        ColumnType::Datetime
     } else if s.eq_ignore_ascii_case("BLOB") {
-        Some(ColumnType::Blob)
+        ColumnType::Blob
     } else if s.eq_ignore_ascii_case("GEOMETRY")
         || s.eq_ignore_ascii_case("POINT")
         || s.eq_ignore_ascii_case("LINESTRING")
@@ -101,9 +110,34 @@ pub(crate) fn column_type_from_str(column_type_str: &str) -> Option<ColumnType> 
         || s.eq_ignore_ascii_case("MULTIPOLYGON")
         || s.eq_ignore_ascii_case("GEOMETRYCOLLECTION")
     {
-        Some(ColumnType::Geometry)
+        ColumnType::Geometry
     } else {
-        None
+        column_type_from_affinity(s)
+    }
+}
+
+/// Map a type that GeoPackage does not define by the rules with which SQLite
+/// determines the type affinity. The order of the rules matters.
+///
+/// Only the affinities that tell what the values are get a type of their own.
+/// A column of NUMERIC affinity (e.g. `JSON` or `TIMESTAMP`), or one without a
+/// declared type, commonly holds text as well as numbers.
+///
+/// cf. <https://www.sqlite.org/datatype3.html#determination_of_column_affinity>
+fn column_type_from_affinity(column_type_str: &str) -> ColumnType {
+    let s = column_type_str.to_ascii_uppercase();
+    let contains_any = |names: &[&str]| names.iter().any(|name| s.contains(name));
+
+    if contains_any(&["INT"]) {
+        ColumnType::Integer
+    } else if contains_any(&["CHAR", "CLOB", "TEXT"]) {
+        ColumnType::Varchar
+    } else if contains_any(&["BLOB"]) {
+        ColumnType::Blob
+    } else if contains_any(&["REAL", "FLOA", "DOUB"]) {
+        ColumnType::Double
+    } else {
+        ColumnType::Other
     }
 }
 
@@ -116,6 +150,31 @@ mod tests {
     fn column_type_from_str_ignores_type_arguments() {
         let column_type_str = "TEXT(120)";
         let result = column_type_from_str(column_type_str);
-        assert_eq!(result, Some(ColumnType::Varchar));
+        assert_eq!(result, ColumnType::Varchar);
+        assert_eq!(column_type_from_str("TEXT (10)"), ColumnType::Varchar);
+    }
+
+    #[test]
+    fn column_type_from_str_maps_types_unknown_to_geopackage() {
+        for (column_type_str, expected) in [
+            ("BIGINT", ColumnType::Integer),
+            ("int8", ColumnType::Integer),
+            ("UNSIGNED BIG INT", ColumnType::Integer),
+            ("VARCHAR(10)", ColumnType::Varchar),
+            ("character varying (10)", ColumnType::Varchar),
+            ("DOUBLE PRECISION", ColumnType::Double),
+            ("LONGBLOB", ColumnType::Blob),
+            ("NUMERIC", ColumnType::Other),
+            ("DECIMAL(10, 2)", ColumnType::Other),
+            ("TIMESTAMP", ColumnType::Other),
+            ("JSON", ColumnType::Other),
+            ("", ColumnType::Other),
+        ] {
+            assert_eq!(
+                column_type_from_str(column_type_str),
+                expected,
+                "{column_type_str:?}"
+            );
+        }
     }
 }
