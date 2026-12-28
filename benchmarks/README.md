@@ -88,10 +88,11 @@ data.
 
 ## Results
 
-Run on a 4-vCPU cloud VM, so differences of several percent between runs are
-noise. `rusqlite-gpkg` at commit `fd526ee`, `geopackage` 0.15.0, Rust 1.97.0.
+Run on a shared 4-vCPU cloud VM. The same case can differ by 20 to 30% between
+runs, so only larger differences mean something. `rusqlite-gpkg` at commit
+`cdd986a`, `geopackage` 0.15.0, Rust 1.97.0.
 
-GDAL 3.13.4, Linux-6.18.44-fc-v5705-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz, 4 CPUs. Median of 5 runs (reads: after one warm-up run).
+GDAL 3.13.4, Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39; Intel(R) Xeon(R) Processor @ 2.30GHz, 4 CPUs. Median of 5 runs (reads: after one warm-up run).
 
 ### Points: 1,000,000 rows, 123 MB
 
@@ -99,41 +100,44 @@ GDAL 3.13.4, Linux-6.18.44-fc-v5705-x86_64-with-glibc2.39; Intel(R) Xeon(R) Proc
 
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
-| rusqlite-gpkg | `GpkgLayer::features()` | 0.458 | 2,182,896 | 0.67x | 251 MB |
-| rusqlite-gpkg | `GpkgLayer::features_batch(65536)` | 0.560 | 1,787,157 | 0.55x | 23 MB |
-| rusqlite-gpkg | `GpkgLayer::features_batch(1000)` | 10.061 | 99,394 | 0.031x | 8 MB |
-| GDAL | `OGR_L_GetNextFeature()` | 0.308 | 3,246,131 | 1.00x | 43 MB |
-| geopackage | `Layer::features()` | 0.531 | 1,881,905 | 0.58x | 266 MB |
-| geopackage | `Layer::cursor()` | 0.276 | 3,627,644 | 1.12x | 8 MB |
-| — | plain `rusqlite` (floor) | 0.202 | 4,942,103 | 1.52x | 7 MB |
+| rusqlite-gpkg | `GpkgLayer::features()` | 0.577 | 1,732,298 | 0.51x | 251 MB |
+| rusqlite-gpkg | `GpkgLayer::features_batch(65536)` | 0.680 | 1,470,455 | 0.44x | 23 MB |
+| rusqlite-gpkg | `GpkgLayer::features_batch(1000)` | 13.080 | 76,453 | 0.023x | 8 MB |
+| GDAL | `OGR_L_GetNextFeature()` | 0.297 | 3,364,709 | 1.00x | 43 MB |
+| geopackage | `Layer::features()` | 0.653 | 1,531,831 | 0.46x | 265 MB |
+| geopackage | `Layer::cursor()` | 0.300 | 3,336,954 | 0.99x | 7 MB |
+| — | plain `rusqlite` (floor) | 0.221 | 4,530,966 | 1.35x | 7 MB |
 
 **Read, as Arrow record batches**
 
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
-| rusqlite-gpkg | `ArrowGpkgReader` | 0.424 | 2,359,537 | 0.16x | 12 MB |
-| GDAL | `OGR_L_GetArrowStream()` | 0.068 | 14,724,938 | 1.00x | 95 MB |
-| geopackage | `Layer::read_arrow()` | 0.068 | 14,626,726 | 0.99x | 42 MB |
-| geopackage | `Layer::read_arrow()`, 1 thread | 0.147 | 6,809,902 | 0.46x | 15 MB |
+| rusqlite-gpkg | `ArrowGpkgReader` | 0.475 | 2,105,669 | 0.16x | 13 MB |
+| GDAL | `OGR_L_GetArrowStream()` | 0.077 | 13,030,420 | 1.00x | 94 MB |
+| geopackage | `Layer::read_arrow()` | 0.073 | 13,735,415 | 1.05x | 41 MB |
+| geopackage | `Layer::read_arrow()`, 1 thread | 0.161 | 6,223,240 | 0.48x | 14 MB |
 
 **Write, feature by feature**
 
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
-| rusqlite-gpkg | `GpkgLayer::insert()` | 2.665 (5,000 rows, 1 run) | 1,876 | 0.004x | 7 MB |
-| GDAL | `OGR_L_CreateFeature()` | 2.339 | 427,453 | 1.00x | 209 MB |
-| GDAL | `OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO` | 0.896 | 1,116,574 | 2.61x | 173 MB |
-| geopackage | `Layer::write_all()` | 1.181 | 846,667 | 1.98x | 273 MB |
-| — | plain `rusqlite`, one transaction, R-tree triggers | 12.030 | 83,122 | 0.19x | 130 MB |
-| — | plain `rusqlite`, one transaction, no R-tree (floor) | 0.567 | 1,762,329 | 4.12x | 129 MB |
+| rusqlite-gpkg | `GpkgLayer::insert()` | 3.086 (5,000 rows, 1 run) | 1,620 | 0.004x | 7 MB |
+| rusqlite-gpkg | `GpkgLayer::insert()` in `bulk_write()` | 1.856 | 538,789 | 1.48x | 222 MB |
+| rusqlite-gpkg | `GpkgLayer::insert_wkb()` in `bulk_write()` | 1.943 | 514,565 | 1.41x | 237 MB |
+| GDAL | `OGR_L_CreateFeature()` | 2.741 | 364,817 | 1.00x | 208 MB |
+| GDAL | `OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO` | 0.890 | 1,124,062 | 3.08x | 173 MB |
+| geopackage | `Layer::write_all()` | 1.229 | 813,519 | 2.23x | 273 MB |
+| — | plain `rusqlite`, one transaction, R-tree triggers | 13.218 | 75,652 | 0.21x | 130 MB |
+| — | plain `rusqlite`, one transaction, no R-tree (floor) | 0.613 | 1,630,135 | 4.47x | 130 MB |
 
 **Write, from Arrow record batches**
 
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
-| rusqlite-gpkg | `ArrowGpkgWriter` | 2.870 (5,000 rows, 1 run) | 1,742 | 0.004x | 6 MB |
-| GDAL | `OGR_L_WriteArrowBatch()` | 2.262 | 442,184 | 1.00x | 155 MB |
-| geopackage | `Layer::write_arrow()` | 1.169 | 855,068 | 1.93x | 166 MB |
+| rusqlite-gpkg | `ArrowGpkgWriter` | 15.561 | 64,263 | 0.17x | 73 MB |
+| rusqlite-gpkg | `ArrowGpkgWriter` in `bulk_write()` | 1.865 | 536,289 | 1.42x | 115 MB |
+| GDAL | `OGR_L_WriteArrowBatch()` | 2.651 | 377,261 | 1.00x | 155 MB |
+| geopackage | `Layer::write_arrow()` | 1.322 | 756,561 | 2.01x | 166 MB |
 
 ### Polygons: 500,000 rows, 215 MB
 
@@ -141,64 +145,74 @@ GDAL 3.13.4, Linux-6.18.44-fc-v5705-x86_64-with-glibc2.39; Intel(R) Xeon(R) Proc
 
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
-| rusqlite-gpkg | `GpkgLayer::features()` | 0.349 | 1,433,694 | 0.71x | 267 MB |
-| rusqlite-gpkg | `GpkgLayer::features_batch(65536)` | 0.481 | 1,039,506 | 0.52x | 41 MB |
-| rusqlite-gpkg | `GpkgLayer::features_batch(1000)` | 9.446 | 52,935 | 0.026x | 8 MB |
-| GDAL | `OGR_L_GetNextFeature()` | 0.248 | 2,013,831 | 1.00x | 43 MB |
-| geopackage | `Layer::features()` | 0.349 | 1,432,574 | 0.71x | 336 MB |
-| geopackage | `Layer::cursor()` | 0.202 | 2,479,759 | 1.23x | 8 MB |
-| — | plain `rusqlite` (floor) | 0.161 | 3,109,540 | 1.54x | 7 MB |
+| rusqlite-gpkg | `GpkgLayer::features()` | 0.450 | 1,112,058 | 0.57x | 267 MB |
+| rusqlite-gpkg | `GpkgLayer::features_batch(65536)` | 0.563 | 888,231 | 0.45x | 41 MB |
+| rusqlite-gpkg | `GpkgLayer::features_batch(1000)` | 11.382 | 43,930 | 0.022x | 8 MB |
+| GDAL | `OGR_L_GetNextFeature()` | 0.255 | 1,962,620 | 1.00x | 44 MB |
+| geopackage | `Layer::features()` | 0.376 | 1,328,288 | 0.68x | 335 MB |
+| geopackage | `Layer::cursor()` | 0.212 | 2,359,325 | 1.20x | 7 MB |
+| — | plain `rusqlite` (floor) | 0.180 | 2,781,703 | 1.42x | 7 MB |
 
 **Read, as Arrow record batches**
 
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
-| rusqlite-gpkg | `ArrowGpkgReader` | 0.316 | 1,581,065 | 0.19x | 30 MB |
-| GDAL | `OGR_L_GetArrowStream()` | 0.061 | 8,194,975 | 1.00x | 269 MB |
-| geopackage | `Layer::read_arrow()` | 0.049 | 10,182,677 | 1.24x | 184 MB |
-| geopackage | `Layer::read_arrow()`, 1 thread | 0.114 | 4,377,996 | 0.53x | 51 MB |
+| rusqlite-gpkg | `ArrowGpkgReader` | 0.372 | 1,344,513 | 0.22x | 30 MB |
+| GDAL | `OGR_L_GetArrowStream()` | 0.081 | 6,205,322 | 1.00x | 268 MB |
+| geopackage | `Layer::read_arrow()` | 0.071 | 7,029,976 | 1.13x | 184 MB |
+| geopackage | `Layer::read_arrow()`, 1 thread | 0.144 | 3,471,330 | 0.56x | 50 MB |
 
 **Write, feature by feature**
 
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
-| rusqlite-gpkg | `GpkgLayer::insert()` | 2.709 (5,000 rows, 1 run) | 1,845 | 0.004x | 10 MB |
-| GDAL | `OGR_L_CreateFeature()` | 1.205 | 415,066 | 1.00x | 302 MB |
-| GDAL | `OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO` | 0.619 | 807,557 | 1.95x | 283 MB |
-| geopackage | `Layer::write_all()` | 0.791 | 632,074 | 1.52x | 277 MB |
-| — | plain `rusqlite`, one transaction, R-tree triggers | 6.141 | 81,419 | 0.20x | 305 MB |
-| — | plain `rusqlite`, one transaction, no R-tree (floor) | 0.471 | 1,061,591 | 2.56x | 305 MB |
+| rusqlite-gpkg | `GpkgLayer::insert()` | 3.223 (5,000 rows, 1 run) | 1,551 | 0.004x | 10 MB |
+| rusqlite-gpkg | `GpkgLayer::insert()` in `bulk_write()` | 1.156 | 432,605 | 1.21x | 252 MB |
+| rusqlite-gpkg | `GpkgLayer::insert_wkb()` in `bulk_write()` | 1.185 | 422,014 | 1.18x | 352 MB |
+| GDAL | `OGR_L_CreateFeature()` | 1.401 | 356,998 | 1.00x | 301 MB |
+| GDAL | `OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO` | 0.692 | 722,083 | 2.02x | 283 MB |
+| geopackage | `Layer::write_all()` | 0.890 | 561,598 | 1.57x | 277 MB |
+| — | plain `rusqlite`, one transaction, R-tree triggers | 6.848 | 73,009 | 0.20x | 305 MB |
+| — | plain `rusqlite`, one transaction, no R-tree (floor) | 0.574 | 871,382 | 2.44x | 305 MB |
 
 **Write, from Arrow record batches**
 
 | implementation | API | seconds | rows / s | vs. GDAL | peak RSS |
 |:--|:--|--:|--:|--:|--:|
-| rusqlite-gpkg | `ArrowGpkgWriter` | 2.913 (5,000 rows, 1 run) | 1,716 | 0.004x | 10 MB |
-| GDAL | `OGR_L_WriteArrowBatch()` | 1.138 | 439,555 | 1.00x | 257 MB |
-| geopackage | `Layer::write_arrow()` | 0.746 | 670,673 | 1.53x | 202 MB |
+| rusqlite-gpkg | `ArrowGpkgWriter` | 7.585 | 65,917 | 0.16x | 201 MB |
+| rusqlite-gpkg | `ArrowGpkgWriter` in `bulk_write()` | 1.120 | 446,556 | 1.07x | 220 MB |
+| GDAL | `OGR_L_WriteArrowBatch()` | 1.195 | 418,298 | 1.00x | 257 MB |
+| geopackage | `Layer::write_arrow()` | 0.798 | 626,855 | 1.50x | 201 MB |
 
 ## What the numbers say
 
-Where `rusqlite-gpkg` loses time, most important first:
+Writing, `rusqlite-gpkg` is fast when `GpkgLayer::bulk_write()` is used:
 
-1. **Writes commit every row.** `GpkgLayer::insert()` and `ArrowGpkgWriter`
-   write 1,700 to 1,900 rows per second, more than 200 times slower than GDAL.
-   The same inserts in one transaction run at about 82,000 rows per second
-   (the "plain `rusqlite`, one transaction, R-tree triggers" row).
-2. **The R-tree is updated row by row.** In one transaction, the triggers still
-   make the load 13 to 21 times slower (compare the two plain `rusqlite`
-   rows), and 5 times slower than GDAL. GDAL and `geopackage` insert with
-   the triggers off and build the R-tree afterwards.
-3. **`features_batch()` pages with `LIMIT ... OFFSET`.** SQLite steps over the
+1. **`bulk_write()` is on a par with GDAL or faster**: 1.2 to 1.5 times GDAL's
+   speed for `insert()`, and 1.1 to 1.4 times for `ArrowGpkgWriter`. It reaches
+   65 to 75% of the speed of `geopackage`.
+2. **Without it, `insert()` commits every row** and writes about 1,600 rows per
+   second, around 300 times slower.
+3. **Without it, `ArrowGpkgWriter` updates the R-tree row by row.** It writes
+   each batch in one transaction, but the triggers make it 7 to 8 times slower
+   than in `bulk_write()`, and 6 times slower than GDAL. The two plain
+   `rusqlite` rows show the same cost: 12 to 22 times slower with the triggers.
+4. **`insert_wkb()` is no faster than `insert()`** with geometries this simple.
+   What it saves is decoding WKB that the caller already has, which is not part
+   of the measured time.
+
+Reading is where it still loses time, most important first:
+
+1. **`features_batch()` pages with `LIMIT ... OFFSET`.** SQLite steps over the
    skipped rows for every batch, so the time grows with the square of the
-   number of rows: with batches of 1,000 rows, a million points take 10 s
-   instead of 0.5 s. Even with batches of 65,536 rows it is slower than
+   number of rows: with batches of 1,000 rows, a million points take 13 s
+   instead of 0.6 s. Even with batches of 65,536 rows it is slower than
    `features()`.
-4. **`ArrowGpkgReader` is 5 to 6 times slower than GDAL**, and almost 3 times
+2. **`ArrowGpkgReader` is 5 to 6 times slower than GDAL**, and 2.6 to 3 times
    slower than `geopackage` on a single thread. It shares the `OFFSET` paging
    and copies every value into a `rusqlite::types::Value` before appending it
    to a builder.
-5. **`features()` reaches about 70% of GDAL's speed**, and under half of the
+3. **`features()` reaches 50 to 60% of GDAL's speed**, and about 40% of the
    floor's. It allocates the geometry, every `Value`, and the whole result
-   `Vec`; `geopackage`'s materialising `Layer::features()` is in the same
-   place, while its streaming `Layer::cursor()` is faster than GDAL.
+   `Vec`; `geopackage`'s materialising `Layer::features()` is not much faster,
+   while its streaming `Layer::cursor()` is about as fast as GDAL or faster.
