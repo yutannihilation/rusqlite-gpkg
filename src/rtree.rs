@@ -57,27 +57,22 @@
 //!
 //! # Limitations
 //!
-//! - Only the R-tree of the GeoPackage spec is built in this way. For any
-//!   other shape (e.g. `rtree_i32`, or auxiliary columns),
-//!   [`rebuild_rtree()`] falls back to SQL.
 //! - The R\*Tree module must not be reading the R-tree while it is replaced,
 //!   i.e. no query on the R-tree may be in progress on the connection. This
 //!   crate never leaves one open.
+//! - Everything here must run in a transaction.
 //! - SQLite refuses to write shadow tables on a connection in the defensive
 //!   mode (`SQLITE_DBCONFIG_DEFENSIVE`); the rebuild fails with that error.
 
 use crate::error::Result;
 use crate::ogc_sql::{
-    SQL_BEGIN_IMMEDIATE, SQL_COMMIT, SQL_RELEASE_SAVEPOINT, SQL_ROLLBACK,
-    SQL_ROLLBACK_TO_SAVEPOINT, SQL_RTREE_COLUMN_COUNTS, SQL_RTREE_TRIGGER_EXISTS, SQL_SAVEPOINT,
-    SQL_SELECT_RTREE_TRIGGERS, gpkg_rtree_clear_sql, gpkg_rtree_load_sql, rtree_name,
-    sql_drop_trigger, sql_rtree_clear_shadow_tables, sql_rtree_insert_node,
-    sql_rtree_insert_parent, sql_rtree_insert_rowid, sql_rtree_node_size,
+    SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_RTREE_TRIGGERS, gpkg_rtree_create_sql,
+    gpkg_rtree_drop_sql, rtree_name, sql_drop_trigger, sql_rtree_clear_shadow_tables,
+    sql_rtree_insert_node, sql_rtree_insert_parent, sql_rtree_insert_rowid, sql_rtree_node_size,
     sql_select_id_and_geometry,
 };
 use crate::sql_functions::gpkg_geometry_bounds;
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
 use std::cmp::Ordering;
 
 /// Bytes of the header of a node: the depth and the number of cells.
@@ -338,33 +333,17 @@ fn encode_node(blob: &mut [u8], depth: u16, cells: impl ExactSizeIterator<Item =
     }
 }
 
-/// The size of a node of the R-tree, if the R-tree is the one of the
-/// GeoPackage spec, `rtree(id, minx, maxx, miny, maxy)`. `None` means that
-/// this module cannot build it.
-fn packable_node_size(conn: &Connection, rtree: &str) -> Result<Option<usize>> {
-    let (columns, real_columns): (i64, i64) =
-        conn.query_row(SQL_RTREE_COLUMN_COUNTS, [rtree], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-    if (columns, real_columns) != (5, 4) {
-        return Ok(None);
-    }
-
-    let node_size: Option<i64> = conn
-        .query_row(&sql_rtree_node_size(rtree), [], |row| row.get(0))
-        .optional()?
-        .flatten();
-    // SQLite never makes a node smaller than 448 bytes, so a node that cannot
-    // have 2 cells means that the R-tree is broken.
-    Ok(node_size
-        .and_then(|node_size| usize::try_from(node_size).ok())
-        .filter(|node_size| (node_size.saturating_sub(NODE_HEADER_SIZE)) / CELL_SIZE >= 2))
+/// The size of a node of the R-tree in bytes. SQLite decides it when the R-tree
+/// is created.
+fn rtree_node_size(conn: &Connection, rtree: &str) -> Result<usize> {
+    let size: u32 = conn.query_row(&sql_rtree_node_size(rtree), [], |row| row.get(0))?;
+    Ok(size as usize)
 }
 
 /// Replace the content of an R-tree with a packed tree of the given entries.
 ///
 /// `rtree` is the name of the R-tree table, and `node_size` is the one that
-/// [`packable_node_size()`] returned for it. The `id`s of the entries must be
+/// [`rtree_node_size()`] returned for it. The `id`s of the entries must be
 /// unique. Run this in a transaction; the three shadow tables are consistent
 /// only when all of it is done.
 fn write_packed_rtree(
@@ -487,7 +466,6 @@ fn read_entries(
 
 /// Rebuild the R-tree of a geometry column from the rows of the feature table.
 ///
-/// The R-tree must exist. Run this in a [`WriteTransaction`].
 /// It needs about 40 bytes of memory per row.
 pub(crate) fn rebuild_rtree(
     conn: &Connection,
@@ -495,79 +473,15 @@ pub(crate) fn rebuild_rtree(
     geom_column: &str,
     id_column: &str,
 ) -> Result<()> {
+    // Create the R-tree anew, so that it has the columns of the GeoPackage spec
+    // and nothing of the old one, which may be damaged, matters.
+    conn.execute_batch(&gpkg_rtree_drop_sql(table, geom_column))?;
+    conn.execute_batch(&gpkg_rtree_create_sql(table, geom_column))?;
+
     let rtree = rtree_name(table, geom_column);
-    match packable_node_size(conn, &rtree)? {
-        Some(node_size) => {
-            let entries = read_entries(conn, table, geom_column, id_column)?;
-            write_packed_rtree(conn, &rtree, node_size, entries)
-        }
-        // Not an R-tree that this module can build. Let SQLite do it.
-        None => {
-            conn.execute_batch(&gpkg_rtree_clear_sql(table, geom_column))?;
-            conn.execute_batch(&gpkg_rtree_load_sql(table, geom_column, id_column))?;
-            Ok(())
-        }
-    }
-}
-
-/// A write transaction that is rolled back unless it is committed.
-///
-/// On a connection that is not in a transaction, this is a transaction of its
-/// own. Within a transaction (e.g. another `WriteTransaction`), it is a
-/// savepoint, which is committed for good only when that transaction is.
-pub(crate) struct WriteTransaction<'a> {
-    conn: &'a Connection,
-    /// Whether this is a savepoint within a transaction.
-    is_nested: bool,
-    is_open: bool,
-}
-
-impl<'a> WriteTransaction<'a> {
-    pub(crate) fn new(conn: &'a Connection) -> Result<Self> {
-        let is_nested = !conn.is_autocommit();
-        // IMMEDIATE takes the write lock right away, waiting for it as long as
-        // the busy timeout allows. A transaction that reads first and takes
-        // the lock at its first write fails there with SQLITE_BUSY, without
-        // waiting, if another connection has written in the meantime.
-        conn.execute_batch(if is_nested {
-            SQL_SAVEPOINT
-        } else {
-            SQL_BEGIN_IMMEDIATE
-        })?;
-        Ok(Self {
-            conn,
-            is_nested,
-            is_open: true,
-        })
-    }
-
-    pub(crate) fn commit(mut self) -> Result<()> {
-        // If this fails, it is rolled back when `self` is dropped. A COMMIT
-        // fails with SQLITE_BUSY while another connection is reading, for
-        // example, and leaves the transaction open.
-        self.conn.execute_batch(if self.is_nested {
-            SQL_RELEASE_SAVEPOINT
-        } else {
-            SQL_COMMIT
-        })?;
-        self.is_open = false;
-        Ok(())
-    }
-}
-
-impl Drop for WriteTransaction<'_> {
-    fn drop(&mut self) {
-        if self.is_open {
-            // A transaction must end with ROLLBACK: unlike releasing a
-            // savepoint that starts a transaction, which is a commit, it
-            // does not fail when the commit did.
-            let _ = self.conn.execute_batch(if self.is_nested {
-                SQL_ROLLBACK_TO_SAVEPOINT
-            } else {
-                SQL_ROLLBACK
-            });
-        }
-    }
+    let node_size = rtree_node_size(conn, &rtree)?;
+    let entries = read_entries(conn, table, geom_column, id_column)?;
+    write_packed_rtree(conn, &rtree, node_size, entries)
 }
 
 /// Whether the feature table has triggers of the R-tree of the geometry
@@ -580,65 +494,27 @@ pub(crate) fn has_rtree(conn: &Connection, table: &str, geom_column: &str) -> Re
     )?)
 }
 
-/// A feature table whose R-tree is not maintained for the time being.
-///
-/// [`begin()`][Self::begin] drops the triggers that update the R-tree on every
-/// change of the table, and [`finish()`][Self::finish] rebuilds the R-tree at
-/// once and puts the triggers back as they were. Everything in between,
-/// including the changes of the table, is in one transaction, which is rolled
-/// back if this is dropped without `finish()`.
-///
-/// On a table without an R-tree, this is only the transaction.
-pub(crate) struct DeferredRtree<'a> {
-    transaction: WriteTransaction<'a>,
-    table: &'a str,
-    geom_column: &'a str,
-    id_column: &'a str,
-    /// The CREATE statements of the dropped triggers.
-    trigger_sqls: Vec<String>,
-}
+/// Drop the triggers that update the R-tree on every change of the feature
+/// table, and return their CREATE statements for putting them back as they
+/// were. There are none if the table has no R-tree.
+pub(crate) fn drop_rtree_triggers(
+    conn: &Connection,
+    table: &str,
+    geom_column: &str,
+) -> Result<Vec<String>> {
+    let triggers = conn
+        .prepare(SQL_SELECT_RTREE_TRIGGERS)?
+        .query_map([table, &rtree_name(table, geom_column)], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
 
-impl<'a> DeferredRtree<'a> {
-    pub(crate) fn begin(
-        conn: &'a Connection,
-        table: &'a str,
-        geom_column: &'a str,
-        id_column: &'a str,
-    ) -> Result<Self> {
-        let transaction = WriteTransaction::new(conn)?;
-
-        let triggers = conn
-            .prepare(SQL_SELECT_RTREE_TRIGGERS)?
-            .query_map([table, &rtree_name(table, geom_column)], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        let mut trigger_sqls = Vec::with_capacity(triggers.len());
-        for (name, sql) in triggers {
-            conn.execute_batch(&sql_drop_trigger(&name))?;
-            trigger_sqls.push(sql);
-        }
-
-        Ok(Self {
-            transaction,
-            table,
-            geom_column,
-            id_column,
-            trigger_sqls,
-        })
+    let mut create_sqls = Vec::with_capacity(triggers.len());
+    for (name, sql) in triggers {
+        conn.execute_batch(&sql_drop_trigger(&name))?;
+        create_sqls.push(sql);
     }
-
-    pub(crate) fn finish(self) -> Result<()> {
-        let conn = self.transaction.conn;
-        if !self.trigger_sqls.is_empty() {
-            rebuild_rtree(conn, self.table, self.geom_column, self.id_column)?;
-            for sql in &self.trigger_sqls {
-                conn.execute_batch(sql)?;
-            }
-        }
-        self.transaction.commit()
-    }
+    Ok(create_sqls)
 }
 
 #[cfg(test)]
@@ -715,7 +591,7 @@ mod tests {
 
     /// Fill the R-tree in the way of this module.
     fn pack_rows(conn: &Connection, name: &str, rows: &[Row]) {
-        let node_size = packable_node_size(conn, name).unwrap().unwrap();
+        let node_size = rtree_node_size(conn, name).unwrap();
         let entries = rows
             .iter()
             .map(|&(id, minx, maxx, miny, maxy)| Cell::new(id, minx, maxx, miny, maxy))
@@ -920,8 +796,8 @@ mod tests {
                 .unwrap();
             create_rtree(&conn, "packed");
             assert_eq!(
-                packable_node_size(&conn, "packed").unwrap(),
-                Some(expected_node_size),
+                rtree_node_size(&conn, "packed").unwrap(),
+                expected_node_size,
                 "page size {page_size}"
             );
 
@@ -965,59 +841,6 @@ mod tests {
             select_rows(&conn, "packed"),
             select_rows(&conn, "by_sqlite")
         );
-    }
-
-    #[test]
-    fn only_the_rtree_of_the_spec_is_packable() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE VIRTUAL TABLE spec USING rtree(id, minx, maxx, miny, maxy);
-             CREATE VIRTUAL TABLE integer USING rtree_i32(id, minx, maxx, miny, maxy);
-             CREATE VIRTUAL TABLE auxiliary USING rtree(id, minx, maxx, miny, maxy, +name);
-             CREATE VIRTUAL TABLE three_d USING rtree(id, minx, maxx, miny, maxy, minz, maxz);
-             CREATE TABLE not_rtree (id, minx REAL, maxx REAL, miny REAL, maxy REAL);",
-        )
-        .unwrap();
-
-        assert_eq!(packable_node_size(&conn, "spec").unwrap(), Some(1228));
-        for name in ["integer", "auxiliary", "three_d", "missing"] {
-            assert_eq!(packable_node_size(&conn, name).unwrap(), None, "{name}");
-        }
-        // It has the columns of an R-tree, but no shadow tables.
-        assert!(packable_node_size(&conn, "not_rtree").is_err());
-    }
-
-    #[test]
-    fn rebuild_rtree_falls_back_to_sql_for_other_rtrees() -> Result<()> {
-        use crate::gpkg::wkb_to_gpkg_geometry;
-        use geo_types::Point;
-
-        let conn = Connection::open_in_memory()?;
-        crate::register_spatial_functions(&conn)?;
-        // An R-tree of integers is not the one of the GeoPackage spec.
-        conn.execute_batch(
-            "CREATE TABLE t (fid INTEGER PRIMARY KEY, geom BLOB);
-             CREATE VIRTUAL TABLE rtree_t_geom USING rtree_i32(id, minx, maxx, miny, maxy);
-             INSERT INTO rtree_t_geom VALUES (99, 0, 0, 0, 0);",
-        )?;
-        assert_eq!(packable_node_size(&conn, "rtree_t_geom")?, None);
-
-        for (fid, x, y) in [(1, 10.0, 20.0), (2, -30.0, 40.0)] {
-            let mut wkb = Vec::new();
-            wkb::writer::write_geometry(&mut wkb, &Point::new(x, y), &Default::default())?;
-            let blob = wkb_to_gpkg_geometry(wkb::reader::Wkb::try_new(&wkb)?, 4326)?;
-            conn.execute("INSERT INTO t VALUES (?1, ?2)", (fid, blob))?;
-        }
-        conn.execute("INSERT INTO t VALUES (3, NULL)", [])?;
-
-        rebuild_rtree(&conn, "t", "geom", "fid")?;
-
-        assert_eq!(rtreecheck(&conn, "rtree_t_geom"), "ok");
-        assert_eq!(
-            select_rows(&conn, "rtree_t_geom"),
-            [(1, 10.0, 10.0, 20.0, 20.0), (2, -30.0, -30.0, 40.0, 40.0)]
-        );
-        Ok(())
     }
 
     #[test]
@@ -1117,153 +940,5 @@ mod tests {
         }
         // Only the node of the outlier.
         assert_eq!(large_nodes, 1, "of {} nodes", node_sizes.len());
-    }
-
-    #[test]
-    fn write_transaction_rolls_back_unless_committed() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE t (x)").unwrap();
-        let count = || -> i64 {
-            conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
-                .unwrap()
-        };
-
-        {
-            let _transaction = WriteTransaction::new(&conn).unwrap();
-            conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
-        }
-        assert_eq!(count(), 0);
-        assert!(conn.is_autocommit());
-
-        let transaction = WriteTransaction::new(&conn).unwrap();
-        assert!(!conn.is_autocommit());
-        conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
-        transaction.commit().unwrap();
-        assert_eq!(count(), 1);
-        assert!(conn.is_autocommit());
-
-        // Nested: the inner one is rolled back, the outer one is kept.
-        let outer = WriteTransaction::new(&conn).unwrap();
-        conn.execute_batch("INSERT INTO t VALUES (2)").unwrap();
-        {
-            let _inner = WriteTransaction::new(&conn).unwrap();
-            conn.execute_batch("INSERT INTO t VALUES (3)").unwrap();
-        }
-        assert_eq!(count(), 2);
-        let inner = WriteTransaction::new(&conn).unwrap();
-        conn.execute_batch("INSERT INTO t VALUES (4)").unwrap();
-        inner.commit().unwrap();
-        // The inner one is not committed for good before the outer one is.
-        assert!(!conn.is_autocommit());
-        outer.commit().unwrap();
-        assert_eq!(count(), 3);
-        assert!(conn.is_autocommit());
-
-        // Nested, with the outer one rolled back: nothing is kept.
-        {
-            let _outer = WriteTransaction::new(&conn).unwrap();
-            let inner = WriteTransaction::new(&conn).unwrap();
-            conn.execute_batch("INSERT INTO t VALUES (5)").unwrap();
-            inner.commit().unwrap();
-        }
-        assert_eq!(count(), 3);
-        assert!(conn.is_autocommit());
-    }
-
-    /// A path of a database file that does not exist yet.
-    fn temporary_database_path(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos();
-        std::env::temp_dir().join(format!("rusqlite_gpkg_{name}_{nanos}.sqlite"))
-    }
-
-    #[test]
-    fn write_transaction_ends_even_if_the_commit_fails() {
-        let path = temporary_database_path("commit_fails");
-        let writer = Connection::open(&path).unwrap();
-        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
-        writer
-            .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (0)")
-            .unwrap();
-        let count = |conn: &Connection| -> i64 {
-            conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
-                .unwrap()
-        };
-
-        // A reader in the middle of a read. With a rollback journal (the
-        // default), nothing can be committed until it is done.
-        let reader = Connection::open(&path).unwrap();
-        reader.execute_batch("BEGIN").unwrap();
-        assert_eq!(count(&reader), 1);
-
-        let transaction = WriteTransaction::new(&writer).unwrap();
-        writer.execute_batch("INSERT INTO t VALUES (1)").unwrap();
-        let result = transaction.commit();
-        assert!(
-            matches!(
-                &result,
-                Err(crate::GpkgError::Sql(rusqlite::Error::SqliteFailure(error, _)))
-                    if error.code == rusqlite::ErrorCode::DatabaseBusy
-            ),
-            "{result:?}"
-        );
-        // The transaction is over, and its change is undone.
-        assert!(writer.is_autocommit());
-        assert_eq!(count(&writer), 1);
-
-        // Once the reader is done, the connection writes and commits as usual.
-        reader.execute_batch("COMMIT").unwrap();
-        let transaction = WriteTransaction::new(&writer).unwrap();
-        writer.execute_batch("INSERT INTO t VALUES (2)").unwrap();
-        transaction.commit().unwrap();
-        assert!(writer.is_autocommit());
-        assert_eq!(count(&reader), 2);
-
-        drop((writer, reader));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn write_transaction_takes_the_write_lock_at_once() {
-        let path = temporary_database_path("write_lock");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x)")
-            .unwrap();
-        let other = Connection::open(&path).unwrap();
-        other.busy_timeout(std::time::Duration::ZERO).unwrap();
-
-        let transaction = WriteTransaction::new(&conn).unwrap();
-        // The transaction reads first, as a rebuild of an R-tree does. If
-        // another connection could write now, the write below would fail
-        // because the transaction would have read an outdated database.
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 0);
-        let result = other.execute_batch("INSERT INTO t VALUES (1)");
-        assert!(
-            matches!(
-                &result,
-                Err(rusqlite::Error::SqliteFailure(error, _))
-                    if error.code == rusqlite::ErrorCode::DatabaseBusy
-            ),
-            "{result:?}"
-        );
-        conn.execute_batch("INSERT INTO t VALUES (2)").unwrap();
-        transaction.commit().unwrap();
-
-        // The other connection can write again.
-        other.execute_batch("INSERT INTO t VALUES (3)").unwrap();
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 2);
-
-        drop((conn, other));
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
     }
 }

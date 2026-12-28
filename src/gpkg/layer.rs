@@ -1,7 +1,7 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_features, sql_update_row};
-use crate::rtree::{DeferredRtree, WriteTransaction, has_rtree, rebuild_rtree};
+use crate::rtree::{drop_rtree_triggers, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use rusqlite::types::Type;
@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Wkb;
 
+use super::transaction::{GpkgConnection, Transaction};
 use super::{GpkgFeature, wkb_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
@@ -16,7 +17,7 @@ use crate::GpkgFeatureBatchIterator;
 #[derive(Debug)]
 /// A GeoPackage layer with geometry metadata and column specs.
 pub struct GpkgLayer {
-    pub(super) conn: Rc<rusqlite::Connection>,
+    pub(super) conn: Rc<GpkgConnection>,
     pub(super) is_read_only: bool,
     pub layer_name: String,
     pub geometry_column: String,
@@ -208,26 +209,21 @@ impl GpkgLayer {
     /// faster for many features, and makes an index that is more compact and
     /// faster to query. After that, changes update the index as usual.
     ///
-    /// Everything `f` does to the GeoPackage and the rebuild of the index are in
-    /// one transaction: if `f` returns an error (or panics), or if the rebuild
-    /// fails, all of it is rolled back and the layer is left as it was. This
-    /// alone makes writes to a file much faster than separate calls of
-    /// [`insert()`][Self::insert], each of which is a transaction of its own.
+    /// All of this is in one transaction, as with
+    /// [`Gpkg::transaction()`][crate::Gpkg::transaction]: if `f` returns an
+    /// error (or panics), or if the rebuild fails, everything is rolled back.
     ///
     /// Notes:
     ///
     /// - While `f` runs, the index does not reflect the changes that `f` has
-    ///   made.
+    ///   made, and the triggers that maintain it are absent. So, call
+    ///   [`Gpkg::to_bytes()`][crate::Gpkg::to_bytes] after `bulk_write()`, not
+    ///   in `f`.
     /// - The rebuild reads every geometry of the layer, not only the ones `f`
     ///   wrote, and holds about 40 bytes of memory per feature. For a few
     ///   changes to a large layer, the usual methods are faster.
     /// - On a layer without a spatial index (e.g. one created by another
     ///   tool without it), this is only the transaction.
-    /// - Methods that start a transaction of their own, such as
-    ///   [`Gpkg::delete_layer()`][crate::Gpkg::delete_layer], fail within `f`.
-    /// - The transaction takes the write lock of the database before `f` runs
-    ///   and holds it until `bulk_write()` returns. Other connections can read
-    ///   in the meantime, but not write.
     ///
     /// Example:
     /// ```no_run
@@ -250,14 +246,27 @@ impl GpkgLayer {
         F: FnOnce() -> Result<T>,
     {
         self.ensure_writable()?;
-        let deferred = DeferredRtree::begin(
-            &self.conn,
-            &self.layer_name,
-            &self.geometry_column,
-            &self.primary_key_column,
-        )?;
+        // Rolled back on drop unless committed.
+        let tx = Transaction::begin(&self.conn)?;
+        let trigger_sqls = drop_rtree_triggers(&tx, &self.layer_name, &self.geometry_column)?;
+
         let value = f()?;
-        deferred.finish()?;
+
+        // If SQLite has rolled back the transaction by itself, the triggers are
+        // already back, and the rebuild would be committed step by step.
+        self.ensure_writable()?;
+        if !trigger_sqls.is_empty() {
+            rebuild_rtree(
+                &tx,
+                &self.layer_name,
+                &self.geometry_column,
+                &self.primary_key_column,
+            )?;
+            for sql in &trigger_sqls {
+                tx.execute_batch(sql)?;
+            }
+        }
+        tx.commit()?;
         Ok(value)
     }
 
@@ -284,26 +293,23 @@ impl GpkgLayer {
     /// ```
     pub fn rebuild_spatial_index(&self) -> Result<()> {
         self.ensure_writable()?;
-        if !has_rtree(&self.conn, &self.layer_name, &self.geometry_column)? {
+        let tx = Transaction::begin(&self.conn)?;
+        if !has_rtree(&tx, &self.layer_name, &self.geometry_column)? {
             return Err(GpkgError::MissingSpatialIndex {
                 layer_name: self.layer_name.clone(),
             });
         }
-        let transaction = WriteTransaction::new(&self.conn)?;
         rebuild_rtree(
-            &self.conn,
+            &tx,
             &self.layer_name,
             &self.geometry_column,
             &self.primary_key_column,
         )?;
-        transaction.commit()
+        tx.commit()
     }
 
     fn ensure_writable(&self) -> Result<()> {
-        if self.is_read_only {
-            return Err(GpkgError::ReadOnly);
-        }
-        Ok(())
+        self.conn.ensure_writable(self.is_read_only)
     }
 
     pub(crate) fn build_insert_sql(
@@ -433,7 +439,7 @@ pub(crate) fn row_to_feature(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::GpkgError;
     use crate::Result;
     use crate::Value;
@@ -1078,6 +1084,24 @@ mod tests {
         Ok(())
     }
 
+    /// Create a layer of XY points with an integer property `value`.
+    pub(in crate::gpkg) fn create_points(
+        gpkg: &Gpkg,
+        layer_name: &str,
+    ) -> Result<crate::GpkgLayer> {
+        gpkg.create_layer(
+            layer_name,
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[ColumnSpec {
+                name: "value".to_string(),
+                column_type: ColumnType::Integer,
+            }],
+        )
+    }
+
     // Helpers for the tests of the spatial index.
 
     type RtreeRow = (i64, f64, f64, f64, f64);
@@ -1340,6 +1364,57 @@ mod tests {
     }
 
     #[test]
+    fn bulk_write_writes_nothing_after_sqlite_rolled_back() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+        layer.insert(Point::new(0.0, 0.0), params![0])?;
+        // Make SQLite roll back the whole transaction, as on a full disk.
+        layer.conn.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON points WHEN NEW.value = 13
+             BEGIN SELECT RAISE(ROLLBACK, 'unlucky'); END",
+        )?;
+        let triggers_before = triggers(&layer)?;
+
+        // The closure ignores the errors and returns Ok.
+        let result = layer.bulk_write(|| {
+            for i in [1, 13, 2] {
+                let _ = layer.insert(Point::new(i as f64, 0.0), params![i]);
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(GpkgError::TransactionRolledBack)));
+
+        assert_eq!(feature_ids(&layer)?, [1]);
+        assert_eq!(rtree_rows(&layer)?.len(), 1);
+        assert_eq!(triggers(&layer)?, triggers_before);
+
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_works_in_transaction() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        create_layer_of_any_geometry(&gpkg, "other")?;
+
+        gpkg.transaction(|| {
+            insert_samples(&layer, 0..50)?;
+            layer.bulk_write(|| {
+                insert_samples(&layer, 50..100)?;
+                // This has a transaction of its own.
+                gpkg.delete_layer("other")
+            })?;
+            insert_samples(&layer, 100..150)
+        })?;
+
+        assert_eq!(gpkg.list_layers()?, ["layer"]);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(rtree_rows(&layer)?.len(), 150 - 4);
+
+        Ok(())
+    }
+
+    #[test]
     fn bulk_write_rolls_back_if_the_index_cannot_be_rebuilt() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         let layer = create_layer_of_any_geometry(&gpkg, "points")?;
@@ -1496,6 +1571,20 @@ mod tests {
         // An index that lost its content gets it back.
         layer.conn.execute("DELETE FROM rtree_points_geom", [])?;
         assert!(rtree_rows(&layer)?.is_empty());
+        layer.rebuild_spatial_index()?;
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(rtree_rows(&layer)?, rows);
+
+        // So does a damaged one, whose rows cannot even be deleted.
+        layer
+            .conn
+            .execute("DELETE FROM rtree_points_geom_node WHERE nodeno = 2", [])?;
+        assert!(
+            layer
+                .conn
+                .execute("DELETE FROM rtree_points_geom", [])
+                .is_err()
+        );
         layer.rebuild_spatial_index()?;
         assert_eq!(rtreecheck(&layer)?, "ok");
         assert_eq!(rtree_rows(&layer)?, rows);

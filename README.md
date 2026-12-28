@@ -160,6 +160,21 @@ for batch in layer.features_batch(100)? {
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+By default, every insert or update is committed on its own, which is slow on a
+file. To write many rows, use `Gpkg::transaction()`. The changes are committed
+if the closure returns `Ok`, and rolled back otherwise:
+
+```rs
+use rusqlite_gpkg::GpkgError;
+
+gpkg.transaction(|| {
+    for i in 0..10_000_i64 {
+        layer.insert(Point::new(i as f64, 0.0), params!["alpha", i])?;
+    }
+    Ok::<_, GpkgError>(())
+})?;
+```
+
 You might notice the `params!` macro in the example above. It is useful when
 you want to pass a fixed list of values.
 
@@ -188,12 +203,10 @@ let values: Vec<Value> = raw.iter().map(|v| convert_to_value(v)).collect();
 layer.insert(Point::new(1.0, 2.0), values.iter())?;
 ```
 
-To write many features, wrap the writes in `GpkgLayer::bulk_write`. Normally,
-every `insert` is a transaction of its own and updates the R-tree spatial index
-of the layer. Within `bulk_write`, all the writes are one transaction, and the
-spatial index is rebuilt once at the end, which is several times faster and
-makes a more compact index. If the closure returns an error, everything it
-wrote is rolled back.
+To write many features to one layer, `GpkgLayer::bulk_write` is faster than
+`Gpkg::transaction`. It is a transaction, too, but instead of updating the
+R-tree spatial index of the layer on every `insert`, it rebuilds the index once
+at the end, which is several times faster and makes a more compact index.
 
 ```rs
 layer.bulk_write(|| {

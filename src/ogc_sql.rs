@@ -123,24 +123,6 @@ WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
 ORDER BY name
 ";
 
-// The number of columns of the R-tree table ?1, and how many of them are
-// REAL. The R-tree of the GeoPackage spec, `rtree(id, minx, maxx, miny, maxy)`,
-// has 5 and 4: `rtree_i32` has no REAL column, and more dimensions or auxiliary
-// columns add columns.
-pub(crate) const SQL_RTREE_COLUMN_COUNTS: &str =
-    "SELECT count(*), coalesce(sum(type = 'REAL'), 0) FROM pragma_table_info(?1)";
-
-// The transaction of a bulk write (see `WriteTransaction`): a transaction that
-// takes the write lock at once, or a savepoint if it is within a transaction.
-pub(crate) const SQL_BEGIN_IMMEDIATE: &str = "BEGIN IMMEDIATE";
-pub(crate) const SQL_COMMIT: &str = "COMMIT";
-pub(crate) const SQL_ROLLBACK: &str = "ROLLBACK";
-pub(crate) const SQL_SAVEPOINT: &str = "SAVEPOINT rusqlite_gpkg";
-pub(crate) const SQL_RELEASE_SAVEPOINT: &str = "RELEASE rusqlite_gpkg";
-// ROLLBACK TO undoes the changes but keeps the savepoint open.
-pub(crate) const SQL_ROLLBACK_TO_SAVEPOINT: &str =
-    "ROLLBACK TO rusqlite_gpkg; RELEASE rusqlite_gpkg";
-
 pub(crate) const SQL_DELETE_GPKG_CONTENTS: &str = "DELETE FROM gpkg_contents WHERE table_name = ?1";
 
 pub(crate) const SQL_DELETE_GPKG_GEOMETRY_COLUMNS: &str =
@@ -597,10 +579,6 @@ END;",
         c = quote_identifier(geom_column),
         i = quote_identifier(id_column),
     )
-}
-
-pub(crate) fn gpkg_rtree_clear_sql(table: &str, geom_column: &str) -> String {
-    format!("DELETE FROM {};", rtree_identifier(table, geom_column, ""))
 }
 
 pub(crate) fn sql_drop_trigger(trigger_name: &str) -> String {
