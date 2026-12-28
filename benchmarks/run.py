@@ -21,17 +21,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET_DIR = os.path.join(HERE, "target")
 
 
-
 class Case(NamedTuple):
     runner: str
     case: str
     label: str
     # Shown in the "implementation" column.
     implementation: str
-    # Commits every row on its own, so it gets fewer rows and a single run. The
-    # tables report rows per second, which does not depend on the number of
-    # rows for such a case.
-    slow: bool = False
 
 
 class Group(NamedTuple):
@@ -39,7 +34,11 @@ class Group(NamedTuple):
     # The GDAL case the others are compared with.
     baseline: str
     is_read: bool
+    # Every case of a group must commit at the same points, or the group
+    # compares the number of commits instead of the implementations.
     cases: list
+    # Commits every row on its own, so it gets fewer rows (`--commit-rows`).
+    commits_every_row: bool = False
 
 
 OURS = "rusqlite-gpkg"
@@ -64,8 +63,7 @@ GROUPS = [
         Case("geopackage", "read-arrow", "`Layer::read_arrow()`", GEOPACKAGE),
         Case("geopackage", "read-arrow-1-thread", "`Layer::read_arrow()`, 1 thread", GEOPACKAGE),
     ]),
-    Group("Write, feature by feature", "write-features", False, [
-        Case("rusqlite-gpkg", "write-insert", "`GpkgLayer::insert()`", OURS, slow=True),
+    Group("Write in one transaction, feature by feature", "write-features", False, [
         Case("rusqlite-gpkg", "write-insert-bulk", "`GpkgLayer::insert()` in `bulk_write()`", OURS),
         Case("gdal", "write-features", "`OGR_L_CreateFeature()`", GDAL),
         Case("gdal", "write-features-no-spatial-index", "`OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO`", GDAL),
@@ -74,11 +72,21 @@ GROUPS = [
         Case("rusqlite-gpkg", "write-raw-rusqlite-no-spatial-index",
              "plain `rusqlite`, one transaction, no R-tree (floor)", FLOOR),
     ]),
-    Group("Write, from Arrow record batches", "write-arrow", False, [
-        Case("rusqlite-gpkg", "write-arrow", "`ArrowGpkgWriter`", OURS),
+    Group("Write in one transaction, from Arrow record batches", "write-arrow", False, [
         Case("rusqlite-gpkg", "write-arrow-bulk", "`ArrowGpkgWriter` in `bulk_write()`", OURS),
         Case("gdal", "write-arrow", "`OGR_L_WriteArrowBatch()`", GDAL),
         Case("geopackage", "write-arrow", "`Layer::write_arrow()`", GEOPACKAGE),
+    ]),
+    Group("Write with a commit per feature", "write-features-commit-each", False, [
+        Case("rusqlite-gpkg", "write-insert", "`GpkgLayer::insert()`", OURS),
+        Case("gdal", "write-features-commit-each", "`OGR_L_CreateFeature()`", GDAL),
+        Case("geopackage", "write-all-commit-each", "`Layer::write_all_with()`, `batch_size = 1`", GEOPACKAGE),
+    ], commits_every_row=True),
+    Group("Write with a commit per Arrow record batch", "write-arrow-commit-each", False, [
+        Case("rusqlite-gpkg", "write-arrow", "`ArrowGpkgWriter`", OURS),
+        Case("gdal", "write-arrow-commit-each", "`OGR_L_WriteArrowBatch()`", GDAL),
+        Case("geopackage", "write-arrow-commit-each",
+             "`Layer::write_arrow_with()`, `batch_size = 65536`", GEOPACKAGE),
     ]),
 ]
 
@@ -138,11 +146,8 @@ def table(group, results):
         if baseline is not None:
             relative = rate / baseline["rate"]
             relative = f"{relative:.2f}x" if relative >= 0.1 else f"{relative:.3f}x"
-        seconds = f"{result['median']:.3f}"
-        if case.slow:
-            seconds += f" ({result['rows']:,} rows, 1 run)"
         lines.append(
-            f"| {case.implementation} | {case.label} | {seconds} | {rate:,.0f} | {relative} "
+            f"| {case.implementation} | {case.label} | {result['median']:.3f} | {rate:,.0f} | {relative} "
             f"| {result['peak_rss_kb'] / 1024:,.0f} MB |"
         )
     return "\n".join(lines)
@@ -152,7 +157,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--points", type=int, default=1_000_000)
     parser.add_argument("--polygons", type=int, default=500_000)
-    parser.add_argument("--slow-rows", type=int, default=5_000,
+    parser.add_argument("--commit-rows", type=int, default=5_000,
                         help="rows for the cases that commit every row")
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--only", default="rusqlite-gpkg,gdal,geopackage",
@@ -187,17 +192,16 @@ def main():
             size = os.path.getsize(source)
 
             for group in GROUPS:
+                n = min(rows, args.commit_rows) if group.commits_every_row else rows
                 for case in group.cases:
                     if case.runner not in runners:
                         continue
-                    n = min(rows, args.slow_rows) if case.slow else rows
-                    iterations = 1 if case.slow else args.iterations
                     print(f"{dataset}: {case.runner} {case.case}", file=sys.stderr)
                     result = run(case.runner, case.case, dataset, n,
-                                 source if group.is_read else scratch, iterations)
+                                 source if group.is_read else scratch, args.iterations)
                     # The first read warms the page cache; writes have no such thing.
                     seconds = result["seconds"]
-                    if group.is_read and iterations > 1:
+                    if group.is_read and args.iterations > 1:
                         seconds = seconds[1:]
                     result["median"] = statistics.median(seconds)
                     result["rate"] = n / result["median"]
@@ -208,7 +212,8 @@ def main():
                 ran = [results[(c.runner, c.case)] for c in group.cases if (c.runner, c.case) in results]
                 if group.is_read and ran:
                     check_same(f"{dataset}, {group.title}", ran)
-                out.append(f"**{group.title}**\n")
+                note = f" ({min(rows, args.commit_rows):,} rows)" if group.commits_every_row else ""
+                out.append(f"**{group.title}**{note}\n")
                 out.append(table(group, results) + "\n")
 
     cpu = platform.processor() or platform.machine()
