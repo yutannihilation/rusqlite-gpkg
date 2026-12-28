@@ -85,7 +85,10 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let conn = rusqlite_open_path(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // Without NO_MUTEX, SQLite takes a mutex on every step and column access.
+        // It is not needed, as `rusqlite::Connection` is not `Sync`.
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = rusqlite_open_path(path, flags)?;
         Self::new_from_conn(Rc::new(conn), true)
     }
 
@@ -1393,6 +1396,21 @@ mod tests {
             gpkg.create_tile_pyramid("tiles", &tile_matrix_set),
             Err(GpkgError::MissingSpatialRefSysId { srs_id: -2 })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn connections_do_not_use_mutexes() -> crate::Result<()> {
+        // SQLite returns no mutex for a connection that is not in serialized mode.
+        let has_mutex = |gpkg: &Gpkg| {
+            let mutex = unsafe { rusqlite::ffi::sqlite3_db_mutex(gpkg.conn.handle()) };
+            !mutex.is_null()
+        };
+
+        let file = TempFile::new("no_mutex");
+        assert!(!has_mutex(&Gpkg::open(&file.0)?));
+        assert!(!has_mutex(&Gpkg::open_read_only(&file.0)?));
+        assert!(!has_mutex(&Gpkg::open_in_memory()?));
         Ok(())
     }
 
