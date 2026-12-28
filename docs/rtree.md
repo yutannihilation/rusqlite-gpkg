@@ -189,8 +189,10 @@ descents.
    drop the triggers.
 3. Run the closure. Its inserts, updates and deletes change the feature table
    only. The index is stale meanwhile.
-4. Drop the R-tree and create it anew. The old one is never read, so it does
-   not matter if it is damaged.
+4. Drop the R-tree and create it anew. Its entries are not read, so damage below
+   the root node does not matter. If the root node itself is missing or
+   truncated, SQLite cannot open the table to drop it, and the rebuild fails
+   with that error.
 5. Read the id and the geometry of every row of the layer, and compute each
    bounding box, rounded to `f32` exactly as SQLite rounds. A row whose
    geometry is NULL or empty gets no entry, as with the triggers.
@@ -199,6 +201,14 @@ descents.
 8. Create the triggers again from the statements read in step 2.
 9. Commit. If anything fails on the way, everything is rolled back: the
    features, the index and the triggers are as they were.
+
+There is one exception to the last step: a closure that ignores a database
+error. On some errors, such as a full disk, SQLite rolls back the whole
+transaction by itself. If the closure goes on after that, its later writes are
+outside the transaction and are committed one by one. `bulk_write()` then
+returns `GpkgError::TransactionRolledBack` even if the closure returns `Ok`, but
+those later writes stay. So return database errors from the closure instead of
+ignoring them.
 
 `rebuild_spatial_index()` is the steps 1, 4, 5, 6, 7 and 9.
 
@@ -315,7 +325,8 @@ crate never leaves such a statement open.
 
 **It is all one transaction.** The shadow tables are consistent only once all
 three are written, so a reader on another connection sees the old index or the
-new one, and a failure leaves the old one.
+new one, and a failure leaves the old one. This relies on the closure returning
+database errors, as explained in section 4.
 
 Three limits remain:
 
