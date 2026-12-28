@@ -41,7 +41,7 @@
 - **Breaking:** `GpkgError` is now `#[non_exhaustive]`, so that adding a variant is no longer a breaking change. A `match` on it needs a wildcard arm (#114).
 - **Breaking:** `GpkgError::GeoArrow` now wraps `geoarrow_schema::error::GeoArrowError` instead of the message as a `String`, and returns it from `source()`. It is no longer used for errors that don't come from GeoArrow, which have new variants (#114):
   - `UnsupportedArrowType`: a column passed to an Arrow writer is of a data type that is not supported.
-  - `UnsupportedGeometryEncoding`: the geometry column passed to `ArrowGpkgWriter` is not WKB stored as `Binary` or `LargeBinary`.
+  - `UnsupportedGeometryEncoding`: the geometry column passed to `ArrowGpkgWriter` is not `geoarrow.wkb` stored as `Binary` or `LargeBinary`.
   - `UnsupportedCrs`: the `srs_id` cannot be determined from the CRS of the geometry column.
   - A schema without a geometry column is reported as the existing `MissingGeometryColumn`, and extension metadata that cannot be parsed as `Arrow`.
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
@@ -84,6 +84,7 @@
 - `ArrowGpkgWriter` and `ArrowGpkgAttributeWriter` now return `GpkgError::ValueOutOfRange` for a `UInt64` value above `i64::MAX`. Previously, it was silently stored as a negative number (#98).
 - `ArrowGpkgWriter` now writes a null geometry as NULL. Previously, it returned `GpkgError::NullGeometryValue`, so a layer read with `ArrowGpkgReader` could not always be written back (#93).
 - `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now return the new `GpkgError::ArrowSchemaMismatch` when the columns of a batch differ from those of the first batch in number, name, order, or type, or when the CRS of the geometry column differs. Arrow types that are stored in the same way, such as `Utf8` and `LargeUtf8`, can still be mixed. Previously, a batch with fewer columns caused a panic, a batch with the columns in another order was written into the wrong columns, and geometries with another CRS were stored with the `srs_id` of the first batch (#90).
+- `ArrowGpkgWriter` now takes only a WKB column (the extension type `geoarrow.wkb`) as the geometry column. Previously, it took the first column with any extension type, so a batch with, for example, an `arrow.json` column before the geometry column could not be written. The encodings that are not supported (the native GeoArrow types, `geoarrow.wkt`, and WKB in a `BinaryView`) are now reported from the schema, before the layer is created; previously, a batch without rows created an empty layer (#92).
 
 ## [v0.0.8] (2026-05-02)
 
