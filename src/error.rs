@@ -163,6 +163,11 @@ pub enum GpkgError {
         expected: &'static str,
         actual: &'static str,
     },
+    /// A batch passed to an Arrow writer does not have the same columns as the first batch.
+    #[cfg(feature = "arrow")]
+    ArrowSchemaMismatch {
+        reason: String,
+    },
     ReadOnly,
     /// SQLite rolled back the whole transaction by itself because of an earlier error (e.g. a
     /// full disk), and the closure of [`GpkgLayer::bulk_write`][crate::GpkgLayer::bulk_write]
@@ -334,6 +339,13 @@ impl fmt::Display for GpkgError {
                 write!(
                     f,
                     "invalid value for Arrow conversion: expected {expected}, got {actual}"
+                )
+            }
+            #[cfg(feature = "arrow")]
+            Self::ArrowSchemaMismatch { reason } => {
+                write!(
+                    f,
+                    "batch does not match the schema of the first batch: {reason}"
                 )
             }
             Self::ReadOnly => write!(f, "operation not allowed on read-only connection"),
