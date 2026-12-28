@@ -26,6 +26,12 @@ fn main() {
         return;
     }
     let args = Args::parse();
+    // By default, GDAL turns `synchronous` off for a file it creates, so its
+    // commits don't wait for the disk. The other implementations keep SQLite's
+    // default, FULL.
+    unsafe {
+        gdal_sys::CPLSetConfigOption(c"OGR_SQLITE_SYNCHRONOUS".as_ptr(), c"FULL".as_ptr());
+    }
     match args.case.as_str() {
         "read-features" => measure_read(&args, || read_features(&args.path, args.kind)),
         "read-arrow" => measure_read(&args, || read_arrow(&args.path)),
@@ -34,13 +40,23 @@ fn main() {
             measure_write(
                 &args,
                 || native_rows(args.kind, args.n),
-                |rows| write_features(&args.path, args.kind, rows, spatial_index),
+                |rows| write_features(&args.path, args.kind, rows, spatial_index, true),
             )
         }
+        "write-features-commit-each" => measure_write(
+            &args,
+            || native_rows(args.kind, args.n),
+            |rows| write_features(&args.path, args.kind, rows, true, false),
+        ),
         "write-arrow" => measure_write(
             &args,
             || record_batches(args.kind, args.n),
-            |batches| write_arrow(&args.path, args.kind, batches),
+            |batches| write_arrow(&args.path, args.kind, batches, true),
+        ),
+        "write-arrow-commit-each" => measure_write(
+            &args,
+            || record_batches(args.kind, args.n),
+            |batches| write_arrow(&args.path, args.kind, batches, false),
         ),
         other => panic!("unknown case '{other}'"),
     }
@@ -264,11 +280,13 @@ fn create_layer(path: &str, kind: Kind, spatial_index: bool) -> (GDALDatasetH, O
     }
 }
 
+/// Without `transaction`, GDAL commits every feature.
 fn write_features(
     path: &str,
     kind: Kind,
     rows: &mut Vec<NativeRow>,
     spatial_index: bool,
+    transaction: bool,
 ) -> Checksum {
     let n = rows.len();
     let (dataset, layer) = create_layer(path, kind, spatial_index);
@@ -283,7 +301,9 @@ fn write_features(
             gdal_sys::OGR_Fld_Destroy(field);
         }
 
-        assert_eq!(gdal_sys::GDALDatasetStartTransaction(dataset, 0), 0);
+        if transaction {
+            assert_eq!(gdal_sys::GDALDatasetStartTransaction(dataset, 0), 0);
+        }
         let defn = gdal_sys::OGR_L_GetLayerDefn(layer);
         // The features take the geometries over.
         for row in rows.drain(..) {
@@ -295,14 +315,17 @@ fn write_features(
             assert_eq!(gdal_sys::OGR_L_CreateFeature(layer, feature), 0);
             gdal_sys::OGR_F_Destroy(feature);
         }
-        assert_eq!(gdal_sys::GDALDatasetCommitTransaction(dataset), 0);
+        if transaction {
+            assert_eq!(gdal_sys::GDALDatasetCommitTransaction(dataset), 0);
+        }
         // Closing the dataset builds the spatial index.
         gdal_sys::GDALClose(dataset);
     }
     written(n)
 }
 
-fn write_arrow(path: &str, kind: Kind, batches: &[RecordBatch]) -> Checksum {
+/// Without `transaction`, GDAL commits every batch.
+fn write_arrow(path: &str, kind: Kind, batches: &[RecordBatch], transaction: bool) -> Checksum {
     let (dataset, layer) = create_layer(path, kind, true);
     let mut n = 0;
     unsafe {
@@ -320,7 +343,9 @@ fn write_arrow(path: &str, kind: Kind, batches: &[RecordBatch]) -> Checksum {
             assert!(ok, "OGR_L_CreateFieldFromArrowSchema failed");
         }
 
-        assert_eq!(gdal_sys::GDALDatasetStartTransaction(dataset, 0), 0);
+        if transaction {
+            assert_eq!(gdal_sys::GDALDatasetStartTransaction(dataset, 0), 0);
+        }
         for batch in batches {
             let array = StructArray::from(batch.clone());
             let (mut ffi_array, ffi_schema) =
@@ -334,7 +359,9 @@ fn write_arrow(path: &str, kind: Kind, batches: &[RecordBatch]) -> Checksum {
             assert!(ok, "OGR_L_WriteArrowBatch failed");
             n += batch.num_rows();
         }
-        assert_eq!(gdal_sys::GDALDatasetCommitTransaction(dataset), 0);
+        if transaction {
+            assert_eq!(gdal_sys::GDALDatasetCommitTransaction(dataset), 0);
+        }
         gdal_sys::GDALClose(dataset);
     }
     written(n)

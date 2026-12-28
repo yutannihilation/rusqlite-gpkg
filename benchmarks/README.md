@@ -51,11 +51,16 @@ closing it.
 - **Read, as Arrow record batches**: read the layer as batches of 65,536 rows,
   with the geometries as WKB; add up the property columns and the size of the
   WKB. The WKB is not decoded.
-- **Write, feature by feature**: create a file and a layer, then write every
-  feature. The features are built in each API's own types (`geo_types`
-  geometries, `OGRGeometry`, WKB for `insert_wkb()`) before the clock starts.
-- **Write, from Arrow record batches**: the same, from record batches of 65,536
-  rows built before the clock starts.
+- **Write in one transaction, feature by feature**: a bulk load. Create a file
+  and a layer, then write every feature in a single transaction. The features
+  are built in each API's own types (`geo_types` geometries, `OGRGeometry`, WKB
+  for `insert_wkb()`) before the clock starts.
+- **Write in one transaction, from Arrow record batches**: the same, from record
+  batches of 65,536 rows built before the clock starts.
+- **Write with a commit per feature**: not a bulk load, but features that arrive
+  one by one and must be on the disk each time. This mostly measures how fast
+  the disk syncs, so it has fewer rows.
+- **Write with a commit per Arrow record batch**: the same, for record batches.
 
 The read cases read a file written by GDAL, as most GeoPackages are. The first
 read only warms the page cache and is not counted.
@@ -69,19 +74,29 @@ data.
   `geopackage/`) are separate packages, not a workspace, so each
   implementation runs on the SQLite it would normally use: 3.55.0 bundled for `rusqlite-gpkg`, 3.54.1 bundled for `geopackage`, and
   the 3.55.0 GDAL was built with.
-- **Defaults.** Every implementation runs with its defaults: journal mode,
-  `synchronous`, spatial index. GDAL and `geopackage` read Arrow on up to four
-  threads by default; `rusqlite-gpkg` is single-threaded.
-- **Transactions.** GDAL writes inside `GDALDatasetStartTransaction()`, and
-  `geopackage` in one transaction (`batch_size = 0`), as their documentation
-  recommends for bulk loads. The counterpart in `rusqlite-gpkg` is
-  `GpkgLayer::bulk_write()`. Without it, `insert()` commits every row, and
-  `ArrowGpkgWriter` every record batch. The case that commits every row is run
-  once and with fewer rows, as noted in the tables; its rate does not depend on
-  the number of rows.
-- **Spatial index.** All three create an R-tree by default. GDAL,
-  `geopackage`, and `bulk_write()` build it in bulk after the rows are in;
-  without `bulk_write()`, `rusqlite-gpkg` updates it by triggers, row by row.
+- **Defaults, except for `synchronous` in GDAL.** Every implementation runs with
+  its default journal mode and spatial index. GDAL and `geopackage` read Arrow
+  on up to four threads by default; `rusqlite-gpkg` is single-threaded.
+  `synchronous` is `FULL` for all, which is SQLite's default. GDAL turns it off
+  for a file it creates, so its commits would not wait for the disk; the runner
+  sets `OGR_SQLITE_SYNCHRONOUS=FULL`. This makes GDAL some 20 times slower with
+  a commit per feature, but only a few percent in one transaction.
+- **Transactions.** When to commit matters far more than the implementation, so
+  every table has only cases that commit at the same points:
+
+  | | one transaction | a commit per feature or batch |
+  |:--|:--|:--|
+  | rusqlite-gpkg | `GpkgLayer::bulk_write()` | default |
+  | GDAL | `GDALDatasetStartTransaction()` | default |
+  | geopackage | `batch_size = 0` | `batch_size = 1` or `65536`, with `BulkIndexOptions::never_bulk()` |
+
+  `geopackage` needs `never_bulk()` because it otherwise writes 10,000 rows or
+  more in one transaction, whatever the `batch_size`.
+- **Spatial index.** All three create an R-tree by default. In one transaction,
+  all three build it in bulk after the rows are in. With a commit per feature or
+  batch, `rusqlite-gpkg` and `geopackage` update it by triggers, row by row, so
+  it is up to date at every commit. GDAL still puts it off until the file is
+  closed, so it does less work in those tables.
 - **`ArrowGpkgWriter` in `bulk_write()`.** The writer creates the layer from
   the first batch, and `bulk_write()` needs the layer, so this case first
   writes an empty batch and then all the batches in `bulk_write()`.
