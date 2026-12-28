@@ -271,7 +271,11 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn get_layer(&self, layer_name: &str) -> Result<GpkgLayer> {
-        let layer_name = self.registered_table_name(layer_name)?;
+        // A layer can be read without gpkg_contents, so a failure here (and in
+        // the guard below) is not an error.
+        let layer_name = self
+            .registered_table_name(layer_name)
+            .unwrap_or_else(|_| layer_name.to_string());
         let layer_name = layer_name.as_str();
 
         // Guard: if this table exists but is not a feature layer, give a clear error.
@@ -1853,6 +1857,71 @@ mod tests {
             .delete_tile_pyramid("IMAGERY")
             .expect_err("a view must not be deleted");
         assert!(matches!(err, GpkgError::NotATable { .. }), "{err:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn exact_name_is_preferred_over_rows_in_other_case() -> Result<(), GpkgError> {
+        let tile_matrix_set =
+            TileMatrixSet::for_raster(4326, [139.0, 35.0, 140.0, 36.0], (512, 512), 256)?;
+        let gpkg = Gpkg::open_in_memory()?;
+        // Stale rows, which come before the ones of the actual tables.
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('POINTS', 'attributes', 'stale1', 4326),
+                    ('OBSERVATIONS', 'features', 'stale2', 4326),
+                    ('IMAGERY', 'features', 'stale3', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('POINTS', 'old', 'POINT', 4326, 0, 0);
+             INSERT INTO gpkg_tile_matrix_set VALUES ('IMAGERY', 4326, 0, 0, 1, 1);
+             INSERT INTO gpkg_tile_matrix VALUES ('IMAGERY', 0, 1, 1, 256, 256, 1, 1);
+             CREATE TABLE points (fid INTEGER PRIMARY KEY, geom POINT);
+             CREATE TABLE observations (fid INTEGER PRIMARY KEY);
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('points', 'features', 'points', 4326),
+                    ('observations', 'attributes', 'observations', NULL);
+             INSERT INTO gpkg_geometry_columns VALUES ('points', 'geom', 'POINT', 4326, 0, 0);",
+        )?;
+        // `create_tile_pyramid()` rejects the name, so rename the rows of another one.
+        gpkg.create_tile_pyramid("tmp", &tile_matrix_set)?;
+        gpkg.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             ALTER TABLE tmp RENAME TO imagery;
+             UPDATE gpkg_contents SET table_name = 'imagery' WHERE table_name = 'tmp';
+             UPDATE gpkg_tile_matrix_set SET table_name = 'imagery' WHERE table_name = 'tmp';
+             UPDATE gpkg_tile_matrix SET table_name = 'imagery' WHERE table_name = 'tmp';",
+        )?;
+
+        let layer = gpkg.get_layer("points")?;
+        assert_eq!(layer.layer_name, "points");
+        assert_eq!(layer.geometry_column, "geom");
+        let table = gpkg.get_attribute_table("observations")?;
+        assert_eq!(table.table_name, "observations");
+        let pyramid = gpkg.get_tile_pyramid("imagery")?;
+        assert_eq!(pyramid.table_name(), "imagery");
+        assert_eq!(pyramid.tile_matrix_set(), &tile_matrix_set);
+        assert_eq!(pyramid.extent()?, Some([139.0, 35.0, 140.0, 36.0]));
+
+        gpkg.delete_layer("points")?;
+        gpkg.delete_attribute_table("observations")?;
+        gpkg.delete_tile_pyramid("imagery")?;
+        Ok(())
+    }
+
+    #[test]
+    fn get_layer_works_without_gpkg_contents() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+        gpkg.conn
+            .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE gpkg_contents;")?;
+
+        assert_eq!(gpkg.get_layer("points")?.layer_name, "points");
         Ok(())
     }
 }

@@ -34,6 +34,11 @@ CREATE TABLE gpkg_extensions (
 // SQLite resolves table names ignoring (ASCII) case, so the rows about a table
 // can spell its name differently from the caller, or from each other. Compare
 // table names with `COLLATE NOCASE`, which folds the same characters.
+//
+// The metadata tables themselves are case-sensitive, so a file can have rows
+// whose names differ only in case (e.g. a stale one). Where rows of a single
+// name are expected, `ORDER BY table_name = ?1 DESC LIMIT 1` prefers the exact
+// spelling.
 
 pub(crate) const SQL_LIST_LAYERS: &str =
     "SELECT table_name FROM gpkg_contents WHERE data_type = 'features'";
@@ -44,11 +49,17 @@ pub(crate) const SQL_LIST_ATTRIBUTE_TABLES: &str =
 pub(crate) const SQL_LIST_TILE_PYRAMIDS: &str =
     "SELECT table_name FROM gpkg_contents WHERE data_type = 'tiles'";
 
-pub(crate) const SQL_SELECT_TABLE_NAME: &str =
-    "SELECT table_name FROM gpkg_contents WHERE table_name = ?1 COLLATE NOCASE";
+pub(crate) const SQL_SELECT_TABLE_NAME: &str = "
+SELECT table_name FROM gpkg_contents
+WHERE table_name = ?1 COLLATE NOCASE
+ORDER BY table_name = ?1 DESC LIMIT 1
+";
 
-pub(crate) const SQL_SELECT_DATA_TYPE: &str =
-    "SELECT data_type FROM gpkg_contents WHERE table_name = ? COLLATE NOCASE";
+pub(crate) const SQL_SELECT_DATA_TYPE: &str = "
+SELECT data_type FROM gpkg_contents
+WHERE table_name = ?1 COLLATE NOCASE
+ORDER BY table_name = ?1 DESC LIMIT 1
+";
 
 pub(crate) const SQL_INSERT_GPKG_CONTENTS: &str = "
 INSERT INTO gpkg_contents
@@ -91,7 +102,11 @@ pub(crate) const SQL_SET_M_OPTIONAL: &str =
 pub(crate) const SQL_SELECT_GEOMETRY_COLUMN_META: &str = "
 SELECT column_name, geometry_type_name, z, m, srs_id
 FROM gpkg_geometry_columns
-WHERE table_name = ? COLLATE NOCASE
+WHERE table_name = (
+  SELECT table_name FROM gpkg_geometry_columns
+  WHERE table_name = ?1 COLLATE NOCASE
+  ORDER BY table_name = ?1 DESC LIMIT 1
+)
 ";
 
 // SQL used by `Gpkg::delete_layer()` to remove everything that refers to a
@@ -700,17 +715,25 @@ pub(crate) const SQL_SELECT_GPKG_TILE_MATRIX_SET: &str = "
 SELECT srs_id, min_x, min_y, max_x, max_y
 FROM gpkg_tile_matrix_set
 WHERE table_name = ?1 COLLATE NOCASE
+ORDER BY table_name = ?1 DESC LIMIT 1
 ";
 
 pub(crate) const SQL_SELECT_GPKG_TILE_MATRIX: &str = "
 SELECT zoom_level, matrix_width, matrix_height, tile_width, tile_height, pixel_x_size, pixel_y_size
 FROM gpkg_tile_matrix
-WHERE table_name = ?1 COLLATE NOCASE
+WHERE table_name = (
+  SELECT table_name FROM gpkg_tile_matrix
+  WHERE table_name = ?1 COLLATE NOCASE
+  ORDER BY table_name = ?1 DESC LIMIT 1
+)
 ORDER BY zoom_level
 ";
 
-pub(crate) const SQL_SELECT_GPKG_CONTENTS_EXTENT: &str =
-    "SELECT min_x, min_y, max_x, max_y FROM gpkg_contents WHERE table_name = ?1 COLLATE NOCASE";
+pub(crate) const SQL_SELECT_GPKG_CONTENTS_EXTENT: &str = "
+SELECT min_x, min_y, max_x, max_y FROM gpkg_contents
+WHERE table_name = ?1 COLLATE NOCASE
+ORDER BY table_name = ?1 DESC LIMIT 1
+";
 
 pub(crate) const SQL_UPDATE_GPKG_CONTENTS_EXTENT: &str = "
 UPDATE gpkg_contents
