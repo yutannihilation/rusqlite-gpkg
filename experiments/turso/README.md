@@ -58,6 +58,19 @@ Everything else is ordinary SQL that Turso runs: the three shadow tables of an
 R-tree (`_node`, `_parent`, `_rowid`) are plain tables, and the triggers are
 plain triggers.
 
+### The role of the triggers
+
+The triggers are not used while the file is served. They are dropped at import,
+the serving index is maintained in Rust, and the R-tree is generated directly
+into the shadow tables at export, as `src/rtree.rs` of this repository does.
+
+They are still **written at export**, for the software that edits the file
+afterwards. The GeoPackage R-tree extension defines the seven triggers as part
+of the index, and QGIS, GDAL etc. rely on them to keep the R-tree in step when
+they add, change or delete a feature. A file without them reads fine, and its
+index goes stale on the first edit by other software. Writing them costs
+nothing: Turso creates them with plain `CREATE TRIGGER`.
+
 ## What the spike showed
 
 Run on 2026-12-28 with `pyturso` 0.8.4 (Turso's Python binding, which reports
@@ -82,7 +95,9 @@ invisible, although `SELECT count(*) FROM sqlite_master` still returns 68:
 | `DELETE FROM points ...`, `CREATE TABLE zzz(a)` | **work** |
 
 So a write goes through with the R-tree triggers silently not firing, which
-leaves the index stale. Never let Turso open an unpatched file. Two issues of
+leaves the index stale. This does not happen in the design below, where the
+patcher always runs before Turso opens a file; it is the reason for that order,
+and for an API that does not hand out a connection to an unpatched file. Two issues of
 tursodatabase/turso are about this (only their titles were read): #9282,
 closed, "A SQLite file with an FTS or R-Tree table loads only part of the
 schema, and writes then corrupt its indexes", and #10033, open, "a file with a
@@ -198,8 +213,10 @@ on a SQL engine. It should be a module that can be tested alone.
 1. Run the patcher: every `USING rtree` row becomes a view. Remember the
    original SQL of each row.
 2. Open with Turso.
-3. In one transaction: save the SQL of the R-tree triggers, drop them, drop the
-   views, and record all of it in a bookkeeping table (see below).
+3. In one transaction: drop the R-tree triggers (every trigger named
+   `rtree_<table>_<column>_*`; older files have other sets than the current
+   seven), drop the views, and record each R-tree in a bookkeeping table (see
+   below). The SQL of the triggers is not kept: they are generated at export.
 4. Build the serving index for each layer from the leaf nodes of `_node`, which
    hold `(id, minx, maxx, miny, maxy)` of every feature. No geometry is decoded.
    A layer without an R-tree needs a scan of the envelopes in the GeoPackage
@@ -209,7 +226,7 @@ The shadow tables stay in the file as plain tables. They are the index data, and
 when a layer is not modified they are written back as they are.
 
 **Bookkeeping table.** Something like
-`_turso_gpkg_rtree(rtree_name, table_name, column_name, create_sql, triggers_json, dirty)`.
+`_turso_gpkg_rtree(rtree_name, table_name, column_name, create_sql, dirty)`.
 It makes the state survive a restart: a file that was imported and not yet
 exported can be opened again and exported later. It also marks the file as
 "imported", so that `open()` knows not to patch it twice. Drop it at export.
@@ -220,8 +237,8 @@ API should make "exported" and "working" files hard to confuse (for example a
 different file extension for the working file).
 
 **3. Serving index.** The crate maintains it in Rust in the insert, update and
-delete paths, not with triggers. This avoids needing `ST_*` SQL functions in
-Turso at all. Options, in the order to try them:
+delete paths, not with triggers. No R-tree trigger exists in the file while it
+is served, so the `ST_*` SQL functions are never needed in Turso. Options, in the order to try them:
 
 - *In-memory R-tree* (for example the `rstar` crate), built at open. Simple and
   fast, costs memory in proportion to the number of features, and must be
@@ -247,9 +264,13 @@ Mark a layer `dirty` on its first write.
 2. For each R-tree: `CREATE VIEW "<name>" AS SELECT '<padding>'`, where the
    padding makes the row at least as long as the virtual table's row
    (`roundtrip.py` pads with the length of the SQL plus 20).
-3. Recreate the seven triggers per R-tree. For a file that was imported, reuse
-   the saved SQL. For a new layer, generate them (the templates are in
-   `src/ogc_sql.rs` of this repository).
+3. Create the seven triggers per R-tree (`_insert`, `_update2`, `_update4`,
+   `_update5`, `_update6`, `_update7`, `_delete`), generated from the templates
+   of the GeoPackage specification, for imported and for new layers alike. The
+   templates are in `src/ogc_sql.rs` of this repository. Turso accepts them
+   although `ST_MinX()` etc. are not registered and the target is a view at
+   that moment. They never fire in Turso: nothing writes to the feature table
+   between this step and the end of the export.
 4. Drop the bookkeeping table. Commit. `PRAGMA wal_checkpoint(truncate)`. Close
    every connection.
 5. Check that the `-wal` file is absent or empty, then run the patcher: every
@@ -364,7 +385,9 @@ CREATE TABLE "<r>_parent"(nodeno INTEGER PRIMARY KEY,parentnode)
 
 - **Does a newer Turso refuse the placeholder dance?** The spike relies on
   Turso accepting triggers it cannot resolve and on `DROP VIEW` of a row it did
-  not create. Pin the Turso version, and keep `roundtrip.py`'s steps as a test.
+  not create. If a release starts to check trigger bodies, the triggers can be
+  created after registering the `ST_*` functions as a Turso extension, or as
+  the last resort written by the patcher, which then needs to insert rows. Pin the Turso version, and keep `roundtrip.py`'s steps as a test.
 - **The Rust API.** The `turso` crate is async. Decide whether the new crate is
   async, or wraps a blocking runtime, and whether `turso_core` is usable
   directly.
@@ -394,9 +417,10 @@ CREATE TABLE "<r>_parent"(nodeno INTEGER PRIMARY KEY,parentnode)
   changed between releases (see the two issues above). The WAL-only journal
   mode, the stripped view SQL and the lax trigger checks are all things a
   release could change.
-- **Opening an unpatched file with Turso is dangerous**, not just unsupported:
-  writes succeed and leave the R-tree stale. The API must make that impossible,
-  for example by never exposing a raw connection before import has run.
+- **An unpatched file must not reach Turso.** It opens without an error, sees
+  only part of the schema, and accepts writes that leave the R-tree stale. The
+  design never does this; the API should keep it that way by not exposing a raw
+  connection before import has run.
 - **The working file is not a GeoPackage.** Anything that reads it between
   import and export, including GDAL, sees `gpkg_extensions` rows for an index
   that does not exist.
