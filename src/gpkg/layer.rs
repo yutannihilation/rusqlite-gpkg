@@ -73,28 +73,15 @@ impl GpkgLayer {
     /// Return the features whose bounding box intersects the given box,
     /// `[min_x, min_y, max_x, max_y]`, in the coordinates of the layer.
     ///
-    /// The candidates are looked up in the R-tree spatial index of the layer,
-    /// so the features far from the box are not read at all. If the layer has
-    /// no spatial index, the bounds of all the geometries are read instead,
-    /// which gives the same result more slowly.
+    /// It is the bounding box of a feature that is compared, not its shape, so
+    /// use this to narrow down the candidates for an exact test. A feature
+    /// that only touches the box is returned. A feature without a geometry or
+    /// with an empty one is not.
     ///
-    /// The spatial index is trusted to be up to date, as it is when the layer
-    /// is written by this crate or by another tool that maintains the index. If
-    /// it was bypassed, e.g. by writing with its triggers removed, features
-    /// can be missing from the result until
-    /// [`rebuild_spatial_index()`](Self::rebuild_spatial_index) is called.
-    ///
-    /// Note that it is the bounding box of a feature that is compared, not its
-    /// shape: a diagonal line is returned if the box is within its bounding
-    /// box, even when the line doesn't cross the box. Use this to narrow down
-    /// the candidates for an exact test. The edges count, i.e. a feature that
-    /// only touches the box is returned. The features without a geometry or
-    /// with an empty one are never returned, and no feature is if the box is
-    /// inverted (`min_x > max_x`) or contains NaN.
-    ///
-    /// The features are returned in the order of their ids, as by
-    /// [`features()`](Self::features). To visit them without collecting them,
-    /// use [`for_each_feature_in_bbox()`](Self::for_each_feature_in_bbox).
+    /// The features are found through the R-tree spatial index of the layer.
+    /// Without one, the bounds of all the geometries are read instead, which
+    /// is slower. If the index was bypassed by another tool, call
+    /// [`rebuild_spatial_index()`](Self::rebuild_spatial_index) first.
     ///
     /// Example:
     /// ```no_run
@@ -178,10 +165,8 @@ impl GpkgLayer {
     /// `[min_x, min_y, max_x, max_y]`, or `None` if no feature has a geometry
     /// that is not empty.
     ///
-    /// This is computed from the features, so it is exact and up to date. It
-    /// is not the extent recorded in `gpkg_contents`, which is informative
-    /// only and which this crate doesn't maintain. Computing it reads every
-    /// geometry of the layer (only its header, if it has an envelope there).
+    /// This is computed by reading every geometry of the layer. It is not the
+    /// extent recorded in `gpkg_contents`, which this crate doesn't maintain.
     ///
     /// Example:
     /// ```no_run
@@ -360,10 +345,8 @@ impl GpkgLayer {
     /// Call a function for each feature whose bounding box intersects the
     /// given box, `[min_x, min_y, max_x, max_y]`, without collecting them.
     ///
-    /// The features are chosen as by
-    /// [`features_in_bbox()`](Self::features_in_bbox), and passed to the
-    /// function as by [`for_each_feature()`](Self::for_each_feature). As
-    /// there, the function must not modify the layer.
+    /// See [`features_in_bbox()`](Self::features_in_bbox) and
+    /// [`for_each_feature()`](Self::for_each_feature).
     ///
     /// Example:
     /// ```no_run
@@ -385,11 +368,8 @@ impl GpkgLayer {
         self.try_for_each_feature_in_bbox(bbox, f)
     }
 
-    /// Call a function for each feature whose bounding box intersects the
-    /// given box, like
-    /// [`for_each_feature_in_bbox()`](Self::for_each_feature_in_bbox), but let
-    /// the function return an error of its own type, as
-    /// [`try_for_each_feature()`](Self::try_for_each_feature) does.
+    /// Like [`for_each_feature_in_bbox()`](Self::for_each_feature_in_bbox),
+    /// but let the function return an error of its own type.
     pub fn try_for_each_feature_in_bbox<F, E>(
         &self,
         bbox: [f64; 4],

@@ -6,8 +6,8 @@
 ### Added
 
 - Spatial queries and layer statistics (#111).
-  - `GpkgLayer::features_in_bbox()` returns the features whose bounding box intersects a box, `[min_x, min_y, max_x, max_y]`. It finds them through the R-tree spatial index, and by reading the bounds of all the geometries if the layer has none. `for_each_feature_in_bbox()` and `try_for_each_feature_in_bbox()` visit them without collecting them.
-  - `GpkgLayer::feature_count()` returns the number of features, and `GpkgLayer::extent()` the bounding box of all of them, computed from the features.
+  - `GpkgLayer::features_in_bbox()` returns the features whose bounding box intersects a box, `[min_x, min_y, max_x, max_y]`. It finds them through the R-tree spatial index. `for_each_feature_in_bbox()` and `try_for_each_feature_in_bbox()` visit them without collecting them.
+  - `GpkgLayer::feature_count()` returns the number of features, and `GpkgLayer::extent()` the bounding box of all of them.
 - `GpkgLayer::for_each_feature()` calls a function for each feature of a layer, without collecting them. The function gets a `GpkgFeatureRef`, a feature that borrows from the current row: nothing is allocated per feature, and a property is only read when it is asked for (#138).
   - `GpkgFeatureRef` gives the id, the geometry as `Wkb`, and the properties as `ValueRef`, by name (`property()`) or by position (`property_at()`, `properties()`). `to_owned()` copies it into a `GpkgFeature`.
   - `ValueRef` is the borrowed counterpart of `Value`, with the same conversions.

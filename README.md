@@ -193,10 +193,8 @@ for batch in layer.features_batch(100)? {
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
-To read only the features in an area, use `features_in_bbox` (or
-`for_each_feature_in_bbox`). It finds them through the R-tree spatial index of
-the layer, so the features elsewhere are not read. It compares bounding boxes,
-not shapes, so use it to narrow down the candidates for an exact test.
+To read only the features in an area, use `features_in_bbox`, which finds them
+through the R-tree spatial index. It compares bounding boxes, not shapes.
 `feature_count` and `extent` return the number of features and the bounding
 box of all of them.
 
