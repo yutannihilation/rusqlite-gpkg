@@ -52,8 +52,7 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     ///
     /// Each batch is written in a single transaction. If it fails, nothing of
     /// the batch is written, and if it is the first one, the table is not
-    /// created either. To write multiple batches in one transaction, use
-    /// [`Gpkg::transaction`].
+    /// created either.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         match &self.state {
             Some(state) => self.gpkg.transaction(|| self.write_batch(state, batch)),
@@ -61,7 +60,7 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
                 let state = self.gpkg.transaction(|| {
                     let state = self.initialize(batch.schema())?;
                     self.write_batch(&state, batch)?;
-                    Ok::<_, GpkgError>(state)
+                    Ok(state)
                 })?;
                 // Keep the state only after the table creation is committed.
                 self.state = Some(state);
