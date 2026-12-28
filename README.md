@@ -205,6 +205,16 @@ layer.insert(
 )?;
 ```
 
+A feature can have no geometry, i.e. a NULL geometry. Write it with
+`insert_with_null_geometry()` or `update_with_null_geometry()`:
+
+```rs
+layer.insert_with_null_geometry(params![Some(1.0_f64), Some(2_i64)])?;
+```
+
+`GpkgFeature::geometry()` returns `GpkgError::NullGeometryValue` for such a
+feature.
+
 When programmatically constructing parameters, build an iterator of `&Value`
 from owned values:
 

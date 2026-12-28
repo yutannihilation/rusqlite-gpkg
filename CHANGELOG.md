@@ -23,6 +23,7 @@
 - `GpkgLayer::bulk_write()` runs a closure in a transaction with the maintenance of the R-tree spatial index put off, for writing many features. The index is rebuilt once at the end instead of being updated on every write. If the closure fails, everything is rolled back. If the closure ignores an error on which SQLite rolls back the transaction by itself (e.g. a full disk), `bulk_write()` returns the new `GpkgError::TransactionRolledBack`.
   - The index is built in Rust and written directly to the tables in which SQLite stores an R-tree, without going through SQLite's R\*Tree module, which can only insert one row at a time. The result is the same index content, packed into fewer nodes.
   - `GpkgLayer::rebuild_spatial_index()` rebuilds the index of a layer in the same way. It returns the new `GpkgError::MissingSpatialIndex` if the layer has none.
+- NULL geometries can now be written (#93). `GpkgLayer::insert_with_null_geometry()` inserts a feature without a geometry, and `GpkgLayer::update_with_null_geometry()` sets the geometry of a feature to NULL.
 
 ### Changed
 
@@ -55,6 +56,8 @@
 - `ArrowGpkgReader` now looks up the CRS of the layer in `gpkg_spatial_ref_sys`. Previously, it took the `srs_id` for an EPSG code, so a layer with, for example, `srs_id = 3857` and a local definition was reported as EPSG:3857. If the organization is not `EPSG`, or the EPSG code is unknown, the CRS is now the stored definition, or the authority and code (for example, `ESRI:54009`) if the definition is `undefined`. The undefined SRSs have no CRS. As a result, `ArrowGpkgWriter`, which supports only EPSG codes, now returns an error for batches read from a layer with a CRS of another authority; previously, it could register the `srs_id` as an EPSG code (#95).
 - `ArrowGpkgWriter` now writes a geometry column without a CRS with `srs_id` 0 (undefined geographic SRS). Previously, it returned an error (#91).
 - Building for `wasm32-wasip1` or `wasm32-unknown-emscripten` no longer pulls in `sqlite-wasm-rs`. The wasm-specific API (`vfs`, `HybridVfsBuilder`, `HybridVfsHandle`, `Gpkg::open_with_writer()`) and the `opfs-sahpool` default of `Gpkg::open()` and `Gpkg::open_read_only()` are now enabled only on `wasm32-unknown-unknown`, the target on which `rusqlite` uses `sqlite-wasm-rs`. Previously, these targets compiled a second SQLite alongside `rusqlite`'s, and linking failed on `wasm32-unknown-emscripten` (#62).
+- Empty geometries are now written with the empty geometry flag in the GeoPackage geometry header. Previously, the flag was not set, so readers that rely on it (e.g. `ST_IsEmpty()` of GDAL) took them for non-empty (#96). A point whose coordinates are all NaN, which is how WKB encodes an empty point, is an empty geometry too.
+- `ArrowGpkgWriter` now writes a null geometry as NULL. Previously, it returned `GpkgError::NullGeometryValue`, so a layer read with `ArrowGpkgReader` could not always be written back (#93).
 
 ## [v0.0.8] (2026-05-02)
 

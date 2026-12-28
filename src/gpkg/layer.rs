@@ -276,6 +276,9 @@ impl GpkgLayer {
 
     /// Insert a feature with geometry and ordered property values.
     ///
+    /// To insert a feature whose geometry is NULL, use
+    /// [`insert_with_null_geometry()`][Self::insert_with_null_geometry].
+    ///
     /// Example:
     /// ```no_run
     /// use geo_types::Point;
@@ -292,21 +295,40 @@ impl GpkgLayer {
         G: GeometryTrait<T = f64>,
         P: IntoIterator<Item = &'p Value>,
     {
-        let properties: Vec<&Value> = properties.into_iter().collect();
-        let expected = self.property_columns.len();
-        let got = properties.len();
-        if expected != got {
-            return Err(GpkgError::InvalidPropertyCount { expected, got });
-        }
-
+        let properties = self.check_properties(properties)?;
         let geom = self.geom_from_geometry(geometry)?;
-        let params = params_from_geom_and_properties(geom, properties, None);
-        let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
-        stmt.execute(params)?;
-        Ok(())
+        self.execute_insert(Some(geom), properties)
+    }
+
+    /// Insert a feature whose geometry is NULL, with ordered property values.
+    ///
+    /// [`GpkgFeature::geometry()`] returns [`GpkgError::NullGeometryValue`] for
+    /// such a feature. NULL means that there is no geometry; it is different from
+    /// an empty geometry, which [`insert()`][Self::insert] can write.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::{Gpkg, params};
+    ///
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    ///
+    /// layer.insert_with_null_geometry(params!["alpha", 1])?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn insert_with_null_geometry<'p, P>(&self, properties: P) -> Result<()>
+    where
+        P: IntoIterator<Item = &'p Value>,
+    {
+        let properties = self.check_properties(properties)?;
+        self.ensure_writable()?;
+        self.execute_insert(None, properties)
     }
 
     /// Update the feature with geometry and ordered property values.
+    ///
+    /// To set the geometry to NULL, use
+    /// [`update_with_null_geometry()`][Self::update_with_null_geometry].
     ///
     /// Example:
     /// ```no_run
@@ -323,14 +345,61 @@ impl GpkgLayer {
         G: GeometryTrait<T = f64>,
         P: IntoIterator<Item = &'p Value>,
     {
+        let properties = self.check_properties(properties)?;
+        let geom = self.geom_from_geometry(geometry)?;
+        self.execute_update(Some(geom), properties, id)
+    }
+
+    /// Update the feature with ordered property values, and set its geometry to
+    /// NULL. This does not keep the current geometry.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::{Gpkg, params};
+    ///
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// layer.update_with_null_geometry(params!["beta", false], 1)?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn update_with_null_geometry<'p, P>(&self, properties: P, id: i64) -> Result<()>
+    where
+        P: IntoIterator<Item = &'p Value>,
+    {
+        let properties = self.check_properties(properties)?;
+        self.ensure_writable()?;
+        self.execute_update(None, properties, id)
+    }
+
+    /// Collect the property values, and check that there is one for each column.
+    fn check_properties<'p, P>(&self, properties: P) -> Result<Vec<&'p Value>>
+    where
+        P: IntoIterator<Item = &'p Value>,
+    {
         let properties: Vec<&Value> = properties.into_iter().collect();
         let expected = self.property_columns.len();
         let got = properties.len();
         if expected != got {
             return Err(GpkgError::InvalidPropertyCount { expected, got });
         }
+        Ok(properties)
+    }
 
-        let geom = self.geom_from_geometry(geometry)?;
+    /// Insert a row. `None` is a NULL geometry.
+    fn execute_insert(&self, geom: Option<Vec<u8>>, properties: Vec<&Value>) -> Result<()> {
+        let params = params_from_geom_and_properties(geom, properties, None);
+        let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
+        stmt.execute(params)?;
+        Ok(())
+    }
+
+    /// Update a row. `None` is a NULL geometry.
+    fn execute_update(
+        &self,
+        geom: Option<Vec<u8>>,
+        properties: Vec<&Value>,
+        id: i64,
+    ) -> Result<()> {
         let params = params_from_geom_and_properties(geom, properties, Some(id));
         let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
         stmt.execute(params)?;
@@ -751,6 +820,58 @@ pub(super) mod tests {
         assert_eq!(name, "beta");
         assert_eq!(value, 9);
 
+        Ok(())
+    }
+
+    #[test]
+    fn inserts_and_updates_null_geometry() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        let is_null = |id: i64| -> Result<bool> {
+            Ok(layer.conn.query_row(
+                "SELECT geom IS NULL FROM layer WHERE fid = ?1",
+                [id],
+                |row| row.get(0),
+            )?)
+        };
+
+        layer.insert_with_null_geometry(params![])?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        assert!(is_null(1)?);
+        assert!(!is_null(2)?);
+        assert_eq!(rtree_rows(&layer)?, [(2, 1.0, 1.0, 2.0, 2.0)]);
+
+        let features = layer.features()?;
+        assert!(matches!(
+            features[0].geometry(),
+            Err(GpkgError::NullGeometryValue)
+        ));
+        assert_eq!(features[1].geometry()?.geometry_type(), GeometryType::Point);
+
+        // The spatial index follows the updates from and to NULL.
+        layer.update(Point::new(3.0, 4.0), params![], 1)?;
+        layer.update_with_null_geometry(params![], 2)?;
+        assert!(!is_null(1)?);
+        assert!(is_null(2)?);
+        assert_eq!(rtree_rows(&layer)?, [(1, 3.0, 3.0, 4.0, 4.0)]);
+
+        // The bulk build of the index skips NULL.
+        layer.bulk_write(|| layer.insert_with_null_geometry(params![]))?;
+        assert!(is_null(3)?);
+        assert_eq!(rtree_rows(&layer)?, [(1, 3.0, 3.0, 4.0, 4.0)]);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn null_geometry_is_rejected_on_read_only() -> Result<()> {
+        let gpkg = Gpkg::open_read_only(generated_gpkg_path())?;
+        let layer = gpkg.get_layer("points")?;
+        let properties = vec![Value::Null; layer.property_columns.len()];
+        let result = layer.insert_with_null_geometry(&properties);
+        assert!(matches!(result, Err(GpkgError::ReadOnly)));
+        let result = layer.update_with_null_geometry(&properties, 1);
+        assert!(matches!(result, Err(GpkgError::ReadOnly)));
         Ok(())
     }
 
