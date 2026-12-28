@@ -13,6 +13,7 @@
 - `src/gpkg/` implements the core GeoPackage API:
   - `src/gpkg/gpkg.rs` manages connections and high-level Gpkg operations.
   - `src/gpkg/layer.rs` models layers and layer-level CRUD.
+  - `src/gpkg/layer_reader.rs` reads the features of a layer, all the property columns or a selection of them (`GpkgLayerReader`).
   - `src/gpkg/feature.rs` models features and feature-level access.
   - `src/gpkg/feature_ref.rs` models features that borrow from the current row (`GpkgFeatureRef`, `ValueRef`), used by `GpkgLayer::for_each_feature()`.
   - `src/gpkg/maybe_geometry.rs` defines `MaybeGeometry`, a geometry or an `Option` of one, which `GpkgLayer::insert()` and `update()` accept.

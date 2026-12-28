@@ -33,6 +33,8 @@
 //! to visit the features one at a time without allocating for each of them.
 //! `features_in_bbox(bbox)` returns only the features whose bounding box
 //! intersects a box, which it finds through the R-tree spatial index.
+//! `select_columns(names)` limits all of these to the property columns that are
+//! needed, which is faster for a layer with many columns or long values.
 //! `feature_count()` and `extent()` return the number of features and the
 //! bounding box of all of them.
 //!
@@ -256,7 +258,7 @@ pub use arrow::writer::ArrowGpkgWriter;
 pub use error::{GpkgError, Result};
 pub use gpkg::{
     Gpkg, GpkgAttributeRow, GpkgAttributeTable, GpkgFeature, GpkgFeatureBatchIterator,
-    GpkgFeatureRef, GpkgLayer, GpkgTile, GpkgTilePyramid, MaybeGeometry, ValueRef,
+    GpkgFeatureRef, GpkgLayer, GpkgLayerReader, GpkgTile, GpkgTilePyramid, MaybeGeometry, ValueRef,
 };
 pub use sql_functions::register_spatial_functions;
 pub use types::{
