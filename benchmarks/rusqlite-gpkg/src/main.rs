@@ -6,7 +6,7 @@ use bench_common::{
 };
 use rusqlite_gpkg::{
     ArrowGpkgReader, ArrowGpkgWriter, ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg,
-    GpkgFeature, GpkgLayer, Value, Wkb,
+    GpkgFeature, GpkgLayer, Value,
 };
 
 fn main() {
@@ -28,11 +28,6 @@ fn main() {
             &args,
             || native_rows(args.kind, args.n),
             |rows| write_insert_bulk(&args.path, args.kind, rows),
-        ),
-        "write-insert-wkb-bulk" => measure_write(
-            &args,
-            || wkb_rows(args.kind, args.n),
-            |rows| write_insert_wkb_bulk(&args.path, args.kind, rows),
         ),
         "write-arrow" => measure_write(
             &args,
@@ -188,17 +183,6 @@ fn native_rows(kind: Kind, n: usize) -> Vec<(geo_types::Geometry, [Value; 3])> {
         .collect()
 }
 
-/// The dataset with the geometries as WKB, for `GpkgLayer::insert_wkb()`.
-fn wkb_rows(kind: Kind, n: usize) -> Vec<(Vec<u8>, [Value; 3])> {
-    rows(kind, n)
-        .map(|row| {
-            let mut wkb = Vec::new();
-            write_wkb(kind, &row.coords, &mut wkb);
-            (wkb, properties(row))
-        })
-        .collect()
-}
-
 fn write_insert(path: &str, kind: Kind, rows: &[(geo_types::Geometry, [Value; 3])]) -> Checksum {
     let gpkg = Gpkg::open(path).expect("open");
     let layer = create_layer(&gpkg, kind);
@@ -219,20 +203,6 @@ fn write_insert_bulk(
         .bulk_write(|| {
             for (geometry, properties) in rows {
                 layer.insert(geometry, properties.iter())?;
-            }
-            Ok(())
-        })
-        .expect("bulk_write");
-    written(rows.len())
-}
-
-fn write_insert_wkb_bulk(path: &str, kind: Kind, rows: &[(Vec<u8>, [Value; 3])]) -> Checksum {
-    let gpkg = Gpkg::open(path).expect("open");
-    let layer = create_layer(&gpkg, kind);
-    layer
-        .bulk_write(|| {
-            for (wkb, properties) in rows {
-                layer.insert_wkb(&Wkb::try_new(wkb)?, properties.iter())?;
             }
             Ok(())
         })

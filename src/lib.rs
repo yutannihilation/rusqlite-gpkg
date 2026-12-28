@@ -31,9 +31,7 @@
 //! use `features_batch(batch_size)` to stream in chunks.
 //!
 //! `GpkgLayer::insert` and `GpkgLayer::update` accept any geometry that implements
-//! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`). If you
-//! already have WKB, `GpkgLayer::insert_wkb` and `GpkgLayer::update_wkb` store it
-//! without encoding the geometry again.
+//! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`).
 //!
 //! ## Browser usage
 //!
@@ -258,8 +256,8 @@ pub use types::{
     TileFormat, TileMatrix, TileMatrixSet, Value,
 };
 
-// Re-export types used in the public API to keep it stable.
-pub use wkb::reader::{Dimension, GeometryType, Wkb};
+// Re-export types used in public fields to keep the public API stable.
+pub use wkb::reader::{Dimension, GeometryType};
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
