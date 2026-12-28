@@ -28,12 +28,17 @@ pub struct ArrowGpkgReader<'a> {
 impl<'a> ArrowGpkgReader<'a> {
     /// Create a new Arrow reader for a layer.
     ///
+    /// `batch_size` must be greater than zero.
+    ///
     /// Why this takes a `&Gpkg` instead of a `Read` implementor:
     /// - `rusqlite` opens databases from a path, not a streaming `Read`.
     /// - the prepared `Statement` held by this reader borrows the `Gpkg`'s
     ///   connection, so the `Gpkg` must live outside this struct to define the
     ///   statement's lifetime.
     pub fn new(gpkg: &'a Gpkg, layer_name: &str, batch_size: u32) -> crate::error::Result<Self> {
+        if batch_size == 0 {
+            return Err(GpkgError::InvalidBatchSize);
+        }
         let layer = gpkg.get_layer(layer_name)?;
         let columns = layer.property_columns.iter().map(|spec| spec.name.as_str());
         let sql = sql_select_features(
@@ -376,6 +381,7 @@ fn rusqlite_value_type_name(value: &rusqlite::types::Value) -> &'static str {
 mod tests {
     use super::ArrowGpkgReader;
     use crate::Result;
+    use crate::error::GpkgError;
     use crate::gpkg::Gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
@@ -385,6 +391,17 @@ mod tests {
     use geoarrow_array::GeoArrowArrayAccessor;
     use geoarrow_array::array::WkbArray;
     use wkb::reader::GeometryType;
+
+    #[test]
+    fn rejects_zero_batch_size() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        create_test_layer(&gpkg)?;
+        assert!(matches!(
+            ArrowGpkgReader::new(&gpkg, "points", 0),
+            Err(GpkgError::InvalidBatchSize)
+        ));
+        Ok(())
+    }
 
     fn create_test_layer(gpkg: &Gpkg) -> Result<crate::GpkgLayer> {
         let columns = vec![
