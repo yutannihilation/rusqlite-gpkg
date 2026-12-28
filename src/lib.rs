@@ -33,7 +33,8 @@
 //! to visit the features one at a time without allocating for each of them.
 //!
 //! `GpkgLayer::insert` and `GpkgLayer::update` accept any geometry that implements
-//! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`).
+//! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`), or an
+//! `Option` of it. `None` is written as a NULL geometry.
 //!
 //! ## Browser usage
 //!
@@ -251,7 +252,8 @@ pub use arrow::writer::ArrowGpkgWriter;
 pub use error::{GpkgError, Result};
 pub use gpkg::{
     Gpkg, GpkgAttributeRow, GpkgAttributeTable, GpkgFeature, GpkgFeatureBatchIterator,
-    GpkgFeatureRef, GpkgLayer, GpkgTile, GpkgTilePyramid, ValueRef,
+    GpkgFeatureRef, GpkgLayer, GpkgTile, GpkgTilePyramid, MaybeGeometry, OptionalGeometry,
+    PlainGeometry, ValueRef,
 };
 pub use sql_functions::register_spatial_functions;
 pub use types::{

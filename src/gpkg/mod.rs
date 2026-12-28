@@ -15,6 +15,7 @@ mod feature;
 mod feature_ref;
 mod gpkg;
 mod layer;
+mod maybe_geometry;
 mod tile;
 mod tile_pyramid;
 mod transaction;
@@ -26,6 +27,7 @@ pub use feature::GpkgFeature;
 pub use feature_ref::{GpkgFeatureRef, ValueRef};
 pub use gpkg::Gpkg;
 pub use layer::GpkgLayer;
+pub use maybe_geometry::{MaybeGeometry, OptionalGeometry, PlainGeometry};
 pub use tile::GpkgTile;
 pub use tile_pyramid::GpkgTilePyramid;
 

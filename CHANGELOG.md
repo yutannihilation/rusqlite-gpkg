@@ -23,7 +23,7 @@
 - `GpkgLayer::bulk_write()` runs a closure in a transaction with the maintenance of the R-tree spatial index put off, for writing many features. The index is rebuilt once at the end instead of being updated on every write. If the closure fails, everything is rolled back. If the closure ignores an error on which SQLite rolls back the transaction by itself (e.g. a full disk), `bulk_write()` returns the new `GpkgError::TransactionRolledBack`.
   - The index is built in Rust and written directly to the tables in which SQLite stores an R-tree, without going through SQLite's R\*Tree module, which can only insert one row at a time. The result is the same index content, packed into fewer nodes.
   - `GpkgLayer::rebuild_spatial_index()` rebuilds the index of a layer in the same way. It returns the new `GpkgError::MissingSpatialIndex` if the layer has none.
-- NULL geometries can now be written (#93). `GpkgLayer::insert_with_null_geometry()` inserts a feature without a geometry, and `GpkgLayer::update_with_null_geometry()` sets the geometry of a feature to NULL.
+- NULL geometries can now be written (#93). `GpkgLayer::insert()` and `GpkgLayer::update()` now also accept an `Option` of a geometry, and write `None` as NULL. `None` alone needs a type, e.g. `None::<Point>`. Existing calls do not need to change, unless they specify the type parameters explicitly (`insert::<Point, _>`): there is one more of them, for the new trait `MaybeGeometry`.
 
 ### Changed
 

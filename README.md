@@ -205,11 +205,14 @@ layer.insert(
 )?;
 ```
 
-A feature can have no geometry, i.e. a NULL geometry. Write it with
-`insert_with_null_geometry()` or `update_with_null_geometry()`:
+The geometry can be an `Option` as well. `None` is written as a NULL geometry.
+Again, `None` alone needs a type annotation:
 
 ```rs
-layer.insert_with_null_geometry(params![Some(1.0_f64), Some(2_i64)])?;
+for geometry in [Some(Point::new(0.0, 0.0)), None] {
+    layer.insert(geometry, params![1.0_f64, 2_i64])?;
+}
+layer.insert(None::<Point>, params![1.0_f64, 2_i64])?;
 ```
 
 `GpkgFeature::geometry()` returns `GpkgError::NullGeometryValue` for such a
