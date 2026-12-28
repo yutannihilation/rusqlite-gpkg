@@ -63,10 +63,11 @@ pub mod writer;
 
 use crate::ogc_sql::SQL_SELECT_GPKG_SPATIAL_REF_SYS;
 use crate::types::{ColumnSpec, ColumnType};
-use crate::{Gpkg, GpkgError};
+use crate::{Gpkg, GpkgError, ValueRef};
 use geoarrow_array::builder::WkbBuilder;
 use geoarrow_schema::{Crs, Metadata, WkbType};
 use rusqlite::OptionalExtension;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Look up the CRS of `srs_id`, which is only a key of `gpkg_spatial_ref_sys` and not
@@ -232,22 +233,33 @@ fn non_null_primary_key(
 /// Convert a value of a `ColumnType::Other` column, which can be of any type, to
 /// a string. NULL is `None`, and a BLOB is in hexadecimal, as `hex()` of SQLite
 /// returns it.
-fn value_to_string(value: rusqlite::types::Value) -> Option<String> {
+fn value_to_string(value: ValueRef<'_>) -> Option<Cow<'_, str>> {
     match value {
-        rusqlite::types::Value::Null => None,
-        rusqlite::types::Value::Integer(i) => Some(i.to_string()),
+        ValueRef::Null => None,
+        ValueRef::Integer(i) => Some(i.to_string().into()),
         // `{:?}` keeps `.0`, and uses an exponent for very large and small numbers.
-        rusqlite::types::Value::Real(f) => Some(format!("{f:?}")),
-        rusqlite::types::Value::Text(t) => Some(t),
-        rusqlite::types::Value::Blob(b) => {
+        ValueRef::Real(f) => Some(format!("{f:?}").into()),
+        ValueRef::Text(t) => Some(t.into()),
+        ValueRef::Blob(b) => {
             const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
             let mut hex = String::with_capacity(2 * b.len());
             for byte in b {
                 hex.push(DIGITS[usize::from(byte >> 4)] as char);
                 hex.push(DIGITS[usize::from(byte & 0xF)] as char);
             }
-            Some(hex)
+            Some(hex.into())
         }
+    }
+}
+
+/// The name of the SQLite type of a value, for error messages.
+fn value_type_name(value: ValueRef<'_>) -> &'static str {
+    match value {
+        ValueRef::Null => "NULL",
+        ValueRef::Integer(_) => "INTEGER",
+        ValueRef::Real(_) => "REAL",
+        ValueRef::Text(_) => "TEXT",
+        ValueRef::Blob(_) => "BLOB",
     }
 }
 
