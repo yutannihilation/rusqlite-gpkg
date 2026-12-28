@@ -250,10 +250,6 @@ pub(crate) fn sql_drop_table(layer_name: &str) -> String {
 
 pub(crate) const SQL_TABLE_COLUMNS: &str = "SELECT name, type, pk FROM pragma_table_info(?1)";
 
-#[cfg(feature = "arrow")]
-pub(crate) const SQL_PRIMARY_KEY_TYPE: &str =
-    "SELECT type FROM pragma_table_info(?1) WHERE pk != 0";
-
 // Whether the primary key gets a value when an INSERT doesn't give one. SQLite
 // makes an index for every primary key but an alias of the rowid, which is the
 // one that it assigns a value to. Any other key needs a default value.

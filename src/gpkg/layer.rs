@@ -21,7 +21,7 @@ pub struct GpkgLayer {
     // Read-only outside the crate: the cached SQL and index below depend on these.
     pub(super) layer_name: String,
     pub(super) geometry_column: String,
-    pub(super) primary_key_column: String,
+    pub(super) primary_key: ColumnSpec,
     pub(super) geometry_type: GeometryTypeSpec,
     pub(super) geometry_dimension: DimensionSpec,
     pub(super) srs_id: i32,
@@ -46,7 +46,12 @@ impl GpkgLayer {
 
     /// The name of the primary key column.
     pub fn primary_key_column(&self) -> &str {
-        &self.primary_key_column
+        &self.primary_key().name
+    }
+
+    /// The primary key column with its declared type, which can be any type.
+    pub(crate) fn primary_key(&self) -> &ColumnSpec {
+        &self.primary_key
     }
 
     /// The geometry type of the layer.
@@ -213,7 +218,7 @@ impl GpkgLayer {
             &self.conn,
             &self.layer_name,
             &self.geometry_column,
-            &self.primary_key_column,
+            &self.primary_key.name,
             |_, bounds| {
                 extent = [
                     extent[0].min(bounds.minx),
@@ -486,7 +491,7 @@ impl GpkgLayer {
         if !self.is_primary_key_assigned {
             return Err(GpkgError::PrimaryKeyNotAssigned {
                 table_name: self.layer_name.clone(),
-                column: self.primary_key_column.clone(),
+                column: self.primary_key.name.clone(),
             });
         }
         let params = params_from_geom_and_properties(geom, properties, None);
@@ -600,7 +605,7 @@ impl GpkgLayer {
                 &tx,
                 &self.layer_name,
                 &self.geometry_column,
-                &self.primary_key_column,
+                &self.primary_key.name,
             )?;
             for sql in &trigger_sqls {
                 tx.execute_batch(sql)?;
@@ -643,7 +648,7 @@ impl GpkgLayer {
             &tx,
             &self.layer_name,
             &self.geometry_column,
-            &self.primary_key_column,
+            &self.primary_key.name,
         )?;
         tx.commit()
     }

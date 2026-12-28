@@ -22,7 +22,8 @@ use crate::ogc_sql::{
 use crate::ogc_sql::{SQL_INSERT_EPSG_SRS_WITH_WKT2, ensure_crs_wkt_extension};
 use crate::sql_functions::register_spatial_functions;
 use crate::types::{
-    ColumnSpec, DimensionSpec, GeometryTypeSpec, GpkgLayerMetadata, TileMatrix, TileMatrixSet,
+    ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec, GpkgLayerMetadata, TileMatrix,
+    TileMatrixSet,
 };
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::vfs::HybridVfsBuilder;
@@ -312,21 +313,20 @@ impl Gpkg {
 
         let (geometry_column, geometry_type, geometry_dimension, srs_id) =
             self.get_geometry_column_and_srs_id(layer_name)?;
-        let column_specs = self.get_column_specs(
+        let (primary_key, column_specs) = self.get_column_specs(
             layer_name,
             &geometry_column,
             geometry_type,
             geometry_dimension,
             srs_id,
         )?;
-        let primary_key_column = column_specs.primary_key_column.clone();
         let other_columns = column_specs.other_columns;
 
         let insert_sql = GpkgLayer::build_insert_sql(layer_name, &geometry_column, &other_columns);
         let update_sql = GpkgLayer::build_update_sql(
             layer_name,
             &geometry_column,
-            &primary_key_column,
+            &primary_key.name,
             &other_columns,
         );
         let property_index_by_name =
@@ -337,7 +337,7 @@ impl Gpkg {
             is_read_only: self.read_only,
             layer_name: layer_name.to_string(),
             geometry_column,
-            primary_key_column,
+            primary_key,
             geometry_type,
             geometry_dimension,
             srs_id,
@@ -452,7 +452,10 @@ impl Gpkg {
             is_read_only: self.read_only,
             layer_name: layer_name.to_string(),
             geometry_column: geometry_column.to_string(),
-            primary_key_column: "fid".to_string(),
+            primary_key: ColumnSpec {
+                name: "fid".to_string(),
+                column_type: ColumnType::Integer,
+            },
             geometry_type,
             geometry_dimension,
             srs_id,
@@ -732,11 +735,11 @@ impl Gpkg {
             });
         }
 
-        let (primary_key_column, other_columns) = self.get_attribute_column_specs(table_name)?;
+        let (primary_key, other_columns) = self.get_attribute_column_specs(table_name)?;
 
         let insert_sql = GpkgAttributeTable::build_insert_sql(table_name, &other_columns);
         let update_sql =
-            GpkgAttributeTable::build_update_sql(table_name, &primary_key_column, &other_columns);
+            GpkgAttributeTable::build_update_sql(table_name, &primary_key.name, &other_columns);
         let property_index_by_name = Rc::new(GpkgAttributeTable::build_property_index_by_name(
             &other_columns,
         ));
@@ -745,7 +748,7 @@ impl Gpkg {
             conn: self.conn.clone(),
             is_read_only: self.read_only,
             table_name: table_name.to_string(),
-            primary_key_column,
+            primary_key,
             property_columns: other_columns,
             property_index_by_name,
             is_primary_key_assigned: self.is_primary_key_assigned(table_name)?,
@@ -821,7 +824,10 @@ impl Gpkg {
             conn: self.conn.clone(),
             is_read_only: self.read_only,
             table_name: table_name.to_string(),
-            primary_key_column: "fid".to_string(),
+            primary_key: ColumnSpec {
+                name: "fid".to_string(),
+                column_type: ColumnType::Integer,
+            },
             property_columns: column_specs.to_vec(),
             property_index_by_name,
             is_primary_key_assigned: true,
@@ -1173,7 +1179,7 @@ impl Gpkg {
     pub(crate) fn get_attribute_column_specs(
         &self,
         table_name: &str,
-    ) -> Result<(String, Vec<ColumnSpec>)> {
+    ) -> Result<(ColumnSpec, Vec<ColumnSpec>)> {
         let mut stmt = self.conn.prepare_cached(SQL_TABLE_COLUMNS)?;
 
         let column_specs = stmt.query_map([table_name], |row| {
@@ -1187,34 +1193,34 @@ impl Gpkg {
         let result: std::result::Result<Vec<(String, String, bool)>, _> = column_specs.collect();
         let result = result?;
         ensure_table_has_columns(table_name, &result)?;
-        let mut primary_key_column: Option<String> = None;
+        let mut primary_key: Option<ColumnSpec> = None;
         let mut other_columns = Vec::new();
         for (name, column_type_str, is_primary_key) in result {
+            let column_type = column_type_from_str(&column_type_str);
             if is_primary_key {
-                if primary_key_column.is_some() {
+                if primary_key.is_some() {
                     return Err(GpkgError::CompositePrimaryKeyUnsupported {
                         layer_name: table_name.to_string(),
                     });
                 }
-                primary_key_column = Some(name);
+                primary_key = Some(ColumnSpec { name, column_type });
                 continue;
             }
-            let column_type = column_type_from_str(&column_type_str);
             if column_type == crate::types::ColumnType::Geometry {
                 return Err(GpkgError::GeometryColumnInAttributeTable { column: name });
             }
             other_columns.push(ColumnSpec { name, column_type });
         }
 
-        let primary_key_column =
-            primary_key_column.ok_or_else(|| GpkgError::MissingPrimaryKeyColumn {
-                layer_name: table_name.to_string(),
-            })?;
+        let primary_key = primary_key.ok_or_else(|| GpkgError::MissingPrimaryKeyColumn {
+            layer_name: table_name.to_string(),
+        })?;
 
-        Ok((primary_key_column, other_columns))
+        Ok((primary_key, other_columns))
     }
 
-    /// Resolve the table columns and map SQLite types.
+    /// Resolve the table columns and map SQLite types. The primary key is returned with its type,
+    /// which `GpkgLayerMetadata` doesn't have.
     pub(crate) fn get_column_specs(
         &self,
         layer_name: &str,
@@ -1222,10 +1228,10 @@ impl Gpkg {
         geometry_type: GeometryTypeSpec,
         geometry_dimension: DimensionSpec,
         srs_id: i32,
-    ) -> Result<GpkgLayerMetadata> {
+    ) -> Result<(ColumnSpec, GpkgLayerMetadata)> {
         let mut stmt = self.conn.prepare_cached(SQL_TABLE_COLUMNS)?;
 
-        let mut primary_key_column: Option<String> = None;
+        let mut primary_key: Option<ColumnSpec> = None;
         let mut geometry_column_name: Option<String> = None;
         let column_specs = stmt.query_map([layer_name], |row| {
             let name: String = row.get(0)?;
@@ -1241,41 +1247,41 @@ impl Gpkg {
         ensure_table_has_columns(layer_name, &result)?;
         let mut other_columns = Vec::new();
         for (name, column_type_str, is_primary_key) in result {
+            let column_type = column_type_from_str(&column_type_str);
             if is_primary_key {
-                if primary_key_column.is_some() {
+                if primary_key.is_some() {
                     return Err(GpkgError::CompositePrimaryKeyUnsupported {
                         layer_name: layer_name.to_string(),
                     });
                 }
-                primary_key_column = Some(name.clone());
+                primary_key = Some(ColumnSpec { name, column_type });
                 continue;
             }
             if name == geometry_column {
                 geometry_column_name = Some(name.clone());
             } else {
-                let column_type = column_type_from_str(&column_type_str);
                 other_columns.push(ColumnSpec { name, column_type });
             }
         }
 
-        let primary_key_column =
-            primary_key_column.ok_or_else(|| GpkgError::MissingPrimaryKeyColumn {
-                layer_name: layer_name.to_string(),
-            })?;
+        let primary_key = primary_key.ok_or_else(|| GpkgError::MissingPrimaryKeyColumn {
+            layer_name: layer_name.to_string(),
+        })?;
 
         let geometry_column =
             geometry_column_name.ok_or_else(|| GpkgError::MissingGeometryColumn {
                 layer_name: layer_name.to_string(),
             })?;
 
-        Ok(GpkgLayerMetadata {
-            primary_key_column,
+        let metadata = GpkgLayerMetadata {
+            primary_key_column: primary_key.name.clone(),
             geometry_column,
             geometry_type,
             geometry_dimension,
             srs_id,
             other_columns,
-        })
+        };
+        Ok((primary_key, metadata))
     }
 
     /// Resolve the geometry column metadata and SRS information for a layer.

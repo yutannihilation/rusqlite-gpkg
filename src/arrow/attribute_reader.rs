@@ -82,12 +82,9 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                 range,
             )
         })?;
-        let columns = super::columns_with_primary_key(
-            gpkg,
-            table.table_name(),
-            table.primary_key_column(),
-            &property_columns,
-        )?;
+        let columns: Vec<_> = std::iter::once(table.primary_key().clone())
+            .chain(property_columns)
+            .collect();
         let schema_ref = Self::construct_arrow_schema(&columns);
 
         Ok(Self {
@@ -131,7 +128,7 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
             })
             .collect();
 
-        super::mark_primary_key(&mut fields[0]);
+        super::mark_primary_key(Arc::make_mut(&mut fields[0]));
         Arc::new(arrow_schema::Schema::new(fields))
     }
 
