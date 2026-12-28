@@ -554,12 +554,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The record batches don't contain the primary key by default. To get it as the
-first column, call `with_primary_key()`:
-
-```rs
-let reader = ArrowGpkgReader::new(&gpkg, "points", 1024)?.with_primary_key();
-```
+The first column is the primary key (usually `fid`), and the last one is the
+geometry. The Arrow writers store this primary key as the `fid` of the new
+layer, so a copy keeps the ids. An id can't be written twice, so remove the
+column (e.g. `batch.remove_column(0)`) to combine layers whose ids overlap.
 
 ### Arrow writer
 

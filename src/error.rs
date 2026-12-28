@@ -68,8 +68,8 @@ pub enum GpkgError {
     /// Layer schema has no primary key column.
     MissingPrimaryKeyColumn { layer_name: String },
     /// A row has no usable ID, because its primary key is not an integer (e.g., text or NULL).
-    /// Of the readers of this crate, only the Arrow ones support such keys, as long as they
-    /// don't return the ID (`with_primary_key()`).
+    /// Of the readers of this crate, only the Arrow ones support such keys, which they
+    /// return as they are.
     NonIntegerPrimaryKey {
         column: String,
         actual: rusqlite::types::Type,

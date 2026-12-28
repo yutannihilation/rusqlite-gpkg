@@ -5,13 +5,18 @@ use super::{check_same_columns, extract_value, field_to_column_spec};
 use crate::Gpkg;
 use crate::error::Result;
 use crate::gpkg::GpkgAttributeTable;
-use crate::types::ColumnSpec;
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage attribute table (no geometry).
 ///
 /// `ArrowGpkgAttributeWriter` creates a new GeoPackage attribute table from the
 /// Arrow schema of the first batch and then inserts rows from each batch written
 /// via [`write`][Self::write].
+///
+/// A column that the readers of this crate marked as the primary key is stored as the `fid` of the
+/// new table, if it is an integer, so a copy keeps the ids. An id that is already in the table is an
+/// error. Without such a column, SQLite assigns the ids. Any other column named `fid` is an error,
+/// too, because it conflicts with the primary key. To use one of your own as the primary key, set
+/// `rusqlite_gpkg:primary_key` to `true` in the metadata of the field.
 ///
 /// All batches must have the same columns as the first one: the same names and
 /// GeoPackage column types in the same order. Otherwise, [`write`][Self::write]
@@ -40,6 +45,8 @@ struct AttributeWriterState {
     /// The schema of the first batch, which the following ones must match.
     schema: SchemaRef,
     insert_sql: String,
+    /// Column indices in the Arrow schema of the columns to insert: the primary key, if any, and
+    /// the property columns.
     col_indices: Vec<usize>,
 }
 
@@ -82,19 +89,33 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     }
 
     fn initialize(&self, schema: SchemaRef) -> Result<AttributeWriterState> {
-        let property_columns = build_property_columns(&schema)?;
+        let primary_key_index = super::primary_key_index(&schema);
+        let property_col_indices: Vec<usize> = (0..schema.fields().len())
+            .filter(|&i| Some(i) != primary_key_index)
+            .collect();
+        let property_columns = property_col_indices
+            .iter()
+            .map(|&i| field_to_column_spec(schema.field(i)))
+            .collect::<Result<Vec<_>>>()?;
 
-        self.gpkg
+        let table = self
+            .gpkg
             .create_attribute_table(&self.table_name, &property_columns)?;
 
-        let insert_sql = GpkgAttributeTable::build_insert_sql(&self.table_name, &property_columns);
-
-        let col_indices: Vec<usize> = (0..schema.fields().len()).collect();
+        let insert_columns = super::columns_to_insert(
+            primary_key_index,
+            table.primary_key_column(),
+            property_columns,
+        );
+        let insert_sql = GpkgAttributeTable::build_insert_sql(&self.table_name, &insert_columns);
 
         Ok(AttributeWriterState {
             schema,
             insert_sql,
-            col_indices,
+            col_indices: primary_key_index
+                .into_iter()
+                .chain(property_col_indices)
+                .collect(),
         })
     }
 
@@ -115,14 +136,6 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
         }
         Ok(())
     }
-}
-
-fn build_property_columns(schema: &SchemaRef) -> Result<Vec<ColumnSpec>> {
-    schema
-        .fields()
-        .iter()
-        .map(|field| field_to_column_spec(field))
-        .collect()
 }
 
 #[cfg(all(test, feature = "arrow"))]
@@ -160,10 +173,10 @@ mod tests {
         let read_batch = reader.next().unwrap()?;
 
         assert_eq!(read_batch.num_rows(), 2);
-        assert_eq!(read_batch.num_columns(), 2);
+        assert_eq!(read_batch.num_columns(), 3);
 
         let names = read_batch
-            .column(0)
+            .column(1)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
@@ -171,7 +184,7 @@ mod tests {
         assert_eq!(names.value(1), "beta");
 
         let values = read_batch
-            .column(1)
+            .column(2)
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();

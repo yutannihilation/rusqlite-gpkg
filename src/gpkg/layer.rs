@@ -755,7 +755,7 @@ impl GpkgLayer {
 }
 
 /// Read the primary key of a row as its ID.
-pub(crate) fn read_id(row: &rusqlite::Row<'_>, index: usize) -> Result<i64> {
+pub(super) fn read_id(row: &rusqlite::Row<'_>, index: usize) -> Result<i64> {
     match row.get_ref(index)? {
         rusqlite::types::ValueRef::Integer(id) => Ok(id),
         other => Err(GpkgError::NonIntegerPrimaryKey {

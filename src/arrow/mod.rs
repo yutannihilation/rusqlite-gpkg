@@ -24,9 +24,16 @@
 //!
 //! ## Primary key
 //!
-//! The record batches don't contain the primary key by default. To get it as the first column,
-//! call [`ArrowGpkgReader::with_primary_key`] or
-//! [`ArrowGpkgAttributeReader::with_primary_key`][attribute_reader::ArrowGpkgAttributeReader::with_primary_key].
+//! The first column of the record batches is the primary key of the table, usually `fid`. Its type
+//! is that of any other column: `Int64` for an integer key, and, for example, `Utf8` for a text
+//! one. The readers mark it with the field metadata `rusqlite_gpkg:primary_key` = `true`.
+//!
+//! The writers store an integer column with this mark as the primary key of the new table, so a
+//! copy keeps the ids. Its name is always `fid`, whatever that of the column is. SQLite assigns an
+//! id where the column is null, or to all rows if there is no such column.
+//!
+//! To let SQLite assign new ids, for example when the ids of two sources overlap, remove the column
+//! with `RecordBatch::project()` or `RecordBatch::remove_column()`.
 //!
 //! ## Geometry handling
 //!
@@ -61,9 +68,11 @@ pub mod attribute_writer;
 pub mod reader;
 pub mod writer;
 
-use crate::ogc_sql::SQL_SELECT_GPKG_SPATIAL_REF_SYS;
+use crate::conversions::column_type_from_str;
+use crate::ogc_sql::{SQL_PRIMARY_KEY_TYPE, SQL_SELECT_GPKG_SPATIAL_REF_SYS};
 use crate::types::{ColumnSpec, ColumnType};
 use crate::{Gpkg, GpkgError, ValueRef};
+use arrow_schema::FieldRef;
 use geoarrow_array::builder::WkbBuilder;
 use geoarrow_schema::{Crs, Metadata, WkbType};
 use rusqlite::OptionalExtension;
@@ -127,20 +136,61 @@ pub(crate) fn wkb_builder(wkb_type: &WkbType, batch_size: usize) -> WkbBuilder<i
     )
 }
 
-/// Add the field of the primary key before the others.
-fn prepend_primary_key(
-    schema: &arrow_schema::Schema,
+/// The key of the field metadata that marks the primary key. The value is `true`.
+const PRIMARY_KEY_METADATA_KEY: &str = "rusqlite_gpkg:primary_key";
+
+/// The columns of the record batches that a reader returns, except the geometry column of a layer:
+/// the primary key and the property columns.
+fn columns_with_primary_key(
+    gpkg: &Gpkg,
+    table_name: &str,
     primary_key_column: &str,
-) -> arrow_schema::SchemaRef {
-    let primary_key = arrow_schema::Field::new(
-        primary_key_column,
-        arrow_schema::DataType::Int64,
-        // A NULL is an error, as for the ID of a feature.
-        false,
-    );
-    let mut fields = schema.fields().to_vec();
-    fields.insert(0, Arc::new(primary_key));
-    Arc::new(arrow_schema::Schema::new(fields))
+    property_columns: &[ColumnSpec],
+) -> crate::Result<Vec<ColumnSpec>> {
+    let declared_type: String = gpkg
+        .conn
+        .query_row(SQL_PRIMARY_KEY_TYPE, [table_name], |row| row.get(0))?;
+    let primary_key = ColumnSpec {
+        name: primary_key_column.to_string(),
+        column_type: column_type_from_str(&declared_type),
+    };
+    Ok(std::iter::once(primary_key)
+        .chain(property_columns.iter().cloned())
+        .collect())
+}
+
+/// Mark a field as the primary key, so that the writers can tell it from the property columns.
+fn mark_primary_key(field: &mut FieldRef) {
+    let field = Arc::make_mut(field);
+    let mut metadata = field.metadata().clone();
+    metadata.insert(PRIMARY_KEY_METADATA_KEY.to_string(), "true".to_string());
+    field.set_metadata(metadata);
+}
+
+/// Find the column to store as the primary key: the one that a reader marked, if it is an integer.
+/// The primary key of a new table is always an integer, so another one is a property column.
+fn primary_key_index(schema: &arrow_schema::Schema) -> Option<usize> {
+    schema.fields().iter().position(|field| {
+        field
+            .metadata()
+            .get(PRIMARY_KEY_METADATA_KEY)
+            .is_some_and(|value| value == "true")
+            && arrow_type_to_column_type(field.data_type()) == Some(ColumnType::Integer)
+    })
+}
+
+/// The columns that a writer inserts into a new table, except the geometry column of a layer: the
+/// primary key, if the batches have it, and the property columns.
+fn columns_to_insert(
+    primary_key_index: Option<usize>,
+    primary_key_column: &str,
+    property_columns: Vec<ColumnSpec>,
+) -> Vec<ColumnSpec> {
+    let primary_key = primary_key_index.map(|_| ColumnSpec {
+        name: primary_key_column.to_string(),
+        column_type: ColumnType::Integer,
+    });
+    primary_key.into_iter().chain(property_columns).collect()
 }
 
 /// The GeoPackage type to store an Arrow type as, or `None` if the Arrow type is not supported.
@@ -214,7 +264,7 @@ fn check_same_columns(
 
 /// Get the primary key of a row, to read the next batch from there.
 ///
-/// It can be of any type, unless the batches contain it. SQLite allows
+/// It can be of any type, not only an integer. SQLite allows
 /// NULL in a primary key other than `INTEGER PRIMARY KEY`, but nothing comes
 /// after NULL in a comparison, so the remaining rows would be lost silently.
 fn non_null_primary_key(
@@ -366,13 +416,20 @@ pub(crate) fn wkb_geometry_builder(epsg_code: u32, capacity: usize) -> WkbBuilde
 
 #[cfg(test)]
 mod tests {
-    use super::extract_value;
+    use super::{PRIMARY_KEY_METADATA_KEY, extract_value, mark_primary_key};
     use crate::params;
     use crate::types::DimensionSpec;
-    use crate::{ArrowGpkgReader, ArrowGpkgWriter, Gpkg, GpkgError, Result};
-    use arrow_array::{RecordBatchReader, UInt64Array};
+    use crate::{
+        ArrowGpkgAttributeReader, ArrowGpkgAttributeWriter, ArrowGpkgReader, ArrowGpkgWriter, Gpkg,
+        GpkgError, Result,
+    };
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, RecordBatchReader, UInt64Array};
+    use arrow_schema::{DataType, Field, Schema};
     use geo_types::Point;
     use geoarrow_schema::{Crs, CrsType, Metadata};
+    use std::sync::Arc;
     use wkb::reader::GeometryType;
 
     const LOCAL_WKT: &str = r#"LOCAL_CS["Site grid",UNIT["metre",1]]"#;
@@ -395,7 +452,7 @@ mod tests {
         let batch = reader.next().expect("one batch")?;
         assert_eq!(schema, batch.schema());
 
-        Ok(Metadata::try_from(schema.field(0))?.crs().clone())
+        Ok(Metadata::try_from(schema.field(1))?.crs().clone())
     }
 
     fn projjson_id(crs: &Crs) -> &serde_json::Value {
@@ -483,7 +540,7 @@ mod tests {
         )?;
 
         let schema = ArrowGpkgReader::new(&gpkg, "points", 10)?.schema();
-        let metadata = Metadata::try_from(schema.field(0))?;
+        let metadata = Metadata::try_from(schema.field(1))?;
         assert_eq!(metadata.crs(), &Crs::from_srid("4326".to_string()));
         Ok(())
     }
@@ -511,6 +568,167 @@ mod tests {
         let target = Gpkg::open_in_memory()?;
         ArrowGpkgWriter::new(&target, "copy")?.write(&batch)?;
         assert_eq!(target.get_layer("copy")?.srs_id(), -1);
+        Ok(())
+    }
+
+    /// A layer and an attribute table with the ids 5, 7, and 20, and a table with a text key.
+    fn gpkg_with_keys() -> Result<Gpkg> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326), ('attrs', 'attributes', 'attrs', NULL),
+                    ('texts', 'attributes', 'texts', NULL);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);
+             -- The key is not the first column.
+             CREATE TABLE pts (name TEXT, geom POINT, code INTEGER PRIMARY KEY);
+             CREATE TABLE attrs (name TEXT, code INTEGER PRIMARY KEY);
+             CREATE TABLE texts (name TEXT, code VARCHAR(36) PRIMARY KEY);
+             INSERT INTO pts (name, code) VALUES ('a', 5), ('b', 7), ('c', 20);
+             INSERT INTO attrs VALUES ('a', 5), ('b', 7), ('c', 20);
+             INSERT INTO texts VALUES ('a', 'x'), ('b', 'y');",
+        )?;
+        Ok(gpkg)
+    }
+
+    fn read_ids(gpkg: &Gpkg, table_name: &str) -> Result<Vec<(i64, String)>> {
+        let sql = format!("SELECT fid, name FROM {table_name} ORDER BY fid");
+        let mut stmt = gpkg.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn rows(ids: [i64; 3]) -> Vec<(i64, String)> {
+        ids.into_iter()
+            .zip(["a", "b", "c"].map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn primary_key_is_the_first_column() -> Result<()> {
+        let gpkg = gpkg_with_keys()?;
+        let schemas = [
+            (
+                ArrowGpkgReader::new(&gpkg, "pts", 2)?.schema(),
+                DataType::Int64,
+            ),
+            (
+                ArrowGpkgAttributeReader::new(&gpkg, "attrs", 2)?.schema(),
+                DataType::Int64,
+            ),
+            (
+                ArrowGpkgAttributeReader::new(&gpkg, "texts", 2)?.schema(),
+                DataType::Utf8,
+            ),
+        ];
+        for (schema, data_type) in schemas {
+            assert_eq!(schema.field(0).name(), "code");
+            assert_eq!(schema.field(0).data_type(), &data_type);
+            assert_eq!(schema.field(1).name(), "name");
+            let is_marked = |i| {
+                let field: &Field = schema.field(i);
+                field.metadata().get(PRIMARY_KEY_METADATA_KEY).is_some()
+            };
+            assert!(is_marked(0));
+            assert!(!is_marked(1));
+        }
+
+        let batch = ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap()?;
+        assert_eq!(
+            batch.column(0).as_primitive::<Int64Type>().values(),
+            &[5, 7, 20]
+        );
+        let batch = ArrowGpkgAttributeReader::new(&gpkg, "texts", 10)?
+            .next()
+            .unwrap()?;
+        let keys: Vec<_> = batch
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .collect();
+        assert_eq!(keys, ["x", "y"]);
+        Ok(())
+    }
+
+    #[test]
+    fn copies_keep_the_ids() -> Result<()> {
+        let gpkg = gpkg_with_keys()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "pts_copy")?;
+        for batch in ArrowGpkgReader::new(&gpkg, "pts", 2)? {
+            writer.write(&batch?)?;
+        }
+        let mut writer = ArrowGpkgAttributeWriter::new(&gpkg, "attrs_copy")?;
+        for batch in ArrowGpkgAttributeReader::new(&gpkg, "attrs", 2)? {
+            writer.write(&batch?)?;
+        }
+
+        assert_eq!(read_ids(&gpkg, "pts_copy")?, rows([5, 7, 20]));
+        assert_eq!(read_ids(&gpkg, "attrs_copy")?, rows([5, 7, 20]));
+        // The key is not stored as a property, too.
+        let layer = gpkg.get_layer("pts_copy")?;
+        assert_eq!(layer.property_columns().len(), 1);
+        // SQLite continues from the last id.
+        layer.insert(Point::new(1.0, 2.0), params!["d"])?;
+        assert_eq!(read_ids(&gpkg, "pts_copy")?[3].0, 21);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_ids_are_an_error_unless_removed() -> Result<()> {
+        let gpkg = gpkg_with_keys()?;
+        let mut batch = ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "with_ids")?;
+        writer.write(&batch)?;
+        assert!(matches!(writer.write(&batch), Err(GpkgError::Sql(_))));
+        assert_eq!(read_ids(&gpkg, "with_ids")?, rows([5, 7, 20]));
+
+        batch.remove_column(0);
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "without_ids")?;
+        writer.write(&batch)?;
+        writer.write(&batch)?;
+        let expected = [rows([1, 2, 3]), rows([4, 5, 6])].concat();
+        assert_eq!(read_ids(&gpkg, "without_ids")?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn text_primary_key_is_copied_as_a_property() -> Result<()> {
+        let gpkg = gpkg_with_keys()?;
+        let batch = ArrowGpkgAttributeReader::new(&gpkg, "texts", 10)?
+            .next()
+            .unwrap()?;
+        ArrowGpkgAttributeWriter::new(&gpkg, "copy")?.write(&batch)?;
+
+        let rows = gpkg.get_attribute_table("copy")?.rows()?;
+        assert_eq!(rows[1].id(), 2);
+        assert!(rows[1].properties().iter().eq(params!["y", "b"]));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_marked_column_is_the_primary_key() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let batch = |field: Field| {
+            let ids: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), None]));
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![ids]).unwrap()
+        };
+
+        let field = Field::new("fid", DataType::Int64, true);
+        let err = ArrowGpkgAttributeWriter::new(&gpkg, "unmarked")?
+            .write(&batch(field.clone()))
+            .expect_err("two columns named fid");
+        assert!(err.to_string().contains("duplicate column name"), "{err}");
+
+        // SQLite assigns an id to the null.
+        let mut field = Arc::new(field);
+        mark_primary_key(&mut field);
+        ArrowGpkgAttributeWriter::new(&gpkg, "marked")?
+            .write(&batch(Arc::unwrap_or_clone(field)))?;
+        let rows = gpkg.get_attribute_table("marked")?.rows()?;
+        assert_eq!(
+            rows.iter().map(|row| row.id()).collect::<Vec<_>>(),
+            [10, 11]
+        );
         Ok(())
     }
 }
