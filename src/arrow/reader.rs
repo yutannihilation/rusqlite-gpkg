@@ -89,16 +89,16 @@ impl<'a> ArrowGpkgReader<'a> {
                     crate::ColumnType::Boolean => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Boolean, true)
                     }
-                    crate::ColumnType::Varchar => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
-                    }
                     crate::ColumnType::Double => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Float64, true)
                     }
                     crate::ColumnType::Integer => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Int64, true)
                     }
-                    crate::ColumnType::Date | crate::ColumnType::Datetime => {
+                    crate::ColumnType::Varchar
+                    | crate::ColumnType::Date
+                    | crate::ColumnType::Datetime
+                    | crate::ColumnType::Other => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
                     }
                     crate::ColumnType::Blob => {
@@ -117,6 +117,9 @@ impl<'a> ArrowGpkgReader<'a> {
     }
 
     fn create_record_batch_builder(&self) -> GpkgRecordBatchBuilder {
+        let string_builder = || {
+            arrow_array::builder::StringBuilder::with_capacity(self.batch_size, 8 * self.batch_size)
+        };
         let builders: Vec<GpkgArrayBuilder> = self
             .property_columns
             .iter()
@@ -124,24 +127,16 @@ impl<'a> ArrowGpkgReader<'a> {
                 crate::ColumnType::Boolean => GpkgArrayBuilder::Boolean(
                     arrow_array::builder::BooleanBuilder::with_capacity(self.batch_size),
                 ),
-                crate::ColumnType::Varchar => {
-                    GpkgArrayBuilder::Varchar(arrow_array::builder::StringBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ))
-                }
+                crate::ColumnType::Varchar
+                | crate::ColumnType::Date
+                | crate::ColumnType::Datetime => GpkgArrayBuilder::Varchar(string_builder()),
+                crate::ColumnType::Other => GpkgArrayBuilder::Other(string_builder()),
                 crate::ColumnType::Double => GpkgArrayBuilder::Double(
                     arrow_array::builder::Float64Builder::with_capacity(self.batch_size),
                 ),
                 crate::ColumnType::Integer => GpkgArrayBuilder::Integer(
                     arrow_array::builder::Int64Builder::with_capacity(self.batch_size),
                 ),
-                crate::ColumnType::Date | crate::ColumnType::Datetime => {
-                    GpkgArrayBuilder::Varchar(arrow_array::builder::StringBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ))
-                }
                 crate::ColumnType::Blob => {
                     GpkgArrayBuilder::Blob(arrow_array::builder::BinaryBuilder::with_capacity(
                         self.batch_size,
@@ -229,6 +224,8 @@ enum GpkgArrayBuilder {
     Double(arrow_array::builder::Float64Builder),
     Integer(arrow_array::builder::Int64Builder),
     Blob(arrow_array::builder::BinaryBuilder),
+    /// A `ColumnType::Other` column, whose values are converted to strings.
+    Other(arrow_array::builder::StringBuilder),
     // Note: Since WkbBuilder doesn't implement ArrayBuilder trait, we cannot use Box<dyn ArrayBuilder> to unify this
     Geometry(WkbBuilder<i32>),
 }
@@ -259,9 +256,11 @@ impl GpkgArrayBuilder {
             GpkgArrayBuilder::Double(builder) => match value {
                 rusqlite::types::Value::Null => builder.append_null(),
                 rusqlite::types::Value::Real(f) => builder.append_value(f),
+                // NUMERIC and DECIMAL columns store whole numbers as integers.
+                rusqlite::types::Value::Integer(i) => builder.append_value(i as f64),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
-                        expected: "REAL or NULL",
+                        expected: "REAL, INTEGER, or NULL",
                         actual: rusqlite_value_type_name(&other),
                     });
                 }
@@ -286,6 +285,9 @@ impl GpkgArrayBuilder {
                     });
                 }
             },
+            GpkgArrayBuilder::Other(builder) => {
+                builder.append_option(super::value_to_string(value))
+            }
             GpkgArrayBuilder::Geometry(builder) => match value {
                 rusqlite::types::Value::Null => builder
                     .push_wkb(None)
@@ -317,11 +319,10 @@ struct GpkgRecordBatchBuilder {
 
 impl GpkgRecordBatchBuilder {
     pub(crate) fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
-        let n = self.builders.len();
-        for i in 0..n {
+        for (i, builder) in self.builders.iter_mut().enumerate() {
             let column_index = i + 2;
             match row.get::<usize, rusqlite::types::Value>(column_index) {
-                Ok(v) => self.builders[i].push(v)?,
+                Ok(v) => builder.push(v)?,
                 Err(e) => return Err(GpkgError::Sql(e)),
             }
         }
@@ -358,7 +359,7 @@ impl GpkgRecordBatchBuilder {
                 GpkgArrayBuilder::Boolean(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
-                GpkgArrayBuilder::Varchar(mut builder) => {
+                GpkgArrayBuilder::Varchar(mut builder) | GpkgArrayBuilder::Other(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 GpkgArrayBuilder::Double(mut builder) => {
@@ -493,8 +494,8 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("int array");
 
-        assert_eq!(active.value(0), true);
-        assert_eq!(active.value(1), false);
+        assert!(active.value(0));
+        assert!(!active.value(1));
         assert_eq!(name.value(0), "alpha");
         assert_eq!(name.value(1), "beta");
         assert_eq!(score.value(0), 1.25);
@@ -677,6 +678,71 @@ mod tests {
         assert_eq!(reader.next().unwrap()?.num_rows(), 2);
         assert_eq!(reader.next().unwrap()?.num_rows(), 1);
         assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_columns_of_other_type_as_strings() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);
+             CREATE TABLE pts (fid INTEGER PRIMARY KEY, geom POINT, extra, size BIGINT);
+             INSERT INTO pts (extra, size)
+             VALUES (1, 10), (2.0, 20), ('text', 30), (NULL, 40), (x'00AF', 50);",
+        )?;
+
+        let batch = ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap()?;
+        let extra = batch.column(0).as_any().downcast_ref::<StringArray>();
+        assert_eq!(
+            extra.unwrap().iter().collect::<Vec<_>>(),
+            [Some("1"), Some("2.0"), Some("text"), None, Some("00AF")]
+        );
+        let size = batch.column(1).as_any().downcast_ref::<Int64Array>();
+        assert_eq!(size.unwrap().values(), &[10, 20, 30, 40, 50]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn copies_columns_of_types_unknown_to_geopackage() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);
+             CREATE TABLE pts (fid INTEGER PRIMARY KEY, geom POINT,
+                               price DECIMAL(10, 2), flag BOOL, span INTERVAL);
+             INSERT INTO pts (price, flag, span) VALUES (9, 1, '1 day'), (10.5, 0, 2);",
+        )?;
+
+        let batch = ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap()?;
+        crate::ArrowGpkgWriter::new(&gpkg, "copy")?.write(&batch)?;
+
+        let copy = gpkg.get_layer("copy")?;
+        let types: Vec<_> = copy
+            .property_columns
+            .iter()
+            .map(|c| c.column_type)
+            .collect();
+        assert_eq!(
+            types,
+            [ColumnType::Double, ColumnType::Boolean, ColumnType::Varchar]
+        );
+        let features = copy.features()?;
+        assert!(
+            features[0]
+                .properties()
+                .iter()
+                .eq(params![9.0, true, "1 day"])
+        );
+        assert!(
+            features[1]
+                .properties()
+                .iter()
+                .eq(params![10.5, false, "2"])
+        );
         Ok(())
     }
 }

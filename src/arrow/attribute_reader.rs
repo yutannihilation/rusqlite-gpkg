@@ -60,16 +60,16 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                     crate::ColumnType::Boolean => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Boolean, true)
                     }
-                    crate::ColumnType::Varchar => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
-                    }
                     crate::ColumnType::Double => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Float64, true)
                     }
                     crate::ColumnType::Integer => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Int64, true)
                     }
-                    crate::ColumnType::Date | crate::ColumnType::Datetime => {
+                    crate::ColumnType::Varchar
+                    | crate::ColumnType::Date
+                    | crate::ColumnType::Datetime
+                    | crate::ColumnType::Other => {
                         arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
                     }
                     crate::ColumnType::Blob => {
@@ -88,6 +88,9 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
     }
 
     fn create_record_batch_builder(&self) -> AttributeRecordBatchBuilder {
+        let string_builder = || {
+            arrow_array::builder::StringBuilder::with_capacity(self.batch_size, 8 * self.batch_size)
+        };
         let builders: Vec<AttributeArrayBuilder> = self
             .property_columns
             .iter()
@@ -97,12 +100,8 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                 ),
                 crate::ColumnType::Varchar
                 | crate::ColumnType::Date
-                | crate::ColumnType::Datetime => AttributeArrayBuilder::Varchar(
-                    arrow_array::builder::StringBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ),
-                ),
+                | crate::ColumnType::Datetime => AttributeArrayBuilder::Varchar(string_builder()),
+                crate::ColumnType::Other => AttributeArrayBuilder::Other(string_builder()),
                 crate::ColumnType::Double => AttributeArrayBuilder::Double(
                     arrow_array::builder::Float64Builder::with_capacity(self.batch_size),
                 ),
@@ -189,6 +188,8 @@ enum AttributeArrayBuilder {
     Double(arrow_array::builder::Float64Builder),
     Integer(arrow_array::builder::Int64Builder),
     Blob(arrow_array::builder::BinaryBuilder),
+    /// A `ColumnType::Other` column, whose values are converted to strings.
+    Other(arrow_array::builder::StringBuilder),
 }
 
 fn rusqlite_value_type_name(value: &rusqlite::types::Value) -> &'static str {
@@ -227,9 +228,11 @@ impl AttributeArrayBuilder {
             AttributeArrayBuilder::Double(builder) => match value {
                 rusqlite::types::Value::Null => builder.append_null(),
                 rusqlite::types::Value::Real(f) => builder.append_value(f),
+                // NUMERIC and DECIMAL columns store whole numbers as integers.
+                rusqlite::types::Value::Integer(i) => builder.append_value(i as f64),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
-                        expected: "REAL or NULL",
+                        expected: "REAL, INTEGER, or NULL",
                         actual: rusqlite_value_type_name(&other),
                     });
                 }
@@ -244,6 +247,9 @@ impl AttributeArrayBuilder {
                     });
                 }
             },
+            AttributeArrayBuilder::Other(builder) => {
+                builder.append_option(super::value_to_string(value))
+            }
             AttributeArrayBuilder::Blob(builder) => match value {
                 rusqlite::types::Value::Null => builder.append_null(),
                 rusqlite::types::Value::Blob(b) => builder.append_value(b),
@@ -285,7 +291,8 @@ impl AttributeRecordBatchBuilder {
                 AttributeArrayBuilder::Boolean(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
-                AttributeArrayBuilder::Varchar(mut builder) => {
+                AttributeArrayBuilder::Varchar(mut builder)
+                | AttributeArrayBuilder::Other(mut builder) => {
                     arrow_array::builder::ArrayBuilder::finish(&mut builder)
                 }
                 AttributeArrayBuilder::Double(mut builder) => {
@@ -312,7 +319,7 @@ mod tests {
     use crate::gpkg::Gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType};
-    use arrow_array::{Int64Array, StringArray};
+    use arrow_array::{Float64Array, Int64Array, StringArray};
     use arrow_schema::DataType;
 
     #[test]
@@ -407,6 +414,31 @@ mod tests {
         assert_eq!(reader.next().unwrap()?.num_rows(), 2);
         assert_eq!(reader.next().unwrap()?.num_rows(), 1);
         assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_columns_of_other_type_as_strings() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier)
+             VALUES ('attrs', 'attributes', 'attrs');
+             CREATE TABLE attrs (fid INTEGER PRIMARY KEY, extra JSON, size NUMERIC);
+             INSERT INTO attrs (extra, size) VALUES (1, 1), (2.5, 2.5), ('text', NULL), (x'0A', 4);",
+        )?;
+
+        let mut reader = ArrowGpkgAttributeReader::new(&gpkg, "attrs", 10)?;
+        let batch = reader.next().unwrap()?;
+        let extra = batch.column(0).as_any().downcast_ref::<StringArray>();
+        assert_eq!(
+            extra.unwrap().iter().collect::<Vec<_>>(),
+            [Some("1"), Some("2.5"), Some("text"), Some("0A")]
+        );
+        let size = batch.column(1).as_any().downcast_ref::<Float64Array>();
+        assert_eq!(
+            size.unwrap().iter().collect::<Vec<_>>(),
+            [Some(1.0), Some(2.5), None, Some(4.0)]
+        );
         Ok(())
     }
 }

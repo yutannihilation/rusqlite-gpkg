@@ -12,6 +12,11 @@ pub enum ColumnType {
     /// UTF-8 text column.
     Varchar,
     /// Floating point column (SQLite REAL).
+    ///
+    /// A column declared as `NUMERIC` or `DECIMAL`, which files written by other
+    /// tools have, is of this type as well. SQLite stores the whole numbers of
+    /// such a column as integers, so they are returned as
+    /// [`Value::Integer`](crate::Value::Integer), which also converts to `f64`.
     Double,
     /// Integer column (SQLite INTEGER).
     Integer,
@@ -23,6 +28,16 @@ pub enum ColumnType {
     Date,
     /// ISO 8601 date-time stored as TEXT (`YYYY-MM-DDTHH:MM:SS.SSSZ`).
     Datetime,
+    /// Column whose declared type does not tell what the values are, such as
+    /// `TIMESTAMP`, `JSON`, or no type at all.
+    ///
+    /// These are not GeoPackage types, but files written by other tools have
+    /// them. Each value is returned as it is stored, so the rows of one column
+    /// can have different variants of [`Value`](crate::Value). The Arrow
+    /// readers return the values as strings, and BLOBs in hexadecimal.
+    ///
+    /// This is only for reading: a table cannot be created with such a column.
+    Other,
 }
 
 /// Column definition used when creating or describing layer properties.
@@ -1245,9 +1260,10 @@ mod tests {
         #[cfg(target_pointer_width = "64")]
         assert!(is_out_of_range(Value::try_from(usize::MAX)));
 
+        let optional: Option<u64> = Some(8);
         let params: &[Value] = crate::params![
             Value::try_from(7_u64)?,
-            Some(8_u64).map(Value::try_from).transpose()?,
+            optional.map(Value::try_from).transpose()?,
         ];
         assert_eq!(params, [Value::Integer(7), Value::Integer(8)]);
         Ok(())
