@@ -31,13 +31,13 @@ impl Bounds {
     }
 }
 
-struct BoundsAccumulator {
+pub(crate) struct BoundsAccumulator {
     bounds: Bounds,
     is_empty: bool,
 }
 
 impl BoundsAccumulator {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             bounds: Bounds {
                 minx: f64::INFINITY,
@@ -49,7 +49,7 @@ impl BoundsAccumulator {
         }
     }
 
-    fn finish(self) -> Option<Bounds> {
+    pub(crate) fn finish(self) -> Option<Bounds> {
         if self.is_empty {
             return None;
         }
@@ -119,7 +119,10 @@ impl BoundsAccumulator {
         }
     }
 
-    fn add_coords<C: CoordTrait<T = f64>>(&mut self, coords: impl IntoIterator<Item = C>) {
+    pub(crate) fn add_coords<C: CoordTrait<T = f64>>(
+        &mut self,
+        coords: impl IntoIterator<Item = C>,
+    ) {
         // Use a local copy and plain comparisons instead of `f64::min()` and
         // `f64::max()` so that this is compiled into a tight loop. A comparison with
         // NaN is always false, so NaN is ignored.

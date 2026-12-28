@@ -35,7 +35,7 @@ pub use maybe_geometry::MaybeGeometry;
 pub use tile::GpkgTile;
 pub use tile_pyramid::GpkgTilePyramid;
 
-#[cfg(all(test, feature = "arrow"))]
+#[cfg(test)]
 pub(crate) use feature::tests::{coords, raw_wkb};
 pub(crate) use feature::{
     blob_to_wkb, geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_to_wkb,

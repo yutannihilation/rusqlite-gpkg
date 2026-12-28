@@ -6,6 +6,7 @@
 - `src/types.rs` defines shared GeoPackage types (`Value`, column specs, metadata).
 - `src/conversions.rs` handles conversions between rusqlite values, GeoPackage values, and WKB.
 - `src/bounds.rs` computes the XY bounding box of geometries.
+- `src/curve.rs` computes the XY bounding box of WKB that contains curves, which the `wkb` crate cannot parse.
 - `src/ogc_sql.rs` holds GeoPackage SQL schema constants and query builders.
 - `src/sql_functions.rs` registers SQLite spatial helper functions.
 - `src/rtree.rs` builds the R-tree spatial index in bulk, writing SQLite's R-tree shadow tables directly.

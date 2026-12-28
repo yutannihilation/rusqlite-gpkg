@@ -1361,9 +1361,9 @@ fn ensure_table_has_columns<T>(table_name: &str, columns: &[T]) -> Result<()> {
 pub(crate) mod tests {
     use super::Gpkg;
     use crate::error::GpkgError;
-    use crate::gpkg::feature::tests::{coords, raw_wkb};
     use crate::gpkg::layer::tests::create_points;
     use crate::gpkg::transaction::tests::TempFile;
+    use crate::gpkg::{coords, raw_wkb};
     use crate::ogc_sql::initialize_gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec, TileMatrixSet};
@@ -2103,8 +2103,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Create a `MULTISURFACE` layer `surfaces` with a curve whose envelope is
-    /// from (0, 0) to (2, 2) as row 1.
+    /// Create a `MULTISURFACE` layer `surfaces` with a curve as row 1: a circle whose
+    /// bounding box is from (0, 0) to (2, 2). The geometry has no envelope.
     pub(crate) fn create_curve_layer(gpkg: &Gpkg) -> Result<(), GpkgError> {
         gpkg.create_layer(
             "surfaces",
@@ -2126,14 +2126,7 @@ pub(crate) mod tests {
         let [one, three] = [1u32, 3].map(u32::to_le_bytes);
         let circle = raw_wkb(8, &[&three, &coords(&[0.0, 1.0, 2.0, 1.0, 0.0, 1.0])]);
         let surfaces = raw_wkb(12, &[&one, &raw_wkb(10, &[&one, &circle])]);
-        let envelope = coords(&[0.0, 2.0, 0.0, 2.0]);
-        let blob = [
-            b"GP\x00\x03",
-            &4326i32.to_le_bytes()[..],
-            &envelope,
-            &surfaces,
-        ]
-        .concat();
+        let blob = [b"GP\x00\x01", &4326i32.to_le_bytes()[..], &surfaces].concat();
         gpkg.conn.execute(
             "INSERT INTO surfaces (geom, name) VALUES (?1, 'curve')",
             [blob],
@@ -2166,11 +2159,24 @@ pub(crate) mod tests {
             GeometryType::MultiPolygon
         );
 
-        // The bounding box of the curve is known from its envelope.
+        // No point that defines the circle is in this box.
+        let ids_at_top = || -> Result<Vec<i64>, GpkgError> {
+            let found = layer.features_in_bbox([0.5, 1.5, 1.5, 3.0])?;
+            Ok(found.iter().map(|f| f.id()).collect())
+        };
         assert_eq!(layer.extent()?, Some([0.0, 0.0, 6.0, 6.0]));
+        assert_eq!(ids_at_top()?, [1]);
         layer.rebuild_spatial_index()?;
-        let found = layer.features_in_bbox([1.0, 1.0, 3.0, 3.0])?;
-        assert_eq!(found.iter().map(|f| f.id()).collect::<Vec<_>>(), [1]);
+        assert_eq!(ids_at_top()?, [1]);
+        layer.bulk_write(|| {
+            // The spatial index is not used here.
+            assert_eq!(ids_at_top()?, [1]);
+            Ok(())
+        })?;
+
+        // The curve can be replaced.
+        layer.update(None::<Point>, params!["none"], 1)?;
+        assert!(ids_at_top()?.is_empty());
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 use crate::Value;
 use crate::bounds::Bounds;
+use crate::curve::{EWKB_FLAG_SRID, EWKB_FLAGS, MAX_WKB_NESTING_DEPTH, curve_bounds};
 use crate::error::{GpkgError, Result};
 use geo_traits::{GeometryTrait, GeometryType};
 use std::collections::HashMap;
@@ -208,15 +209,8 @@ pub(crate) fn parse_wkb(b: &[u8]) -> Result<Wkb<'_>> {
     Ok(Wkb::try_new(b)?)
 }
 
-/// The flags in the geometry type of EWKB: Z, M, and SRID.
-const EWKB_FLAGS: u32 = 0xE000_0000;
-const EWKB_FLAG_SRID: u32 = 0x2000_0000;
-
 /// The type of a GeometryCollection, without the dimension.
 const WKB_GEOMETRY_COLLECTION: u32 = 7;
-
-/// The same limit as that of the `wkb` crate.
-const MAX_WKB_NESTING_DEPTH: usize = 128;
 
 /// Check that a geometry, and the members if it is a collection, are of the types
 /// that `Wkb` supports. The members of Multi* geometries are not checked, because
@@ -316,12 +310,10 @@ pub(crate) fn gpkg_geometry_bounds(b: &[u8]) -> Result<Option<Bounds>> {
     if let Some(envelope) = gpkg_geometry_envelope(b)? {
         return Ok(Some(envelope));
     }
-    let (flags, _, wkb) = split_gpkg_geometry(b)?;
+    let wkb = gpkg_geometry_to_wkb_bytes(b)?;
     match parse_wkb(wkb) {
         Ok(wkb) => Ok(Bounds::from_geometry(&wkb)),
-        // The coordinates of a curve cannot be read, so rely on the flag. Otherwise, the
-        // coordinates tell for sure whether the geometry is empty.
-        Err(GpkgError::UnsupportedGeometryType(_)) if flags & GPKG_FLAG_EMPTY != 0 => Ok(None),
+        Err(GpkgError::UnsupportedGeometryType(_)) => curve_bounds(wkb),
         Err(err) => Err(err),
     }
 }
@@ -682,12 +674,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn bounds_of_a_curve_come_from_the_header() -> Result<()> {
-        let blob = |flags: u8, envelope: &[f64]| {
+    fn bounds_of_a_curve() -> Result<()> {
+        let blob = |flags: u8, envelope: &[f64], body: &[u8]| {
             let envelope: Vec<_> = envelope.iter().map(|v| v.to_le_bytes()).collect();
-            let multi_surface = raw_wkb(12, &[&0u32.to_le_bytes()]);
-            [header(flags, &envelope), multi_surface].concat()
+            [header(flags, &envelope), raw_wkb(8, &[body])].concat()
         };
+        // A half circle, whose top is not one of the points
+        let xy = coords(&[1.0, 0.0, 0.6, 0.8, -1.0, 0.0]);
+        let arc = [&3u32.to_le_bytes()[..], &xy].concat();
+        let empty = &0u32.to_le_bytes();
 
         let expected = Some(Bounds {
             minx: 1.0,
@@ -695,15 +690,19 @@ pub(crate) mod tests {
             miny: 3.0,
             maxy: 4.0,
         });
-        let with_envelope = blob(0b0_0011, &[1.0, 2.0, 3.0, 4.0]);
+        // The envelope is used if there is one.
+        let with_envelope = blob(0b0_0011, &[1.0, 2.0, 3.0, 4.0], &arc);
         assert_eq!(gpkg_geometry_bounds(&with_envelope)?, expected);
-        assert_eq!(gpkg_geometry_bounds(&blob(0b1_0001, &[]))?, None);
-        // Neither an envelope nor the empty flag
-        let result = gpkg_geometry_bounds(&blob(0b0_0001, &[]));
-        assert!(
-            matches!(result, Err(GpkgError::UnsupportedGeometryType(_))),
-            "{result:?}"
-        );
+
+        let bounds = gpkg_geometry_bounds(&blob(0b0_0001, &[], &arc))?.expect("not empty");
+        let actual = [bounds.minx, bounds.maxx, bounds.miny, bounds.maxy];
+        for (actual, expected) in actual.iter().zip([-1.0, 1.0, 0.0, 1.0]) {
+            assert!((actual - expected).abs() < 1e-9, "{bounds:?}");
+        }
+
+        for flags in [0b0_0001, 0b1_0001] {
+            assert_eq!(gpkg_geometry_bounds(&blob(flags, &[], empty))?, None);
+        }
         Ok(())
     }
 

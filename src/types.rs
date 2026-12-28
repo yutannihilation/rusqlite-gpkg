@@ -195,10 +195,11 @@ pub enum GeometryTypeSpec {
     /// GeoPackage (`CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`,
     /// `MULTICURVE`, `MULTISURFACE`, `CURVE`, and `SURFACE`).
     ///
-    /// The properties of such a layer can be read as usual. Reading a geometry
-    /// returns [`GpkgError::UnsupportedGeometryType`] if it is actually a
-    /// curve. It does not have to be: a `MULTISURFACE` layer can also contain
-    /// multipolygons, for example.
+    /// The properties of such a layer can be read as usual, and the spatial index
+    /// works. Parsing a geometry returns [`GpkgError::UnsupportedGeometryType`] if
+    /// it is actually a curve. It does not have to be: a `MULTISURFACE` layer can
+    /// also contain multipolygons, for example. `ArrowGpkgReader` returns the WKB
+    /// of curves as it is.
     ///
     /// This is only for reading: a layer cannot be created with this type.
     Other,
