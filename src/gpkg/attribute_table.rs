@@ -1,6 +1,8 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
-use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_attribute_rows, sql_update_row};
+use crate::ogc_sql::{
+    RowRange, sql_delete_all, sql_insert_row, sql_select_attribute_rows, sql_update_row,
+};
 use crate::types::ColumnSpec;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -24,8 +26,12 @@ impl GpkgAttributeTable {
     /// Return all rows in the table.
     pub fn rows(&self) -> Result<Vec<GpkgAttributeRow>> {
         let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
-        let sql =
-            sql_select_attribute_rows(&self.table_name, &self.primary_key_column, columns, None);
+        let sql = sql_select_attribute_rows(
+            &self.table_name,
+            &self.primary_key_column,
+            columns,
+            RowRange::All,
+        );
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt

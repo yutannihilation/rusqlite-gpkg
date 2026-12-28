@@ -243,14 +243,16 @@ Writing, how often to commit matters far more than the implementation:
 
 Reading is where it still loses time, most important first:
 
-1. **`features_batch()` pages with `LIMIT ... OFFSET`.** SQLite steps over the
-   skipped rows for every batch, so the time grows with the square of the
-   number of rows: with batches of 1,000 rows, a million points take 12 s
-   instead of 0.5 s. Even with batches of 65,536 rows it is slower than
-   `features()`.
+1. **`features_batch()` paged with `LIMIT ... OFFSET`.** SQLite stepped over the
+   skipped rows for every batch, so the time grew with the square of the
+   number of rows: with batches of 1,000 rows, a million points took 12 s
+   instead of 0.5 s. This is fixed after the commit measured here
+   ([#100](https://github.com/yutannihilation/rusqlite-gpkg/issues/100)): each
+   batch now starts from the last primary key, and the batch size hardly
+   matters. The tables still show the old numbers.
 2. **`ArrowGpkgReader` is 4 to 6 times slower than GDAL**, and 2.7 to 2.9 times
-   slower than `geopackage` on a single thread. It shares the `OFFSET` paging
-   and copies every value into a `rusqlite::types::Value` before appending it
+   slower than `geopackage` on a single thread. It shared the `OFFSET` paging
+   (fixed as well) and copies every value into a `rusqlite::types::Value` before appending it
    to a builder.
 3. **`features()` reaches about 60% of GDAL's speed**, and about 40% of the
    floor's. It allocates the geometry, every `Value`, and the whole result

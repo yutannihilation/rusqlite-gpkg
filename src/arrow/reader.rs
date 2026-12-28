@@ -6,7 +6,8 @@ use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
 use geoarrow_schema::WkbType;
 
 use crate::{
-    ColumnSpec, Gpkg, GpkgError, GpkgLayer, gpkg::gpkg_geometry_to_wkb_bytes,
+    ColumnSpec, Gpkg, GpkgError, GpkgLayer,
+    gpkg::{PagedQuery, gpkg_geometry_to_wkb_bytes},
     ogc_sql::sql_select_features,
 };
 
@@ -17,12 +18,11 @@ use crate::{
 /// The reader holds a prepared `rusqlite::Statement`, so it borrows the `Gpkg`
 /// that created it and must not outlive that `Gpkg`.
 pub struct ArrowGpkgReader<'a> {
-    stmt: rusqlite::Statement<'a>,
+    query: PagedQuery<'a>,
     property_columns: Vec<ColumnSpec>,
     /// The type of the geometry columns, with the CRS of the layer.
     wkb_type: WkbType,
     batch_size: usize,
-    offset: u32,
     end_or_invalid_state: bool,
     schema_ref: SchemaRef,
 }
@@ -42,22 +42,21 @@ impl<'a> ArrowGpkgReader<'a> {
             return Err(GpkgError::InvalidBatchSize);
         }
         let layer = gpkg.get_layer(layer_name)?;
-        let columns = layer.property_columns.iter().map(|spec| spec.name.as_str());
-        let sql = sql_select_features(
-            &layer.layer_name,
-            &layer.geometry_column,
-            &layer.primary_key_column,
-            columns,
-            Some(batch_size),
-        );
-
-        let stmt = gpkg.conn.prepare(&sql)?;
+        let query = PagedQuery::new(&gpkg.conn, batch_size, |range| {
+            sql_select_features(
+                &layer.layer_name,
+                &layer.geometry_column,
+                &layer.primary_key_column,
+                layer.property_columns.iter().map(|spec| spec.name.as_str()),
+                range,
+            )
+        })?;
         let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id)?;
-        Ok(Self::new_inner(stmt, &layer, wkb_type, batch_size))
+        Ok(Self::new_inner(query, &layer, wkb_type, batch_size))
     }
 
     pub(crate) fn new_inner(
-        stmt: rusqlite::Statement<'a>,
+        query: PagedQuery<'a>,
         layer: &GpkgLayer,
         wkb_type: WkbType,
         batch_size: u32,
@@ -69,11 +68,10 @@ impl<'a> ArrowGpkgReader<'a> {
         );
 
         Self {
-            stmt,
+            query,
             batch_size: batch_size as usize,
             property_columns: layer.property_columns.clone(),
             wkb_type,
-            offset: 0,
             end_or_invalid_state: false,
             schema_ref,
         }
@@ -163,12 +161,24 @@ impl<'a> ArrowGpkgReader<'a> {
         }
     }
 
-    // This doesn't advance the offset.
+    /// Read the current batch, and move to the next one if the batch is full.
     fn get_record_batch(&mut self) -> crate::error::Result<arrow_array::RecordBatch> {
         let mut builders = self.create_record_batch_builder();
-        let mut rows = self.stmt.query([self.offset])?;
+        let mut n_rows = 0;
+        let mut last_key = None;
+        let mut rows = self.query.query()?;
         while let Some(row) = rows.next()? {
             builders.push(row)?;
+            n_rows += 1;
+            // Only a full batch is followed by another one.
+            if n_rows == self.batch_size {
+                last_key = Some(super::non_null_primary_key(row, 1)?);
+            }
+        }
+        drop(rows);
+
+        if let Some(key) = last_key {
+            self.query.advance(key);
         }
 
         builders.finish()
@@ -202,8 +212,6 @@ impl<'a> Iterator for ArrowGpkgReader<'a> {
                 return None;
             }
         }
-
-        self.offset += result_size as u32;
 
         Some(Ok(features))
     }
@@ -597,6 +605,78 @@ mod tests {
         assert_eq!(values, vec![0, 1, 2, 3, 4]);
         assert_eq!(batch_sizes, vec![2, 2, 1]);
 
+        Ok(())
+    }
+
+    fn read_ranks(gpkg: &Gpkg, batch_size: u32) -> Result<Vec<i64>> {
+        let mut ranks = Vec::new();
+        for batch in ArrowGpkgReader::new(gpkg, "points", batch_size)? {
+            let batch = batch?;
+            let array = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            ranks.extend(array.expect("int array").values());
+        }
+        Ok(ranks)
+    }
+
+    /// Replace the table of a layer with one whose primary key is not an integer.
+    fn create_layer_with_text_primary_key(gpkg: &Gpkg, keys: &[Option<&str>]) -> Result<()> {
+        gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+        gpkg.conn.execute_batch(
+            "DROP TABLE points;
+             CREATE TABLE points (code TEXT PRIMARY KEY, geom POINT, rank INTEGER);",
+        )?;
+        for (rank, key) in keys.iter().enumerate() {
+            gpkg.conn.execute(
+                "INSERT INTO points (code, rank) VALUES (?1, ?2)",
+                rusqlite::params![key, rank as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_batches_of_layer_with_text_primary_key() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let keys = [Some(""), Some("10"), Some("9"), Some("a"), Some("b")];
+        create_layer_with_text_primary_key(&gpkg, &keys)?;
+        for batch_size in 1..=6 {
+            assert_eq!(read_ranks(&gpkg, batch_size)?, [0, 1, 2, 3, 4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn null_primary_key_at_the_end_of_batch_is_an_error() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        create_layer_with_text_primary_key(&gpkg, &[None, None, Some("a")])?;
+        // The rows after the NULL must not be lost silently.
+        for batch_size in [1, 2] {
+            assert!(read_ranks(&gpkg, batch_size).is_err());
+        }
+        assert_eq!(read_ranks(&gpkg, 3)?.len(), 3);
+        assert_eq!(read_ranks(&gpkg, 4)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn reader_is_not_shifted_by_changes_between_batches() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let keys = [Some("a"), Some("b"), Some("c"), Some("d"), Some("e")];
+        create_layer_with_text_primary_key(&gpkg, &keys)?;
+        let mut reader = ArrowGpkgReader::new(&gpkg, "points", 2)?;
+        assert_eq!(reader.next().unwrap()?.num_rows(), 2);
+        gpkg.conn
+            .execute("DELETE FROM points WHERE code <= 'b'", [])?;
+        assert_eq!(reader.next().unwrap()?.num_rows(), 2);
+        assert_eq!(reader.next().unwrap()?.num_rows(), 1);
+        assert!(reader.next().is_none());
         Ok(())
     }
 }

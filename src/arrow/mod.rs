@@ -119,6 +119,24 @@ pub(crate) fn wkb_builder(wkb_type: &WkbType, batch_size: usize) -> WkbBuilder<i
     )
 }
 
+/// Get the primary key of a row, to read the next batch from there.
+///
+/// It can be of any type, because the batches don't contain it. SQLite allows
+/// NULL in a primary key other than `INTEGER PRIMARY KEY`, but nothing comes
+/// after NULL in a comparison, so the remaining rows would be lost silently.
+fn non_null_primary_key(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> crate::Result<rusqlite::types::Value> {
+    match row.get(index)? {
+        rusqlite::types::Value::Null => Err(crate::GpkgError::InvalidArrowValue {
+            expected: "non-NULL primary key",
+            actual: "NULL",
+        }),
+        key => Ok(key),
+    }
+}
+
 #[cfg(test)]
 fn epsg_wkb_type(epsg_code: u32) -> WkbType {
     let crs = Crs::from_authority_code(format!("EPSG:{epsg_code}"));

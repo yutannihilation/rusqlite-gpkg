@@ -222,12 +222,36 @@ pub(crate) fn sql_drop_table(layer_name: &str) -> String {
 
 pub(crate) const SQL_TABLE_COLUMNS: &str = "SELECT name, type, pk FROM pragma_table_info(?1)";
 
+/// The rows that a `SELECT` statement returns, in the order of the primary key.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RowRange {
+    All,
+    /// The first `n` rows.
+    First(u32),
+    /// The first `n` rows after the primary key that is bound to `?1`.
+    After(u32),
+}
+
+impl RowRange {
+    /// Build the clauses that follow `FROM`. `primary_key_column` must be
+    /// quoted already.
+    fn to_sql(self, primary_key_column: &str) -> String {
+        match self {
+            Self::All => format!("ORDER BY {primary_key_column}"),
+            Self::First(n) => format!("ORDER BY {primary_key_column} LIMIT {n}"),
+            Self::After(n) => {
+                format!("WHERE {primary_key_column} > ?1 ORDER BY {primary_key_column} LIMIT {n}")
+            }
+        }
+    }
+}
+
 pub(crate) fn sql_select_features<'a, I>(
     layer_name: &'a str,
     geometry_column: &'a str,
     primary_key_column: &'a str,
     other_columns: I,
-    limit: Option<u32>,
+    range: RowRange,
 ) -> String
 where
     I: IntoIterator<Item = &'a str>,
@@ -239,22 +263,17 @@ where
         .collect::<Vec<String>>()
         .join(", ");
 
-    let limit_clause = match limit {
-        Some(n) => format!("LIMIT {n} OFFSET ?"),
-        None => "".to_string(),
-    };
-
     let layer_name = quote_identifier(layer_name);
-    let primary_key_column = quote_identifier(primary_key_column);
+    let range_clause = range.to_sql(&quote_identifier(primary_key_column));
 
-    format!("SELECT {columns} FROM {layer_name} ORDER BY {primary_key_column} {limit_clause}")
+    format!("SELECT {columns} FROM {layer_name} {range_clause}")
 }
 
 pub(crate) fn sql_select_attribute_rows<'a, I>(
     table_name: &'a str,
     primary_key_column: &'a str,
     other_columns: I,
-    limit: Option<u32>,
+    range: RowRange,
 ) -> String
 where
     I: IntoIterator<Item = &'a str>,
@@ -265,15 +284,10 @@ where
         .collect::<Vec<String>>()
         .join(", ");
 
-    let limit_clause = match limit {
-        Some(n) => format!("LIMIT {n} OFFSET ?"),
-        None => "".to_string(),
-    };
-
     let table_name = quote_identifier(table_name);
-    let primary_key_column = quote_identifier(primary_key_column);
+    let range_clause = range.to_sql(&quote_identifier(primary_key_column));
 
-    format!("SELECT {columns} FROM {table_name} ORDER BY {primary_key_column} {limit_clause}")
+    format!("SELECT {columns} FROM {table_name} {range_clause}")
 }
 
 pub(crate) fn sql_delete_all(layer_name: &str) -> String {

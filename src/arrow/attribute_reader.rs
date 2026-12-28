@@ -3,17 +3,19 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatchReader};
 use arrow_schema::{FieldRef, SchemaRef};
 
-use crate::{ColumnSpec, Gpkg, GpkgAttributeTable, GpkgError, ogc_sql::sql_select_attribute_rows};
+use crate::{
+    ColumnSpec, Gpkg, GpkgAttributeTable, GpkgError, gpkg::PagedQuery,
+    ogc_sql::sql_select_attribute_rows,
+};
 
 /// Iterator that yields Arrow `RecordBatch`es from a GeoPackage attribute table.
 ///
 /// This is the attribute-table counterpart of [`ArrowGpkgReader`][crate::ArrowGpkgReader].
 /// The schema contains only property columns (no geometry).
 pub struct ArrowGpkgAttributeReader<'a> {
-    stmt: rusqlite::Statement<'a>,
+    query: PagedQuery<'a>,
     property_columns: Vec<ColumnSpec>,
     batch_size: usize,
-    offset: u32,
     end_or_invalid_state: bool,
     schema_ref: SchemaRef,
 }
@@ -27,30 +29,24 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
             return Err(GpkgError::InvalidBatchSize);
         }
         let table = gpkg.get_attribute_table(table_name)?;
-        let columns = table.property_columns.iter().map(|spec| spec.name.as_str());
-        let sql = sql_select_attribute_rows(
-            &table.table_name,
-            &table.primary_key_column,
-            columns,
-            Some(batch_size),
-        );
-
-        let stmt = gpkg.conn.prepare(&sql)?;
-        Ok(Self::new_inner(stmt, &table, batch_size))
+        let query = PagedQuery::new(&gpkg.conn, batch_size, |range| {
+            sql_select_attribute_rows(
+                &table.table_name,
+                &table.primary_key_column,
+                table.property_columns.iter().map(|spec| spec.name.as_str()),
+                range,
+            )
+        })?;
+        Ok(Self::new_inner(query, &table, batch_size))
     }
 
-    fn new_inner(
-        stmt: rusqlite::Statement<'a>,
-        table: &GpkgAttributeTable,
-        batch_size: u32,
-    ) -> Self {
+    fn new_inner(query: PagedQuery<'a>, table: &GpkgAttributeTable, batch_size: u32) -> Self {
         let schema_ref = Self::construct_arrow_schema(&table.property_columns);
 
         Self {
-            stmt,
+            query,
             batch_size: batch_size as usize,
             property_columns: table.property_columns.clone(),
-            offset: 0,
             end_or_invalid_state: false,
             schema_ref,
         }
@@ -128,11 +124,24 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
         }
     }
 
+    /// Read the current batch, and move to the next one if the batch is full.
     fn get_record_batch(&mut self) -> crate::error::Result<arrow_array::RecordBatch> {
         let mut builders = self.create_record_batch_builder();
-        let mut rows = self.stmt.query([self.offset])?;
+        let mut n_rows = 0;
+        let mut last_key = None;
+        let mut rows = self.query.query()?;
         while let Some(row) = rows.next()? {
             builders.push(row)?;
+            n_rows += 1;
+            // Only a full batch is followed by another one.
+            if n_rows == self.batch_size {
+                last_key = Some(super::non_null_primary_key(row, 0)?);
+            }
+        }
+        drop(rows);
+
+        if let Some(key) = last_key {
+            self.query.advance(key);
         }
         builders.finish()
     }
@@ -163,8 +172,6 @@ impl<'a> Iterator for ArrowGpkgAttributeReader<'a> {
                 return None;
             }
         }
-
-        self.offset += result_size as u32;
 
         Some(Ok(batch))
     }
@@ -364,6 +371,42 @@ mod tests {
         assert_eq!(values.value(0), 10);
         assert_eq!(values.value(1), 20);
 
+        Ok(())
+    }
+
+    #[test]
+    fn reads_attribute_table_in_batches() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = vec![ColumnSpec {
+            name: "value".to_string(),
+            column_type: ColumnType::Integer,
+        }];
+        let table = gpkg.create_attribute_table("observations", &columns)?;
+        for i in 0..5_i64 {
+            table.insert(params![i])?;
+        }
+
+        for batch_size in 1..=6 {
+            let mut batch_sizes = Vec::new();
+            let mut values: Vec<i64> = Vec::new();
+            for batch in ArrowGpkgAttributeReader::new(&gpkg, "observations", batch_size)? {
+                let batch = batch?;
+                batch_sizes.push(batch.num_rows());
+                let array = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                values.extend(array.unwrap().values());
+            }
+            assert_eq!(values, [0, 1, 2, 3, 4]);
+            assert_eq!(batch_sizes.len(), 5usize.div_ceil(batch_size as usize));
+        }
+
+        // Rows deleted between two batches don't shift the later ones.
+        let mut reader = ArrowGpkgAttributeReader::new(&gpkg, "observations", 2)?;
+        assert_eq!(reader.next().unwrap()?.num_rows(), 2);
+        gpkg.conn
+            .execute("DELETE FROM observations WHERE value < 2", [])?;
+        assert_eq!(reader.next().unwrap()?.num_rows(), 2);
+        assert_eq!(reader.next().unwrap()?.num_rows(), 1);
+        assert!(reader.next().is_none());
         Ok(())
     }
 }
