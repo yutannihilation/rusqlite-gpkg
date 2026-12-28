@@ -15,6 +15,8 @@
   - `TileMatrixSet::for_raster()` builds the tile matrix set of a raster from its extent, its size in pixels, and the tile size, laid out the way GDAL does. `TileMatrixSet::web_mercator()` builds the tile matrix set of web map tiles (XYZ tiles, MBTiles).
   - `put_tile()` rejects an image whose size in pixels differs from the tile size of the zoom level. The size is read from the image header; the image is not decoded.
   - The `gpkg_webp` extension is declared when a WebP tile is stored, and the `gpkg_zoom_other` extension when zoom levels differ by a factor other than 2.
+- `GpkgLayer::bulk_write()` runs a closure in a transaction with the maintenance of the R-tree spatial index put off, for writing many features. The index is rebuilt once at the end instead of being updated on every write. If the closure fails, everything is rolled back. If the closure ignores an error on which SQLite rolls back the transaction by itself (e.g. a full disk), `bulk_write()` returns the new `GpkgError::TransactionRolledBack`.
+  - `GpkgLayer::rebuild_spatial_index()` rebuilds the index of a layer in the same way. It returns the new `GpkgError::MissingSpatialIndex` if the layer has none.
 
 ### Changed
 
@@ -22,6 +24,7 @@
 - **Breaking:** The geometry type of a layer is now a `GeometryTypeSpec` instead of `wkb::reader::GeometryType`. This affects the `geometry_type` field of `GpkgLayer` and `GpkgLayerMetadata`. `GeometryTypeSpec::Any` is `GEOMETRY`, and `GeometryTypeSpec::Only(geometry_type)` is a specific type. Previously, `GEOMETRY` could not be told apart from `GEOMETRYCOLLECTION`. `Gpkg::create_layer()` accepts both `GeometryTypeSpec` and `GeometryType`, so it can now create a `GEOMETRY` layer, and existing calls do not need to change their `geometry_type` argument.
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
+- `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now write each batch in a single transaction, which is much faster on a file. If a batch fails, none of its rows are written, and if it is the first batch, the table is not created. Previously, the rows before the failure were kept.
 - Update `rusqlite` to 0.44 (and `sqlite-wasm-rs` to 0.7 on wasm targets). `GpkgError::Sql` now wraps `rusqlite::Error` of this version, and `impl rusqlite::ToSql for Value` follows the new `ToSql::to_sql(&self, Assign)` signature of rusqlite 0.44.
 - On wasm targets, `HybridVfsBuilder::register()` and `register_reusable()` now return an error when the VFS name is empty or already registered (a change in `sqlite-wasm-rs` 0.6). Previously, registering the same name again succeeded.
 

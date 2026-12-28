@@ -93,6 +93,11 @@ pub enum GpkgError {
     MissingGeometryColumn {
         layer_name: String,
     },
+    /// The layer has no R-tree spatial index (e.g., `rebuild_spatial_index()` on a layer that
+    /// was created without one).
+    MissingSpatialIndex {
+        layer_name: String,
+    },
     /// Attempted to use `get_layer()` on an attribute table (use `get_attribute_table()` instead).
     NotAFeatureLayer {
         layer_name: String,
@@ -157,6 +162,10 @@ pub enum GpkgError {
         actual: &'static str,
     },
     ReadOnly,
+    /// SQLite rolled back the whole transaction by itself because of an earlier error (e.g. a
+    /// full disk), and the closure of [`GpkgLayer::bulk_write`][crate::GpkgLayer::bulk_write]
+    /// ignored that error.
+    TransactionRolledBack,
 }
 
 impl fmt::Display for GpkgError {
@@ -237,6 +246,9 @@ impl fmt::Display for GpkgError {
             }
             Self::MissingGeometryColumn { layer_name } => {
                 write!(f, "no geometry column found for layer: {layer_name}")
+            }
+            Self::MissingSpatialIndex { layer_name } => {
+                write!(f, "no R-tree spatial index found for layer: {layer_name}")
             }
             Self::NotAFeatureLayer { layer_name } => {
                 write!(
@@ -322,6 +334,10 @@ impl fmt::Display for GpkgError {
                 )
             }
             Self::ReadOnly => write!(f, "operation not allowed on read-only connection"),
+            Self::TransactionRolledBack => write!(
+                f,
+                "the transaction was already rolled back because of an earlier error"
+            ),
         }
     }
 }
