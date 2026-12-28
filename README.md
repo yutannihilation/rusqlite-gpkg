@@ -219,9 +219,6 @@ if let Some([min_x, min_y, max_x, max_y]) = layer.extent()? {
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
-For any other query, `Gpkg::connection` returns the underlying
-`rusqlite::Connection`.
-
 You might notice the `params!` macro in the example above. It is useful when
 you want to pass a fixed list of values.
 

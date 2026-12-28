@@ -34,8 +34,7 @@
 //! `features_in_bbox(bbox)` returns only the features whose bounding box
 //! intersects a box, which it finds through the R-tree spatial index.
 //! `feature_count()` and `extent()` return the number of features and the
-//! bounding box of all of them. For any other query, `Gpkg::connection()`
-//! returns the underlying `rusqlite::Connection`.
+//! bounding box of all of them.
 //!
 //! `GpkgLayer::insert` and `GpkgLayer::update` accept any geometry that implements
 //! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`), or an
