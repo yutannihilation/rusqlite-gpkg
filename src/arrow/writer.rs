@@ -977,8 +977,8 @@ mod tests {
         let gpkg = Gpkg::open_in_memory()?;
         ArrowGpkgWriter::new(&gpkg, "layer")?.write(batch)?;
         let layer = gpkg.get_layer("layer")?;
-        assert_eq!(layer.geometry_dimension.to_zm(), expected_zm);
-        assert_eq!(layer.srs_id, 4326);
+        assert_eq!(layer.geometry_dimension().to_zm(), expected_zm);
+        assert_eq!(layer.srs_id(), 4326);
         Ok(gpkg
             .conn
             .prepare("SELECT geom FROM layer ORDER BY fid")?
@@ -1093,7 +1093,7 @@ mod tests {
         let batch = batch_from_columns([wkt, native.clone()]);
         ArrowGpkgWriter::new(&gpkg, "layer")?.write(&batch)?;
         let layer = gpkg.get_layer("layer")?;
-        assert_eq!(layer.geometry_column, "native");
+        assert_eq!(layer.geometry_column(), "native");
         let features = layer.features()?;
         assert_eq!(features[0].property("wkt"), Some("POINT (3 4)".into()));
 
