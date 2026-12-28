@@ -56,7 +56,7 @@ pub mod reader;
 pub mod writer;
 
 use crate::ogc_sql::SQL_SELECT_GPKG_SPATIAL_REF_SYS;
-use crate::types::ColumnType;
+use crate::types::{ColumnSpec, ColumnType};
 use crate::{Gpkg, GpkgError};
 use geoarrow_array::builder::WkbBuilder;
 use geoarrow_schema::{Crs, Metadata, WkbType};
@@ -120,23 +120,35 @@ pub(crate) fn wkb_builder(wkb_type: &WkbType, batch_size: usize) -> WkbBuilder<i
     )
 }
 
-fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> crate::Result<ColumnType> {
+/// The GeoPackage type to store an Arrow type as, or `None` if the Arrow type is not supported.
+fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Option<ColumnType> {
     use arrow_schema::DataType;
     match dt {
-        DataType::Boolean => Ok(ColumnType::Boolean),
+        DataType::Boolean => Some(ColumnType::Boolean),
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-            Ok(ColumnType::Integer)
+            Some(ColumnType::Integer)
         }
         DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-            Ok(ColumnType::Integer)
+            Some(ColumnType::Integer)
         }
-        DataType::Float32 | DataType::Float64 => Ok(ColumnType::Double),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(ColumnType::Varchar),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Ok(ColumnType::Blob),
-        other => Err(GpkgError::GeoArrow(format!(
-            "Unsupported Arrow data type for GeoPackage column: {other:?}"
-        ))),
+        DataType::Float32 | DataType::Float64 => Some(ColumnType::Double),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(ColumnType::Varchar),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(ColumnType::Blob),
+        _ => None,
     }
+}
+
+fn field_to_column_spec(field: &arrow_schema::Field) -> crate::Result<ColumnSpec> {
+    let column_type = arrow_type_to_column_type(field.data_type()).ok_or_else(|| {
+        GpkgError::UnsupportedArrowType {
+            column: field.name().clone(),
+            data_type: field.data_type().clone(),
+        }
+    })?;
+    Ok(ColumnSpec {
+        name: field.name().clone(),
+        column_type,
+    })
 }
 
 /// Check that a batch has the same columns as the first one that a writer got: the same names and
@@ -158,8 +170,8 @@ fn check_same_columns(
     }
     for (i, (expected, actual)) in expected.iter().zip(actual).enumerate() {
         // An unsupported type has no column type, so it never matches a supported one.
-        let same_type = arrow_type_to_column_type(expected.data_type()).ok()
-            == arrow_type_to_column_type(actual.data_type()).ok();
+        let same_type = arrow_type_to_column_type(expected.data_type())
+            == arrow_type_to_column_type(actual.data_type());
         if expected.name() != actual.name() || !same_type {
             return mismatch(format!(
                 "expected column {i} to be '{}' ({}), got '{}' ({})",
@@ -213,11 +225,13 @@ fn value_to_string(value: rusqlite::types::Value) -> Option<String> {
     }
 }
 
-/// Extract a rusqlite-compatible value from an Arrow array at the given row index.
+/// Extract a rusqlite-compatible value from a column of a batch at the given row index.
 fn extract_value(
-    array: &dyn arrow_array::Array,
+    batch: &arrow_array::RecordBatch,
+    col_idx: usize,
     row_idx: usize,
 ) -> crate::Result<rusqlite::types::Value> {
+    let array = batch.column(col_idx);
     if array.is_null(row_idx) {
         return Ok(rusqlite::types::Value::Null);
     }
@@ -290,10 +304,10 @@ fn extract_value(
         return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
     }
 
-    Err(crate::GpkgError::GeoArrow(format!(
-        "Unsupported Arrow array type: {:?}",
-        array.data_type()
-    )))
+    Err(GpkgError::UnsupportedArrowType {
+        column: batch.schema_ref().field(col_idx).name().clone(),
+        data_type: array.data_type().clone(),
+    })
 }
 
 #[cfg(test)]
@@ -320,9 +334,10 @@ mod tests {
     use crate::params;
     use crate::types::DimensionSpec;
     use crate::{ArrowGpkgReader, ArrowGpkgWriter, Gpkg, GpkgError, Result};
-    use arrow_array::{RecordBatchReader, UInt64Array};
+    use arrow_array::{RecordBatch, RecordBatchReader, UInt64Array};
     use geo_types::Point;
     use geoarrow_schema::{Crs, CrsType, Metadata};
+    use std::sync::Arc;
     use wkb::reader::GeometryType;
 
     const LOCAL_WKT: &str = r#"LOCAL_CS["Site grid",UNIT["metre",1]]"#;
@@ -356,13 +371,14 @@ mod tests {
     #[test]
     fn extract_value_rejects_uint64_above_i64_max() -> Result<()> {
         let max = i64::MAX as u64;
-        let array = UInt64Array::from(vec![max, max + 1]);
+        let array = Arc::new(UInt64Array::from(vec![max, max + 1])) as _;
+        let batch = RecordBatch::try_from_iter([("n", array)]).expect("valid batch");
         assert_eq!(
-            extract_value(&array, 0)?,
+            extract_value(&batch, 0, 0)?,
             rusqlite::types::Value::Integer(i64::MAX)
         );
         assert!(matches!(
-            extract_value(&array, 1),
+            extract_value(&batch, 0, 1),
             Err(GpkgError::ValueOutOfRange { target: "i64" })
         ));
         Ok(())

@@ -1,7 +1,7 @@
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
-use super::{arrow_type_to_column_type, check_same_columns, extract_value};
+use super::{check_same_columns, extract_value, field_to_column_spec};
 use crate::Gpkg;
 use crate::error::Result;
 use crate::gpkg::GpkgAttributeTable;
@@ -107,8 +107,7 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
             params.clear();
 
             for &col_idx in &state.col_indices {
-                let array = batch.column(col_idx);
-                params.push(extract_value(array, row_idx)?);
+                params.push(extract_value(batch, col_idx, row_idx)?);
             }
 
             stmt.execute(rusqlite::params_from_iter(&params))?;
@@ -118,15 +117,11 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
 }
 
 fn build_property_columns(schema: &SchemaRef) -> Result<Vec<ColumnSpec>> {
-    let mut columns = Vec::new();
-    for field in schema.fields().iter() {
-        let column_type = arrow_type_to_column_type(field.data_type())?;
-        columns.push(ColumnSpec {
-            name: field.name().clone(),
-            column_type,
-        });
-    }
-    Ok(columns)
+    schema
+        .fields()
+        .iter()
+        .map(|field| field_to_column_spec(field))
+        .collect()
 }
 
 #[cfg(all(test, feature = "arrow"))]

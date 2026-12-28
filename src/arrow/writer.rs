@@ -4,7 +4,7 @@ use geo_traits::{GeometryCollectionTrait, GeometryTrait, GeometryType};
 use geoarrow_schema::{CrsType, Metadata};
 use wkb::reader::{Dimension, Wkb};
 
-use super::{arrow_type_to_column_type, check_same_columns, extract_value};
+use super::{check_same_columns, extract_value, field_to_column_spec};
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
@@ -212,8 +212,7 @@ impl<'a> ArrowGpkgWriter<'a> {
 
             // Property columns in schema order (skipping the geometry column)
             for &col_idx in &state.property_col_indices {
-                let array = batch.column(col_idx);
-                params.push(extract_value(array, row_idx)?);
+                params.push(extract_value(batch, col_idx, row_idx)?);
             }
 
             stmt.execute(rusqlite::params_from_iter(&params))?;
@@ -271,15 +270,14 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
             return Ok((i, field.name().clone(), srs_id_from_field(field)?));
         }
     }
-    Err(GpkgError::GeoArrow(
-        "No geometry column found in Arrow schema (missing GeoArrow extension metadata)"
-            .to_string(),
-    ))
+    Err(GpkgError::InvalidArrowGeometryColumn {
+        reason: "no column has GeoArrow extension metadata".to_string(),
+    })
 }
 
 /// Get the srs_id from the GeoArrow extension metadata of a geometry field.
 fn srs_id_from_field(field: &Field) -> Result<i32> {
-    let metadata = Metadata::try_from(field).map_err(|e| GpkgError::GeoArrow(format!("{e}")))?;
+    let metadata = Metadata::try_from(field)?;
     srs_id_from_crs(metadata.crs())
 }
 
@@ -306,13 +304,14 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
         return Ok(UNDEFINED_GEOGRAPHIC_SRS_ID);
     };
 
+    let unsupported = |reason: String| GpkgError::UnsupportedCrs { reason };
     match crs.crs_type() {
         Some(CrsType::Projjson) => {
             // Extract EPSG code directly from the PROJJSON "id" field:
             // {"id": {"authority": "EPSG", "code": 4326}}
             let id = crs_value
                 .get("id")
-                .ok_or_else(|| GpkgError::GeoArrow("PROJJSON has no 'id' field".to_string()))?;
+                .ok_or_else(|| unsupported("PROJJSON has no 'id' field".to_string()))?;
             let authority = id.get("authority").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(code) = id.get("code").and_then(|v| v.as_str())
                 && is_ogc_crs84(authority, code)
@@ -320,57 +319,55 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
                 return Ok(WGS84_SRS_ID);
             }
             if !authority.eq_ignore_ascii_case("EPSG") {
-                return Err(GpkgError::GeoArrow(format!(
-                    "Unsupported PROJJSON authority '{authority}', only EPSG and OGC:CRS84 are supported"
+                return Err(unsupported(format!(
+                    "PROJJSON authority '{authority}' is neither EPSG nor OGC:CRS84"
                 )));
             }
             id.get("code")
                 .and_then(|v| v.as_u64())
                 .and_then(|c| i32::try_from(c).ok())
-                .ok_or_else(|| {
-                    GpkgError::GeoArrow("PROJJSON 'id' has no valid numeric 'code'".to_string())
-                })
+                .ok_or_else(|| unsupported("PROJJSON 'id' has no valid numeric 'code'".to_string()))
         }
         Some(CrsType::Wkt2_2019) => {
             let wkt_str = crs_value
                 .as_str()
-                .ok_or_else(|| GpkgError::GeoArrow("WKT2 CRS value is not a string".to_string()))?;
+                .ok_or_else(|| unsupported("WKT2 CRS value is not a string".to_string()))?;
             let parsed = epsg_utils::parse_wkt2(wkt_str)
-                .map_err(|e| GpkgError::GeoArrow(format!("Failed to parse WKT2: {e}")))?;
+                .map_err(|e| unsupported(format!("failed to parse WKT2: {e}")))?;
             if is_wkt2_ogc_crs84(&parsed) {
                 return Ok(WGS84_SRS_ID);
             }
             parsed.to_epsg().ok_or_else(|| {
-                GpkgError::GeoArrow("WKT2 CRS does not contain an EPSG identifier".to_string())
+                unsupported("WKT2 CRS does not contain an EPSG identifier".to_string())
             })
         }
         Some(CrsType::AuthorityCode) => {
             let code_str = crs_value.as_str().ok_or_else(|| {
-                GpkgError::GeoArrow("authority:code CRS value is not a string".to_string())
+                unsupported("authority:code CRS value is not a string".to_string())
             })?;
             let (authority, code) = code_str.split_once(':').ok_or_else(|| {
-                GpkgError::GeoArrow(format!("Invalid authority:code format: '{code_str}'"))
+                unsupported(format!("invalid authority:code format: '{code_str}'"))
             })?;
             if is_ogc_crs84(authority, code) {
                 return Ok(WGS84_SRS_ID);
             }
             if !authority.eq_ignore_ascii_case("EPSG") {
-                return Err(GpkgError::GeoArrow(format!(
-                    "Unsupported CRS '{code_str}', only EPSG and OGC:CRS84 are supported"
+                return Err(unsupported(format!(
+                    "'{code_str}' is neither EPSG nor OGC:CRS84"
                 )));
             }
             code.parse::<i32>()
                 .ok()
                 .filter(|code| *code >= 0)
-                .ok_or_else(|| GpkgError::GeoArrow(format!("Invalid EPSG code in '{code_str}'")))
+                .ok_or_else(|| unsupported(format!("invalid EPSG code in '{code_str}'")))
         }
         Some(CrsType::Srid) | None => {
             let srid_str = crs_value
                 .as_str()
-                .ok_or_else(|| GpkgError::GeoArrow("SRID CRS value is not a string".to_string()))?;
+                .ok_or_else(|| unsupported("SRID CRS value is not a string".to_string()))?;
             srid_str
                 .parse::<i32>()
-                .map_err(|_| GpkgError::GeoArrow(format!("Cannot parse SRID '{srid_str}' as i32")))
+                .map_err(|_| unsupported(format!("cannot parse SRID '{srid_str}' as i32")))
         }
     }
 }
@@ -382,11 +379,7 @@ fn build_property_columns(schema: &SchemaRef, geom_index: usize) -> Result<Vec<C
         if i == geom_index {
             continue;
         }
-        let column_type = arrow_type_to_column_type(field.data_type())?;
-        columns.push(ColumnSpec {
-            name: field.name().clone(),
-            column_type,
-        });
+        columns.push(field_to_column_spec(field)?);
     }
     Ok(columns)
 }
@@ -402,9 +395,12 @@ fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<&
     {
         return Ok(binary.value(row_idx));
     }
-    Err(GpkgError::GeoArrow(
-        "Geometry column must be Binary or LargeBinary (WKB)".to_string(),
-    ))
+    Err(GpkgError::InvalidArrowGeometryColumn {
+        reason: format!(
+            "expected WKB stored as Binary or LargeBinary, got {}",
+            array.data_type()
+        ),
+    })
 }
 
 /// The flags in the geometry type of EWKB: Z, M, and SRID.
@@ -459,8 +455,8 @@ mod tests {
     use crate::gpkg::Gpkg;
     use geoarrow_schema::Crs;
 
-    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
-    use arrow_schema::{Field, Schema};
+    use arrow_array::{Date32Array, Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
     use geoarrow_array::GeoArrowArray;
     use std::str::FromStr;
     use std::sync::Arc;
@@ -496,8 +492,12 @@ mod tests {
         assert_eq!(projjson(3857)?, 3857);
         // 2^32 + 4326 must not be truncated to 4326.
         for code in [-1, 1 << 31, (1 << 32) + 4326] {
-            assert!(authority_code(code).is_err(), "{code}");
-            assert!(projjson(code).is_err(), "{code}");
+            for result in [authority_code(code), projjson(code)] {
+                assert!(
+                    matches!(result, Err(GpkgError::UnsupportedCrs { .. })),
+                    "{code}: {result:?}"
+                );
+            }
         }
         Ok(())
     }
@@ -531,10 +531,53 @@ mod tests {
         // Other CRSs of OGC, such as NAD27, are still not supported.
         for crs in [projjson("CRS27"), wkt2("CRS27"), authority_code("CRS27")] {
             assert!(
-                matches!(srs_id_from_crs(&crs), Err(GpkgError::GeoArrow(_))),
+                matches!(srs_id_from_crs(&crs), Err(GpkgError::UnsupportedCrs { .. })),
                 "{crs:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn write_reports_what_is_wrong_with_the_first_schema() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let write = |fields: Vec<Field>, columns| {
+            let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+            ArrowGpkgWriter::new(&gpkg, "layer")?.write(&batch)
+        };
+        let geom = || make_wkb_array(&[(1.0, 2.0)]);
+
+        // A property column of a type that GeoPackage doesn't have
+        let date = Field::new("date", DataType::Date32, true);
+        let dates = Arc::new(Date32Array::from(vec![1]));
+        let err = write(vec![wkb_field_4326(), date], vec![geom(), dates]).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                GpkgError::UnsupportedArrowType { column, data_type: DataType::Date32 }
+                    if column == "date"
+            ),
+            "{err:?}"
+        );
+
+        // No geometry column
+        let plain = Field::new("geom", DataType::Binary, true);
+        let err = write(vec![plain], vec![geom()]).unwrap_err();
+        assert!(
+            matches!(err, GpkgError::InvalidArrowGeometryColumn { .. }),
+            "{err:?}"
+        );
+
+        // A geometry column that is not WKB
+        let text = wkb_field_4326().with_data_type(DataType::Utf8);
+        let wkt = Arc::new(StringArray::from(vec!["POINT (1 2)"]));
+        let err = write(vec![text], vec![wkt]).unwrap_err();
+        assert!(
+            matches!(err, GpkgError::InvalidArrowGeometryColumn { .. }),
+            "{err:?}"
+        );
+
+        assert!(gpkg.list_layers()?.is_empty());
         Ok(())
     }
 

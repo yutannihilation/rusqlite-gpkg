@@ -289,14 +289,10 @@ impl GpkgArrayBuilder {
                 builder.append_option(super::value_to_string(value))
             }
             GpkgArrayBuilder::Geometry(builder) => match value {
-                rusqlite::types::Value::Null => builder
-                    .push_wkb(None)
-                    .map_err(|e| GpkgError::GeoArrow(format!("{e:?}")))?,
+                rusqlite::types::Value::Null => builder.push_wkb(None)?,
                 rusqlite::types::Value::Blob(b) => {
                     let wkb_bytes = gpkg_geometry_to_wkb_bytes(&b)?;
-                    builder
-                        .push_wkb(Some(wkb_bytes))
-                        .map_err(|e| GpkgError::GeoArrow(format!("{e:?}")))?;
+                    builder.push_wkb(Some(wkb_bytes))?;
                 }
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
@@ -330,14 +326,10 @@ impl GpkgRecordBatchBuilder {
         match row.get::<usize, rusqlite::types::Value>(0) {
             Ok(rusqlite::types::Value::Blob(b)) => {
                 let wkb_bytes = gpkg_geometry_to_wkb_bytes(&b)?;
-                self.geo_builder
-                    .push_wkb(Some(wkb_bytes))
-                    .map_err(|e| GpkgError::GeoArrow(format!("{e:?}")))?;
+                self.geo_builder.push_wkb(Some(wkb_bytes))?;
             }
             Ok(rusqlite::types::Value::Null) => {
-                self.geo_builder
-                    .push_wkb(None)
-                    .map_err(|e| GpkgError::GeoArrow(format!("{e:?}")))?;
+                self.geo_builder.push_wkb(None)?;
             }
             Ok(other) => {
                 return Err(GpkgError::InvalidArrowValue {
@@ -403,6 +395,8 @@ mod tests {
     use geo_types::Point;
     use geoarrow_array::GeoArrowArrayAccessor;
     use geoarrow_array::array::WkbArray;
+    use geoarrow_schema::error::GeoArrowError;
+    use rusqlite::config::DbConfig;
     use wkb::reader::GeometryType;
 
     #[test]
@@ -413,6 +407,35 @@ mod tests {
             ArrowGpkgReader::new(&gpkg, "points", 0),
             Err(GpkgError::InvalidBatchSize)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_wkb_keeps_the_original_error() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        create_test_layer(&gpkg)?;
+        // The triggers of the R-tree would reject the geometry.
+        gpkg.conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+        // A valid GeoPackage header (little endian, no envelope) without WKB after it
+        gpkg.conn.execute(
+            "INSERT INTO arrow_points (geom) VALUES (?1)",
+            [b"GP\x00\x01\x00\x00\x00\x00".as_slice()],
+        )?;
+
+        let err = ArrowGpkgReader::new(&gpkg, "arrow_points", 10)?
+            .next()
+            .expect("an item")
+            .expect_err("invalid WKB");
+        let arrow_schema::ArrowError::ExternalError(err) = err else {
+            panic!("{err:?}");
+        };
+        let err = err.downcast_ref::<GpkgError>().expect("GpkgError");
+        assert!(
+            matches!(err, GpkgError::GeoArrow(GeoArrowError::Wkb(_))),
+            "{err:?}"
+        );
+        assert!(std::error::Error::source(err).is_some_and(|e| e.is::<GeoArrowError>()));
         Ok(())
     }
 
