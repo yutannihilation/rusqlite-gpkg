@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatchReader};
+use arrow_array::RecordBatchReader;
 use arrow_schema::{FieldRef, SchemaRef};
-use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
 use geoarrow_schema::WkbType;
 
+use super::array_builder::ArrayBuilder;
 use crate::{
-    ColumnSpec, Gpkg, GpkgError, ValueRef,
-    gpkg::{PagedQuery, gpkg_geometry_to_wkb_bytes, read_value},
+    ColumnSpec, Gpkg, GpkgError,
+    gpkg::{PagedQuery, read_value},
 };
 
 /// Iterator that yields Arrow `RecordBatch`es of features from a GeoPackage layer.
@@ -145,42 +145,21 @@ impl<'a> ArrowGpkgReader<'a> {
     }
 
     fn create_record_batch_builder(&self) -> GpkgRecordBatchBuilder {
-        let string_builder = || {
-            arrow_array::builder::StringBuilder::with_capacity(self.batch_size, 8 * self.batch_size)
-        };
-        let builders: Vec<GpkgArrayBuilder> = self
+        let geometry_builder =
+            || ArrayBuilder::Geometry(super::wkb_builder(&self.wkb_type, self.batch_size));
+        let builders = self
             .columns
             .iter()
             .map(|col| match col.column_type {
-                crate::ColumnType::Boolean => GpkgArrayBuilder::Boolean(
-                    arrow_array::builder::BooleanBuilder::with_capacity(self.batch_size),
-                ),
-                crate::ColumnType::Varchar
-                | crate::ColumnType::Date
-                | crate::ColumnType::Datetime => GpkgArrayBuilder::Varchar(string_builder()),
-                crate::ColumnType::Other => GpkgArrayBuilder::Other(string_builder()),
-                crate::ColumnType::Double => GpkgArrayBuilder::Double(
-                    arrow_array::builder::Float64Builder::with_capacity(self.batch_size),
-                ),
-                crate::ColumnType::Integer => GpkgArrayBuilder::Integer(
-                    arrow_array::builder::Int64Builder::with_capacity(self.batch_size),
-                ),
-                crate::ColumnType::Blob => {
-                    GpkgArrayBuilder::Blob(arrow_array::builder::BinaryBuilder::with_capacity(
-                        self.batch_size,
-                        8 * self.batch_size,
-                    ))
-                }
-                crate::ColumnType::Geometry => {
-                    GpkgArrayBuilder::Geometry(super::wkb_builder(&self.wkb_type, self.batch_size))
-                }
+                crate::ColumnType::Geometry => geometry_builder(),
+                column_type => ArrayBuilder::new(column_type, self.batch_size),
             })
             .collect();
 
         GpkgRecordBatchBuilder {
             schema_ref: self.schema_ref.clone(),
             builders,
-            geo_builder: super::wkb_builder(&self.wkb_type, self.batch_size),
+            geo_builder: geometry_builder(),
         }
     }
 
@@ -246,145 +225,32 @@ impl<'a> RecordBatchReader for ArrowGpkgReader<'a> {
     }
 }
 
-enum GpkgArrayBuilder {
-    Boolean(arrow_array::builder::BooleanBuilder),
-    Varchar(arrow_array::builder::StringBuilder),
-    Double(arrow_array::builder::Float64Builder),
-    Integer(arrow_array::builder::Int64Builder),
-    Blob(arrow_array::builder::BinaryBuilder),
-    /// A `ColumnType::Other` column, whose values are converted to strings.
-    Other(arrow_array::builder::StringBuilder),
-    // Note: Since WkbBuilder doesn't implement ArrayBuilder trait, we cannot use Box<dyn ArrayBuilder> to unify this
-    Geometry(WkbBuilder<i32>),
-}
-
-impl GpkgArrayBuilder {
-    fn push(&mut self, value: ValueRef<'_>) -> crate::error::Result<()> {
-        match self {
-            GpkgArrayBuilder::Boolean(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Integer(i) => builder.append_value(i == 1),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "INTEGER or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            GpkgArrayBuilder::Varchar(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Text(t) => builder.append_value(t),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "TEXT or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            GpkgArrayBuilder::Double(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Real(f) => builder.append_value(f),
-                // NUMERIC and DECIMAL columns store whole numbers as integers.
-                ValueRef::Integer(i) => builder.append_value(i as f64),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "REAL, INTEGER, or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            GpkgArrayBuilder::Integer(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Integer(i) => builder.append_value(i),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "INTEGER or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            GpkgArrayBuilder::Blob(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Blob(b) => builder.append_value(b),
-                other => {
-                    return Err(GpkgError::InvalidArrowValue {
-                        expected: "BLOB or NULL",
-                        actual: super::value_type_name(other),
-                    });
-                }
-            },
-            GpkgArrayBuilder::Other(builder) => {
-                builder.append_option(super::value_to_string(value))
-            }
-            GpkgArrayBuilder::Geometry(builder) => push_geometry(builder, value)?,
-        }
-
-        Ok(())
-    }
-}
-
 struct GpkgRecordBatchBuilder {
     pub(crate) schema_ref: SchemaRef,
-    pub(crate) builders: Vec<GpkgArrayBuilder>,
-    pub(crate) geo_builder: WkbBuilder<i32>,
+    pub(crate) builders: Vec<ArrayBuilder>,
+    pub(crate) geo_builder: ArrayBuilder,
 }
 
 impl GpkgRecordBatchBuilder {
     pub(crate) fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
         for (i, builder) in self.builders.iter_mut().enumerate() {
             // Column 0 is the geometry, the primary key and the properties start at column 1.
-            let column_index = i + 1;
-            builder.push(read_value(row, column_index)?)?;
+            builder.push(read_value(row, i + 1)?)?;
         }
 
-        push_geometry(&mut self.geo_builder, read_value(row, 0)?)?;
-
-        Ok(())
+        self.geo_builder.push(read_value(row, 0)?)
     }
 
     fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let mut columns: Vec<ArrayRef> = self
+        let columns = self
             .builders
             .into_iter()
-            .map(|b| match b {
-                GpkgArrayBuilder::Boolean(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Varchar(mut builder) | GpkgArrayBuilder::Other(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Double(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Integer(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Blob(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Geometry(builder) => builder.finish().into_array_ref(),
-            })
+            .chain([self.geo_builder])
+            .map(ArrayBuilder::finish)
             .collect();
-        columns.push(self.geo_builder.finish().into_array_ref());
 
         Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
     }
-}
-
-fn push_geometry(builder: &mut WkbBuilder<i32>, value: ValueRef<'_>) -> crate::error::Result<()> {
-    match value {
-        ValueRef::Null => builder.push_wkb(None)?,
-        ValueRef::Blob(b) => {
-            builder.push_wkb(Some(gpkg_geometry_to_wkb_bytes(b)?))?;
-        }
-        other => {
-            return Err(GpkgError::InvalidArrowValue {
-                expected: "BLOB or NULL",
-                actual: super::value_type_name(other),
-            });
-        }
-    }
-    Ok(())
 }
 
 #[cfg(all(test, feature = "arrow"))]
