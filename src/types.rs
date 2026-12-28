@@ -613,7 +613,12 @@ fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
 ///   `Value::try_from()`, because they can be above `i64::MAX`, the largest integer in SQLite)
 /// - Floats: `f64`, `f32`
 /// - Text: `String`, `&str`
+/// - Blob: `Vec<u8>`, `&[u8]`
 /// - Geometry: `wkb::reader::Wkb<'_>` from `Value::Geometry` or `Value::Blob`
+/// - Nullable values: an `Option` of any of the above, where `Value::Null` is `None`
+///
+/// `&str`, `&[u8]`, and `Wkb` borrow from the value, so they are converted from
+/// `&Value`. The others are converted from both `Value` and `&Value`.
 ///
 /// ```no_run
 /// use rusqlite_gpkg::Value;
@@ -641,6 +646,18 @@ impl From<&str> for Value {
 impl From<String> for Value {
     fn from(value: String) -> Self {
         Value::Text(value)
+    }
+}
+
+impl From<&[u8]> for Value {
+    fn from(value: &[u8]) -> Self {
+        Value::Blob(value.to_vec())
+    }
+}
+
+impl From<Vec<u8>> for Value {
+    fn from(value: Vec<u8>) -> Self {
+        Value::Blob(value)
     }
 }
 
@@ -924,14 +941,14 @@ impl TryFrom<Value> for bool {
     }
 }
 
-impl<T> TryFrom<&Value> for Option<T>
+impl<'a, T> TryFrom<&'a Value> for Option<T>
 where
-    T: for<'a> TryFrom<&'a Value, Error = GpkgError>,
+    T: TryFrom<&'a Value, Error = GpkgError>,
 {
     type Error = GpkgError;
 
     #[inline]
-    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+    fn try_from(value: &'a Value) -> Result<Self, Self::Error> {
         match value {
             Value::Null => Ok(None),
             _ => Ok(Some(T::try_from(value)?)),
@@ -941,13 +958,28 @@ where
 
 impl<T> TryFrom<Value> for Option<T>
 where
-    T: for<'a> TryFrom<&'a Value, Error = GpkgError>,
+    T: TryFrom<Value, Error = GpkgError>,
 {
     type Error = GpkgError;
 
     #[inline]
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        (&value).try_into()
+        match value {
+            Value::Null => Ok(None),
+            _ => Ok(Some(T::try_from(value)?)),
+        }
+    }
+}
+
+impl TryFrom<&Value> for String {
+    type Error = GpkgError;
+
+    #[inline]
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Text(s) => Ok(s.clone()),
+            _ => Err(invalid_type("String", value)),
+        }
     }
 }
 
@@ -971,6 +1003,42 @@ impl<'a> TryFrom<&'a Value> for &'a str {
         match value {
             Value::Text(s) => Ok(s.as_str()),
             _ => Err(invalid_type("&str", value)),
+        }
+    }
+}
+
+impl TryFrom<&Value> for Vec<u8> {
+    type Error = GpkgError;
+
+    #[inline]
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Blob(bytes) => Ok(bytes.clone()),
+            _ => Err(invalid_type("Vec<u8>", value)),
+        }
+    }
+}
+
+impl TryFrom<Value> for Vec<u8> {
+    type Error = GpkgError;
+
+    #[inline]
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Blob(bytes) => Ok(bytes),
+            other => Err(invalid_type("Vec<u8>", &other)),
+        }
+    }
+}
+
+impl<'a> TryFrom<&'a Value> for &'a [u8] {
+    type Error = GpkgError;
+
+    #[inline]
+    fn try_from(value: &'a Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Blob(bytes) => Ok(bytes.as_slice()),
+            _ => Err(invalid_type("&[u8]", value)),
         }
     }
 }
@@ -1051,6 +1119,116 @@ mod tests {
         let parsed: Option<i64> = (&value).try_into()?;
         assert_eq!(parsed, Some(42));
         Ok(())
+    }
+
+    #[test]
+    fn nullable_text_converts_to_option() -> Result<(), GpkgError> {
+        let text = Value::Text("alpha".to_string());
+
+        let borrowed: Option<&str> = (&text).try_into()?;
+        assert_eq!(borrowed, Some("alpha"));
+        let copied: Option<String> = (&text).try_into()?;
+        assert_eq!(copied.as_deref(), Some("alpha"));
+        let owned: Option<String> = text.try_into()?;
+        assert_eq!(owned.as_deref(), Some("alpha"));
+
+        let borrowed: Option<&str> = (&Value::Null).try_into()?;
+        assert_eq!(borrowed, None);
+        let copied: Option<String> = (&Value::Null).try_into()?;
+        assert_eq!(copied, None);
+        let owned: Option<String> = Value::Null.try_into()?;
+        assert_eq!(owned, None);
+        Ok(())
+    }
+
+    #[test]
+    fn option_try_from_value_of_another_type_is_an_error() {
+        assert!(matches!(
+            Option::<String>::try_from(Value::Integer(1)),
+            Err(GpkgError::ValueTypeMismatch {
+                expected: "String",
+                actual: "INTEGER"
+            })
+        ));
+        assert!(matches!(
+            Option::<&str>::try_from(&Value::Integer(1)),
+            Err(GpkgError::ValueTypeMismatch {
+                expected: "&str",
+                actual: "INTEGER"
+            })
+        ));
+    }
+
+    #[test]
+    fn string_try_from_ref_copies_the_text() -> Result<(), GpkgError> {
+        let value = Value::Text("alpha".to_string());
+        let parsed: String = (&value).try_into()?;
+        assert_eq!(parsed, "alpha");
+        assert!(matches!(
+            String::try_from(&Value::Null),
+            Err(GpkgError::ValueTypeMismatch {
+                expected: "String",
+                actual: "NULL"
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn blob_converts_to_bytes() -> Result<(), GpkgError> {
+        let bytes = [1_u8, 2, 3];
+        let value = Value::Blob(bytes.to_vec());
+
+        let borrowed: &[u8] = (&value).try_into()?;
+        assert_eq!(borrowed, bytes);
+        let borrowed: Option<&[u8]> = (&value).try_into()?;
+        assert_eq!(borrowed, Some(bytes.as_slice()));
+        let copied: Vec<u8> = (&value).try_into()?;
+        assert_eq!(copied, bytes);
+        let owned: Vec<u8> = value.clone().try_into()?;
+        assert_eq!(owned, bytes);
+        let owned: Option<Vec<u8>> = value.try_into()?;
+        assert_eq!(owned.as_deref(), Some(bytes.as_slice()));
+        let owned: Option<Vec<u8>> = Value::Null.try_into()?;
+        assert_eq!(owned, None);
+
+        let text = Value::Text("alpha".to_string());
+        assert!(matches!(
+            <&[u8]>::try_from(&text),
+            Err(GpkgError::ValueTypeMismatch {
+                expected: "&[u8]",
+                actual: "TEXT"
+            })
+        ));
+        assert!(matches!(
+            Vec::<u8>::try_from(&text),
+            Err(GpkgError::ValueTypeMismatch {
+                expected: "Vec<u8>",
+                actual: "TEXT"
+            })
+        ));
+        assert!(matches!(
+            Vec::<u8>::try_from(text),
+            Err(GpkgError::ValueTypeMismatch {
+                expected: "Vec<u8>",
+                actual: "TEXT"
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn params_accepts_blobs() {
+        let bytes = [1_u8, 2, 3];
+        let params: &[Value] = params![bytes.to_vec(), bytes.as_slice(), None::<Vec<u8>>];
+        assert_eq!(
+            params,
+            [
+                Value::Blob(bytes.to_vec()),
+                Value::Blob(bytes.to_vec()),
+                Value::Null
+            ]
+        );
     }
 
     #[test]

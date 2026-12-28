@@ -340,6 +340,11 @@ use rusqlite_gpkg::Value;
 let value = Value::Null;
 let maybe_i64: Option<i64> = value.try_into()?;
 assert_eq!(maybe_i64, None);
+
+// Text and blobs can also be borrowed from a `&Value`.
+let value = Value::from("alpha");
+let maybe_str: Option<&str> = (&value).try_into()?;
+assert_eq!(maybe_str, Some("alpha"));
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 

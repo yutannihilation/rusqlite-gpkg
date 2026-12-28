@@ -352,6 +352,18 @@ impl<'a> TryFrom<ValueRef<'a>> for &'a [u8] {
     }
 }
 
+impl TryFrom<ValueRef<'_>> for Vec<u8> {
+    type Error = GpkgError;
+
+    #[inline]
+    fn try_from(value: ValueRef<'_>) -> Result<Self> {
+        match value {
+            ValueRef::Blob(bytes) => Ok(bytes.to_vec()),
+            _ => Err(invalid_type("Vec<u8>", value)),
+        }
+    }
+}
+
 impl<'a> TryFrom<ValueRef<'a>> for Wkb<'a> {
     type Error = GpkgError;
 
@@ -738,10 +750,13 @@ mod tests {
                 f32,
                 bool,
                 String,
+                Vec<u8>,
                 Option<i64>,
                 Option<u8>,
                 Option<f64>,
-                Option<bool>
+                Option<bool>,
+                Option<String>,
+                Option<Vec<u8>>
             );
         }
 
