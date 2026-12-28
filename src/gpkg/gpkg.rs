@@ -28,6 +28,7 @@ use crate::types::{
 use crate::vfs::HybridVfsBuilder;
 use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
+use std::cell::Cell;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use std::io::{Seek, Write};
 use std::path::Path;
@@ -346,6 +347,7 @@ impl Gpkg {
             is_primary_key_assigned: self.is_primary_key_assigned(layer_name)?,
             insert_sql,
             update_sql,
+            defers_contents_update: Cell::new(false),
         })
     }
 
@@ -461,6 +463,7 @@ impl Gpkg {
             is_primary_key_assigned: true,
             insert_sql,
             update_sql,
+            defers_contents_update: Cell::new(false),
         })
     }
 

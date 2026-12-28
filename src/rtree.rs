@@ -480,22 +480,41 @@ pub(crate) fn for_each_geometry_bounds(
     Ok(())
 }
 
+/// Compute the bounding box of all the rows by reading every geometry. Returns
+/// `None` if there is no geometry that is not empty.
+pub(crate) fn geometry_extent(
+    conn: &Connection,
+    table: &str,
+    geom_column: &str,
+    id_column: &str,
+) -> Result<Option<Bounds>> {
+    let mut extent = None;
+    for_each_geometry_bounds(conn, table, geom_column, id_column, |_, bounds| {
+        Bounds::extend(&mut extent, bounds);
+    })?;
+    Ok(extent.filter(Bounds::is_valid))
+}
+
 /// Read what the R-tree of a geometry column should contain: the bounding box
-/// of every row whose geometry is neither NULL nor empty.
+/// of every row whose geometry is neither NULL nor empty. The second value is
+/// the bounding box of all of them, the same as [`geometry_extent()`].
 fn read_entries(
     conn: &Connection,
     table: &str,
     geom_column: &str,
     id_column: &str,
-) -> Result<Vec<Cell>> {
+) -> Result<(Vec<Cell>, Option<Bounds>)> {
     let mut entries = Vec::new();
+    let mut extent = None;
     for_each_geometry_bounds(conn, table, geom_column, id_column, |id, b| {
         entries.push(Cell::new(id, b.minx, b.maxx, b.miny, b.maxy));
+        Bounds::extend(&mut extent, b);
     })?;
-    Ok(entries)
+    Ok((entries, extent.filter(Bounds::is_valid)))
 }
 
 /// Rebuild the R-tree of a geometry column from the rows of the feature table.
+/// Returns the bounding box of all the rows, the same as [`geometry_extent()`].
 ///
 /// It needs about 45 bytes of memory per row.
 pub(crate) fn rebuild_rtree(
@@ -503,7 +522,7 @@ pub(crate) fn rebuild_rtree(
     table: &str,
     geom_column: &str,
     id_column: &str,
-) -> Result<()> {
+) -> Result<Option<Bounds>> {
     // Create the R-tree anew, so that it has the columns of the GeoPackage spec
     // and nothing of the old one, which may be damaged, matters.
     conn.execute_batch(&gpkg_rtree_drop_sql(table, geom_column))?;
@@ -511,8 +530,9 @@ pub(crate) fn rebuild_rtree(
 
     let rtree = rtree_name(table, geom_column);
     let node_size = rtree_node_size(conn, &rtree)?;
-    let entries = read_entries(conn, table, geom_column, id_column)?;
-    write_packed_rtree(conn, &rtree, node_size, entries)
+    let (entries, extent) = read_entries(conn, table, geom_column, id_column)?;
+    write_packed_rtree(conn, &rtree, node_size, entries)?;
+    Ok(extent)
 }
 
 /// Whether the feature table has triggers of the R-tree of the geometry

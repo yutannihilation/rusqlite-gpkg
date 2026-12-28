@@ -29,6 +29,26 @@ impl Bounds {
     pub(crate) fn is_valid(&self) -> bool {
         self.minx <= self.maxx && self.miny <= self.maxy
     }
+
+    /// The bounds of both. NaN is ignored if the other has a value.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            minx: self.minx.min(other.minx),
+            maxx: self.maxx.max(other.maxx),
+            miny: self.miny.min(other.miny),
+            maxy: self.maxy.max(other.maxy),
+        }
+    }
+
+    /// Grow the bounds to include another. `None` is the bounds of nothing.
+    pub(crate) fn extend(bounds: &mut Option<Self>, other: Self) {
+        *bounds = Some(bounds.map_or(other, |b| b.union(other)));
+    }
+
+    /// `[min_x, min_y, max_x, max_y]`, the order that the public API uses.
+    pub(crate) fn to_extent(self) -> [f64; 4] {
+        [self.minx, self.miny, self.maxx, self.maxy]
+    }
 }
 
 struct BoundsAccumulator {

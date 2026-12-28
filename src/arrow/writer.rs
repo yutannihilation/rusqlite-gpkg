@@ -12,9 +12,12 @@ use wkb::reader::Wkb;
 
 use super::{check_same_columns, extract_value, field_to_column_spec};
 use crate::Gpkg;
+use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
-use crate::gpkg::{geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
+use crate::gpkg::{
+    geometry_to_gpkg_geometry, gpkg_geometry_bounds, record_change, wkb_to_gpkg_geometry,
+};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{DimensionSpec, GeometryTypeSpec};
 
@@ -202,6 +205,7 @@ impl<'a> ArrowGpkgWriter<'a> {
         let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);
         let mut has_z = false;
         let mut has_m = false;
+        let mut batch_bounds = None;
 
         let geom_array = batch.column(state.geom_index);
         // Use the field of this batch, because its encoding can differ from the first one.
@@ -225,6 +229,9 @@ impl<'a> ArrowGpkgWriter<'a> {
                 Some((geom_blob, dimensions)) => {
                     has_z |= matches!(dimensions, Dimensions::Xyz | Dimensions::Xyzm);
                     has_m |= matches!(dimensions, Dimensions::Xym | Dimensions::Xyzm);
+                    if let Some(bounds) = gpkg_geometry_bounds(&geom_blob)? {
+                        Bounds::extend(&mut batch_bounds, bounds);
+                    }
                     rusqlite::types::Value::Blob(geom_blob)
                 }
                 None => rusqlite::types::Value::Null,
@@ -243,6 +250,17 @@ impl<'a> ArrowGpkgWriter<'a> {
             if has_value {
                 self.gpkg.conn.execute(sql, [&self.layer_name])?;
             }
+        }
+
+        if batch.num_rows() > 0 {
+            record_change(
+                &self.gpkg.conn,
+                &self.layer_name,
+                state.schema.field(state.geom_index).name(),
+                // `Gpkg::create_layer()` always makes this the primary key.
+                "fid",
+                batch_bounds,
+            )?;
         }
         Ok(())
     }
@@ -1521,6 +1539,42 @@ mod tests {
         let layer = gpkg.get_layer("points")?;
         assert_eq!(layer.features()?.len(), 2);
         assert_eq!(layer.geometry_dimension().to_zm(), (2, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn write_updates_extent_and_last_change() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        // The extent, and whether `last_change` is not the one set below.
+        let contents = || -> Result<([Option<f64>; 4], bool)> {
+            Ok(gpkg.conn.query_row(
+                "SELECT min_x, min_y, max_x, max_y, last_change != 'old' FROM gpkg_contents",
+                [],
+                |r| Ok(([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?], r.get(4)?)),
+            )?)
+        };
+        let reset = || {
+            gpkg.conn
+                .execute_batch("UPDATE gpkg_contents SET last_change = 'old'")
+        };
+
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_batch(&[] as &[&str], &[None]))?;
+        assert_eq!(contents()?, ([None; 4], true));
+
+        writer.write(&make_wkt_batch(&["POINT (1 2)", "LINESTRING (0 5, 3 4)"]))?;
+        assert_eq!(contents()?.0, [0.0, 2.0, 3.0, 5.0].map(Some));
+
+        reset()?;
+        writer.write(&make_wkt_batch(&["POINT (8 -9)", "POINT (1 1)"]))?;
+        assert_eq!(contents()?, ([0.0, -9.0, 8.0, 5.0].map(Some), true));
+
+        // Neither an empty nor a failed batch changes anything.
+        reset()?;
+        writer.write(&make_wkt_batch(&[]))?;
+        let result = writer.write(&make_failing_batch(&["POINT (99 99)"]));
+        assert!(result.is_err());
+        assert_eq!(contents()?, ([0.0, -9.0, 8.0, 5.0].map(Some), false));
         Ok(())
     }
 
