@@ -21,15 +21,15 @@ use crate::GpkgFeatureRef;
 pub struct GpkgLayer {
     pub(super) conn: Rc<rusqlite::Connection>,
     pub(super) is_read_only: bool,
-    pub layer_name: String,
-    pub geometry_column: String,
-    pub primary_key_column: String,
-    pub geometry_type: GeometryTypeSpec,
-    pub geometry_dimension: DimensionSpec,
-    /// The `srs_id` in `gpkg_spatial_ref_sys`. It can be negative: `-1` is the
-    /// undefined Cartesian SRS.
-    pub srs_id: i32,
-    pub property_columns: Vec<ColumnSpec>,
+    // Not public: the SQL and the index below are built from these fields, so
+    // changing one of them would make the handle disagree with itself.
+    pub(super) layer_name: String,
+    pub(super) geometry_column: String,
+    pub(super) primary_key_column: String,
+    pub(super) geometry_type: GeometryTypeSpec,
+    pub(super) geometry_dimension: DimensionSpec,
+    pub(super) srs_id: i32,
+    pub(super) property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
     /// Whether an inserted row gets a primary key by itself.
     pub(super) is_primary_key_assigned: bool,
@@ -43,6 +43,44 @@ pub(super) const GEOMETRY_INDEX: usize = 0;
 pub(super) const PRIMARY_INDEX: usize = 1;
 
 impl GpkgLayer {
+    /// The name of the layer, which is also the name of its table.
+    pub fn layer_name(&self) -> &str {
+        &self.layer_name
+    }
+
+    /// The name of the geometry column.
+    pub fn geometry_column(&self) -> &str {
+        &self.geometry_column
+    }
+
+    /// The name of the primary key column.
+    pub fn primary_key_column(&self) -> &str {
+        &self.primary_key_column
+    }
+
+    /// The geometry type of the layer.
+    pub fn geometry_type(&self) -> GeometryTypeSpec {
+        self.geometry_type
+    }
+
+    /// Whether the geometries of the layer have Z and M values.
+    pub fn geometry_dimension(&self) -> DimensionSpec {
+        self.geometry_dimension
+    }
+
+    /// The `srs_id` in `gpkg_spatial_ref_sys`. It can be negative: `-1` is the
+    /// undefined Cartesian SRS.
+    pub fn srs_id(&self) -> i32 {
+        self.srs_id
+    }
+
+    /// The property columns, in the order of [`GpkgFeature::properties()`].
+    ///
+    /// The geometry column and the primary key column are not included.
+    pub fn property_columns(&self) -> &[ColumnSpec] {
+        &self.property_columns
+    }
+
     /// Return all the features in the layer.
     ///
     /// Example:
@@ -608,6 +646,39 @@ pub(super) mod tests {
 
     fn generated_gpkg_path() -> &'static str {
         "src/test/test_generated.gpkg"
+    }
+
+    #[test]
+    fn accessors_describe_the_layer() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = ["name", "note"].map(|name| ColumnSpec {
+            name: name.to_string(),
+            column_type: ColumnType::Varchar,
+        });
+        let created = gpkg.create_layer(
+            "points",
+            "the_geom",
+            GeometryType::Point,
+            DimensionSpec::xyz(),
+            -1,
+            &columns,
+        )?;
+
+        for layer in [created, gpkg.get_layer("points")?] {
+            assert_eq!(layer.layer_name(), "points");
+            assert_eq!(layer.geometry_column(), "the_geom");
+            assert_eq!(layer.primary_key_column(), "fid");
+            assert_eq!(
+                layer.geometry_type(),
+                GeometryTypeSpec::Only(GeometryType::Point)
+            );
+            assert_eq!(layer.geometry_dimension(), DimensionSpec::xyz());
+            assert_eq!(layer.srs_id(), -1);
+            let names: Vec<_> = layer.property_columns().iter().map(|c| &c.name).collect();
+            assert_eq!(names, ["name", "note"]);
+        }
+
+        Ok(())
     }
 
     fn gpkg_blob_from_geometry<G: GeometryTrait<T = f64>>(

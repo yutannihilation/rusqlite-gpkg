@@ -462,7 +462,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write_geometry(&mut wkt, &geom)?;
             println!("{layer_name}: {wkt}");
 
-            for column in &layer.property_columns {
+            for column in layer.property_columns() {
                 // Property values are returned as `Value`.
                 let value = feature.property(&column.name).unwrap_or(Value::Null);
                 println!("  {} = {:?}", column.name, value);

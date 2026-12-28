@@ -27,19 +27,19 @@ fn dump_layer(gpkg: &Gpkg, layer_name: &str) -> Result<(), Box<dyn std::error::E
     println!("layer: {layer_name}");
 
     let layer = gpkg.get_layer(layer_name)?;
-    let pk = &layer.primary_key_column;
+    let pk = layer.primary_key_column();
 
     for feature in layer.features()? {
         let id = feature.id();
-        let mut values = Vec::with_capacity(layer.property_columns.len() + 1);
+        let mut values = Vec::with_capacity(layer.property_columns().len() + 1);
         let wkb = feature
             .geometry()
             .map_err(|err| format!("{pk}={id}: {err}"))?;
         let mut wkt = String::new();
         write_geometry(&mut wkt, &wkb).map_err(|err| format!("{pk}={id}: {err}"))?;
-        values.push(format!("{}={wkt}", layer.geometry_column));
+        values.push(format!("{}={wkt}", layer.geometry_column()));
 
-        for column in &layer.property_columns {
+        for column in layer.property_columns() {
             let value = feature.property(&column.name).unwrap_or(Value::Null);
             values.push(format!("{}={}", column.name, format_value(&value)));
         }
