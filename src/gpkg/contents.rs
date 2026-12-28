@@ -4,67 +4,102 @@
 //! The extent is what other tools zoom to without scanning the layer. Writes
 //! only grow it, because shrinking it needs the geometries of all the features.
 //! It is made exact when they are read anyway, i.e. when the spatial index is
-//! rebuilt.
+//! rebuilt. Infinite coordinates don't count, as nothing can zoom to them.
 //!
 //! Updating the row costs more than writing a feature, so `bulk_write()` puts it
-//! off with [`DeferredChanges`].
+//! off (see [`ContentsState::defer()`]).
 //!
 //! A layer that is not registered in `gpkg_contents` has no row to maintain,
-//! which is not an error.
+//! which is not an error. Neither is a database without the table: a layer can
+//! be opened without it.
 
+use super::GpkgLayer;
+use super::transaction::Transaction;
 use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
-use crate::ogc_sql::{SQL_RECORD_CHANGE, SQL_UPDATE_GPKG_CONTENTS_EXTENT};
-use crate::rtree::geometry_extent;
+use crate::ogc_sql::{SQL_RECORD_CHANGE, SQL_UPDATE_GPKG_CONTENTS_EXTENT, is_view, table_exists};
+use crate::rtree::for_each_geometry_bounds;
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-/// The layers whose changes are recorded later, at the end of `bulk_write()`,
-/// and the bounds of the geometries that were written to them so far.
+/// What is known about the layers besides what `gpkg_contents` has.
 ///
 /// This is shared by everything that writes through the same connection, so
-/// that it doesn't matter which handle of the layer is used.
+/// that it doesn't matter which handle of a layer is used.
 #[derive(Clone, Debug, Default)]
-pub(super) struct DeferredChanges(Rc<RefCell<HashMap<String, Option<Bounds>>>>);
+pub(super) struct ContentsState(Rc<RefCell<State>>);
 
-impl DeferredChanges {
+#[derive(Debug, Default)]
+struct State {
+    /// The layers whose changes are recorded later, at the end of
+    /// `bulk_write()`, and the bounds of what was written to them so far.
+    deferred: HashMap<String, Option<Bounds>>,
+    /// The layers whose extent can't be computed, because they have a geometry
+    /// that this crate can't read. This is to not try it again on every write.
+    without_extent: HashSet<String>,
+}
+
+impl ContentsState {
+    /// Begin a transaction for writing to a layer.
+    pub(super) fn begin<'a>(&self, conn: &'a Connection) -> Result<Transaction<'a>> {
+        self.forget_stale_deferrals(conn);
+        Transaction::begin(conn)
+    }
+
+    /// `bulk_write()` is one transaction. If none is active, SQLite has rolled
+    /// it back by itself, and what is written from now on is committed without
+    /// waiting for its end, so nothing can be put off anymore.
+    fn forget_stale_deferrals(&self, conn: &Connection) {
+        if conn.is_autocommit() {
+            self.0.borrow_mut().deferred.clear();
+        }
+    }
+
     /// Put off the changes of a layer until the returned value is dropped.
-    /// Returns `None` if they are already put off.
+    /// Returns `None` if they are already put off. Run this in a transaction
+    /// that [`begin()`](Self::begin) returned.
     pub(super) fn defer(&self, layer_name: &str) -> Option<Deferral> {
-        let mut layers = self.0.borrow_mut();
-        if layers.contains_key(layer_name) {
+        let deferred = &mut self.0.borrow_mut().deferred;
+        if deferred.contains_key(layer_name) {
             return None;
         }
-        layers.insert(layer_name.to_string(), None);
+        deferred.insert(layer_name.to_string(), None);
         Some(Deferral {
-            changes: self.clone(),
+            state: self.clone(),
             layer_name: layer_name.to_string(),
         })
     }
 
-    pub(super) fn is_deferred(&self, layer_name: &str) -> bool {
-        self.0.borrow().contains_key(layer_name)
+    pub(super) fn is_deferred(&self, conn: &Connection, layer_name: &str) -> bool {
+        self.forget_stale_deferrals(conn);
+        self.0.borrow().deferred.contains_key(layer_name)
     }
 
     /// Add a change if the changes of the layer are put off. Returns whether
     /// they are.
-    pub(super) fn add(&self, layer_name: &str, bounds: Option<Bounds>) -> bool {
-        let mut layers = self.0.borrow_mut();
-        let Some(all_bounds) = layers.get_mut(layer_name) else {
+    fn add(&self, layer_name: &str, bounds: Option<Bounds>) -> bool {
+        let deferred = &mut self.0.borrow_mut().deferred;
+        let Some(all_bounds) = deferred.get_mut(layer_name) else {
             return false;
         };
         if let Some(bounds) = bounds {
-            Bounds::extend(all_bounds, bounds);
+            Bounds::extend_finite(all_bounds, bounds);
         }
         true
     }
+
+    /// Forget that the extent of a layer can't be computed, because the layer
+    /// has other features now.
+    pub(super) fn retry_extent(&self, layer_name: &str) {
+        self.0.borrow_mut().without_extent.remove(layer_name);
+    }
 }
 
-/// See [`DeferredChanges::defer()`].
+/// See [`ContentsState::defer()`].
 pub(super) struct Deferral {
-    changes: DeferredChanges,
+    state: ContentsState,
     layer_name: String,
 }
 
@@ -72,68 +107,107 @@ impl Deferral {
     /// Stop putting the changes off, and return the bounds of what was written.
     /// They can be too large, because they include what was rolled back.
     pub(super) fn finish(self) -> Option<Bounds> {
-        self.changes.0.borrow_mut().remove(&self.layer_name)?
+        let deferred = &mut self.state.0.borrow_mut().deferred;
+        deferred.remove(&self.layer_name).flatten()
     }
 }
 
 impl Drop for Deferral {
     fn drop(&mut self) {
-        self.changes.0.borrow_mut().remove(&self.layer_name);
+        let deferred = &mut self.state.0.borrow_mut().deferred;
+        deferred.remove(&self.layer_name);
     }
 }
 
-/// Set `last_change` to now, and grow the extent so that it includes `bounds`,
-/// the bounds of the geometries that were just written (`None` if there are
-/// none).
-///
-/// If no extent is recorded, the layer is either new or written by something
-/// that didn't record it. The bounds alone would be wrong for the latter, so
-/// this reads the geometries of all the features. This happens only once per
-/// layer, because the extent is recorded after that (unless one of the
-/// geometries can't be read).
-///
-/// Run this in the same transaction as the write.
-pub(super) fn record_change(
-    conn: &Connection,
-    layer_name: &str,
-    geometry_column: &str,
-    primary_key_column: &str,
-    bounds: Option<Bounds>,
-) -> Result<()> {
-    // NaN is bound as NULL, which leaves the side as it is.
-    let [min_x, min_y, max_x, max_y] = bounds.map_or([f64::NAN; 4], Bounds::to_extent);
-    let has_extent: Option<bool> = conn
-        .prepare_cached(SQL_RECORD_CHANGE)?
-        .query_row(
-            rusqlite::params![layer_name, min_x, min_y, max_x, max_y],
-            |row| row.get(0),
-        )
-        .optional()?;
+impl GpkgLayer {
+    /// Set `last_change` to now, and grow the extent so that it includes
+    /// `bounds`, the bounds of the geometries that were just written (`None` if
+    /// there are none). While `bulk_write()` is running, this is put off.
+    ///
+    /// If no extent is recorded, the layer is either new or written by something
+    /// that didn't record it. The bounds alone would be wrong for the latter, so
+    /// this reads the geometries of all the features. This happens only once per
+    /// layer, because the extent is recorded after that, or known to be
+    /// impossible to compute.
+    ///
+    /// Run this in the same transaction as the write.
+    pub(crate) fn record_change(&self, bounds: Option<Bounds>) -> Result<()> {
+        if self.contents_state.add(&self.layer_name, bounds) {
+            return Ok(());
+        }
 
-    if has_extent == Some(false) && bounds.is_some_and(|b| b.is_valid()) {
-        let extent = match geometry_extent(conn, layer_name, geometry_column, primary_key_column) {
-            Ok(extent) => extent,
-            Err(err @ GpkgError::Sql(rusqlite::Error::SqliteFailure(..))) => return Err(err),
-            // Another feature has a geometry that this crate can't read. This
-            // is no reason to refuse the write; the extent remains unknown.
-            Err(_) => None,
-        };
-        set_extent(conn, layer_name, extent)?;
+        let bounds = bounds.map(Bounds::finite_sides);
+        // NaN is bound as NULL, which leaves the side as it is.
+        let [min_x, min_y, max_x, max_y] = bounds.map_or([f64::NAN; 4], Bounds::to_extent);
+        let has_extent: rusqlite::Result<Option<bool>> = self
+            .conn
+            .prepare_cached(SQL_RECORD_CHANGE)
+            .and_then(|mut stmt| {
+                stmt.query_row(
+                    rusqlite::params![self.layer_name, min_x, min_y, max_x, max_y],
+                    |row| row.get(0),
+                )
+                .optional()
+            });
+        let has_extent = self.unless_no_contents(has_extent)?.flatten();
+
+        if has_extent == Some(false)
+            && bounds.is_some_and(|b| b.is_valid())
+            && !self.is_without_extent()
+        {
+            match self.compute_finite_extent() {
+                Ok(extent) => self.set_recorded_extent(extent)?,
+                Err(err @ GpkgError::Sql(rusqlite::Error::SqliteFailure(..))) => return Err(err),
+                // Another feature has a geometry that this crate can't read.
+                // This is no reason to refuse the write.
+                Err(_) => {
+                    let without_extent = &mut self.contents_state.0.borrow_mut().without_extent;
+                    without_extent.insert(self.layer_name.clone());
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Replace the extent. `None` means that it is unknown, or that the layer has no
-/// geometry. This doesn't change `last_change`.
-pub(super) fn set_extent(
-    conn: &Connection,
-    layer_name: &str,
-    extent: Option<Bounds>,
-) -> Result<()> {
-    let [min_x, min_y, max_x, max_y] = extent.map_or([f64::NAN; 4], Bounds::to_extent);
-    conn.execute(
-        SQL_UPDATE_GPKG_CONTENTS_EXTENT,
-        rusqlite::params![layer_name, min_x, min_y, max_x, max_y],
-    )?;
-    Ok(())
+    /// Replace the extent in `gpkg_contents`. `None` means that the layer has no
+    /// geometry. This doesn't change `last_change`.
+    pub(super) fn set_recorded_extent(&self, extent: Option<Bounds>) -> Result<()> {
+        self.contents_state.retry_extent(&self.layer_name);
+        let [min_x, min_y, max_x, max_y] = extent.map_or([f64::NAN; 4], Bounds::to_extent);
+        let updated = self.conn.execute(
+            SQL_UPDATE_GPKG_CONTENTS_EXTENT,
+            rusqlite::params![self.layer_name, min_x, min_y, max_x, max_y],
+        );
+        self.unless_no_contents(updated)?;
+        Ok(())
+    }
+
+    fn is_without_extent(&self) -> bool {
+        let without_extent = &self.contents_state.0.borrow().without_extent;
+        without_extent.contains(&self.layer_name)
+    }
+
+    /// Like [`extent()`](Self::extent), but without the infinite coordinates.
+    fn compute_finite_extent(&self) -> Result<Option<Bounds>> {
+        let mut extent = None;
+        for_each_geometry_bounds(
+            &self.conn,
+            &self.layer_name,
+            &self.geometry_column,
+            &self.primary_key_column,
+            |_, bounds| Bounds::extend_finite(&mut extent, bounds),
+        )?;
+        Ok(extent.filter(Bounds::is_valid))
+    }
+
+    /// Turn the error of an update of `gpkg_contents` into `None` if there is no
+    /// such table to update.
+    fn unless_no_contents<T>(&self, result: rusqlite::Result<T>) -> Result<Option<T>> {
+        const TABLE: &str = "gpkg_contents";
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(_) if !table_exists(&self.conn, TABLE)? || is_view(&self.conn, TABLE)? => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
 }

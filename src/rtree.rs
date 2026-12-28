@@ -488,16 +488,16 @@ pub(crate) fn geometry_extent(
     geom_column: &str,
     id_column: &str,
 ) -> Result<Option<Bounds>> {
-    let mut extent = None;
+    let mut extent: Option<Bounds> = None;
     for_each_geometry_bounds(conn, table, geom_column, id_column, |_, bounds| {
-        Bounds::extend(&mut extent, bounds);
+        extent = Some(extent.map_or(bounds, |e| e.union(bounds)));
     })?;
     Ok(extent.filter(Bounds::is_valid))
 }
 
 /// Read what the R-tree of a geometry column should contain: the bounding box
 /// of every row whose geometry is neither NULL nor empty. The second value is
-/// the bounding box of all of them, the same as [`geometry_extent()`].
+/// the bounding box of all of them without the infinite coordinates.
 fn read_entries(
     conn: &Connection,
     table: &str,
@@ -508,13 +508,14 @@ fn read_entries(
     let mut extent = None;
     for_each_geometry_bounds(conn, table, geom_column, id_column, |id, b| {
         entries.push(Cell::new(id, b.minx, b.maxx, b.miny, b.maxy));
-        Bounds::extend(&mut extent, b);
+        Bounds::extend_finite(&mut extent, b);
     })?;
     Ok((entries, extent.filter(Bounds::is_valid)))
 }
 
 /// Rebuild the R-tree of a geometry column from the rows of the feature table.
-/// Returns the bounding box of all the rows, the same as [`geometry_extent()`].
+/// Returns the bounding box of all the rows without the infinite coordinates,
+/// which is what `gpkg_contents` should have.
 ///
 /// It needs about 45 bytes of memory per row.
 pub(crate) fn rebuild_rtree(

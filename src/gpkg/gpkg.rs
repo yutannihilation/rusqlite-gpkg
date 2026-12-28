@@ -34,7 +34,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::attribute_table::GpkgAttributeTable;
-use super::contents::DeferredChanges;
+use super::contents::ContentsState;
 use super::layer::GpkgLayer;
 use super::tile_pyramid::{GpkgTilePyramid, has_other_zoom_intervals, validate_tile_matrix_set};
 use super::transaction::Transaction;
@@ -45,7 +45,7 @@ pub struct Gpkg {
     pub(crate) conn: Rc<rusqlite::Connection>,
     pub(crate) read_only: bool,
     /// Shared with the layers, like the connection.
-    deferred_changes: DeferredChanges,
+    contents_state: ContentsState,
 }
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -80,7 +80,7 @@ impl Gpkg {
         Ok(Self {
             conn,
             read_only,
-            deferred_changes: DeferredChanges::default(),
+            contents_state: ContentsState::default(),
         })
     }
 
@@ -353,7 +353,7 @@ impl Gpkg {
             is_primary_key_assigned: self.is_primary_key_assigned(layer_name)?,
             insert_sql,
             update_sql,
-            deferred_changes: self.deferred_changes.clone(),
+            contents_state: self.contents_state.clone(),
         })
     }
 
@@ -447,6 +447,8 @@ impl Gpkg {
         execute_rtree_sqls(&tx, layer_name, geometry_column, "fid")?;
 
         tx.commit()?;
+        // There may have been another layer of the same name.
+        self.contents_state.retry_extent(layer_name);
 
         let insert_sql =
             GpkgLayer::build_insert_sql(layer_name, geometry_column, other_column_specs);
@@ -469,7 +471,7 @@ impl Gpkg {
             is_primary_key_assigned: true,
             insert_sql,
             update_sql,
-            deferred_changes: self.deferred_changes.clone(),
+            contents_state: self.contents_state.clone(),
         })
     }
 
@@ -591,7 +593,7 @@ impl Gpkg {
     #[cfg(any(feature = "arrow", test))]
     pub(crate) fn transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         // Rolled back on drop unless committed.
-        let tx = Transaction::begin(&self.conn)?;
+        let tx = self.contents_state.begin(&self.conn)?;
         let value = f()?;
         tx.commit()?;
         Ok(value)

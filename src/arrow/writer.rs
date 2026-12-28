@@ -224,7 +224,7 @@ impl<'a> ArrowGpkgWriter<'a> {
                     has_z |= matches!(dimensions, Dimensions::Xyz | Dimensions::Xyzm);
                     has_m |= matches!(dimensions, Dimensions::Xym | Dimensions::Xyzm);
                     if let Some(bounds) = gpkg_geometry_bounds(&geom_blob)? {
-                        Bounds::extend(&mut batch_bounds, bounds);
+                        Bounds::extend_finite(&mut batch_bounds, bounds);
                     }
                     rusqlite::types::Value::Blob(geom_blob)
                 }
