@@ -172,7 +172,9 @@ pub struct GpkgLayerMetadata {
     pub geometry_column: String,
     pub geometry_type: GeometryTypeSpec,
     pub geometry_dimension: DimensionSpec,
-    pub srs_id: u32,
+    /// The `srs_id` in `gpkg_spatial_ref_sys`. It can be negative: `-1` is the
+    /// undefined Cartesian SRS.
+    pub srs_id: i32,
     pub other_columns: Vec<ColumnSpec>,
 }
 

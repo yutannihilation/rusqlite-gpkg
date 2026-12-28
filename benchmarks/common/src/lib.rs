@@ -16,7 +16,7 @@ pub const LAYER_NAME: &str = "bench";
 pub const GEOMETRY_COLUMN: &str = "geom";
 /// Property columns, in order: INTEGER, DOUBLE, TEXT.
 pub const COLUMNS: [&str; 3] = ["num", "value", "name"];
-pub const SRS_ID: u32 = 4326;
+pub const SRS_ID: i32 = 4326;
 /// Vertices per polygon ring, including the closing one.
 pub const RING_LEN: usize = 17;
 /// Rows per Arrow record batch (GDAL's default for `MAX_FEATURES_IN_BATCH`).

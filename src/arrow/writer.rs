@@ -58,7 +58,7 @@ pub struct ArrowGpkgWriter<'a> {
 /// Schema-derived state cached after initialization.
 struct WriterState {
     geom_index: usize,
-    srs_id: u32,
+    srs_id: i32,
     insert_sql: String,
     /// Column indices in the Arrow schema that map to property columns (excludes geometry).
     property_col_indices: Vec<usize>,
@@ -137,7 +137,7 @@ impl<'a> ArrowGpkgWriter<'a> {
         })
     }
 
-    fn ensure_srs_registered(&self, srs_id: u32) -> Result<()> {
+    fn ensure_srs_registered(&self, srs_id: i32) -> Result<()> {
         let exists: i64 = self.gpkg.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM gpkg_spatial_ref_sys WHERE srs_id = ?1)",
             rusqlite::params![srs_id],
@@ -147,18 +147,17 @@ impl<'a> ArrowGpkgWriter<'a> {
             return Ok(());
         }
 
+        // A negative SRID, such as -1 (undefined Cartesian SRS), is not an EPSG code.
+        if srs_id < 0 {
+            return Err(GpkgError::MissingSpatialRefSysId { srs_id });
+        }
+
         // GeoPackage requires a definition but we don't have a WKT1 source;
         // "undefined" is permitted by the spec for non-built-in SRS entries.
         let definition = "undefined";
         let name = format!("EPSG:{srs_id}");
-        self.gpkg.register_srs(
-            &name,
-            srs_id as i32,
-            "EPSG",
-            srs_id as i32,
-            definition,
-            &name,
-        )?;
+        self.gpkg
+            .register_srs(&name, srs_id, "EPSG", srs_id, definition, &name)?;
         Ok(())
     }
 
@@ -210,10 +209,10 @@ impl<'a> ArrowGpkgWriter<'a> {
     }
 }
 
-const UNDEFINED_GEOGRAPHIC_SRS_ID: u32 = 0;
+const UNDEFINED_GEOGRAPHIC_SRS_ID: i32 = 0;
 
 /// Identify the geometry column from GeoArrow extension metadata and extract its EPSG srs_id.
-fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, u32)> {
+fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
     for (i, field) in schema.fields().iter().enumerate() {
         if field.extension_type_name().is_some() {
             let metadata = Metadata::try_from(field.as_ref())
@@ -229,7 +228,7 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, u32)> {
 }
 
 /// Convert GeoArrow CRS metadata to an srs_id: the EPSG code, or 0 if there is no CRS.
-fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<u32> {
+fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
     let Some(crs_value) = crs.crs_value() else {
         return Ok(UNDEFINED_GEOGRAPHIC_SRS_ID);
     };
@@ -249,9 +248,9 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<u32> {
             }
             id.get("code")
                 .and_then(|v| v.as_u64())
-                .map(|c| c as u32)
+                .and_then(|c| i32::try_from(c).ok())
                 .ok_or_else(|| {
-                    GpkgError::GeoArrow("PROJJSON 'id' has no numeric 'code' field".to_string())
+                    GpkgError::GeoArrow("PROJJSON 'id' has no valid numeric 'code'".to_string())
                 })
         }
         Some(CrsType::Wkt2_2019) => {
@@ -260,7 +259,7 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<u32> {
                 .ok_or_else(|| GpkgError::GeoArrow("WKT2 CRS value is not a string".to_string()))?;
             let parsed = epsg_utils::parse_wkt2(wkt_str)
                 .map_err(|e| GpkgError::GeoArrow(format!("Failed to parse WKT2: {e}")))?;
-            parsed.to_epsg().map(|c| c as u32).ok_or_else(|| {
+            parsed.to_epsg().ok_or_else(|| {
                 GpkgError::GeoArrow("WKT2 CRS does not contain an EPSG identifier".to_string())
             })
         }
@@ -276,16 +275,18 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<u32> {
                     "Unsupported CRS authority in '{code_str}', only EPSG is supported"
                 )));
             }
-            code.parse::<u32>()
-                .map_err(|_| GpkgError::GeoArrow(format!("Invalid EPSG code in '{code_str}'")))
+            code.parse::<i32>()
+                .ok()
+                .filter(|code| *code >= 0)
+                .ok_or_else(|| GpkgError::GeoArrow(format!("Invalid EPSG code in '{code_str}'")))
         }
         Some(CrsType::Srid) | None => {
             let srid_str = crs_value
                 .as_str()
                 .ok_or_else(|| GpkgError::GeoArrow("SRID CRS value is not a string".to_string()))?;
             srid_str
-                .parse::<u32>()
-                .map_err(|_| GpkgError::GeoArrow(format!("Cannot parse SRID '{srid_str}' as u32")))
+                .parse::<i32>()
+                .map_err(|_| GpkgError::GeoArrow(format!("Cannot parse SRID '{srid_str}' as i32")))
         }
     }
 }
@@ -466,11 +467,12 @@ fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusql
 
 #[cfg(all(test, feature = "arrow"))]
 mod tests {
-    use super::ArrowGpkgWriter;
+    use super::{ArrowGpkgWriter, srs_id_from_crs};
     use crate::GpkgError;
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
+    use geoarrow_schema::Crs;
 
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema};
@@ -493,6 +495,26 @@ mod tests {
             builder.push_wkb(Some(&wkb_bytes)).unwrap();
         }
         builder.finish().into_array_ref()
+    }
+
+    #[test]
+    fn epsg_code_must_be_a_non_negative_i32() -> Result<()> {
+        let authority_code =
+            |code: i64| srs_id_from_crs(&Crs::from_authority_code(format!("EPSG:{code}")));
+        let projjson = |code: i64| {
+            srs_id_from_crs(&Crs::from_projjson(serde_json::json!({
+                "id": { "authority": "EPSG", "code": code }
+            })))
+        };
+
+        assert_eq!(authority_code(3857)?, 3857);
+        assert_eq!(projjson(3857)?, 3857);
+        // 2^32 + 4326 must not be truncated to 4326.
+        for code in [-1, 1 << 31, (1 << 32) + 4326] {
+            assert!(authority_code(code).is_err(), "{code}");
+            assert!(projjson(code).is_err(), "{code}");
+        }
+        Ok(())
     }
 
     #[test]

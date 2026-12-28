@@ -289,7 +289,7 @@ fn write_raw_rusqlite(
             // no envelope), srs_id.
             blob.clear();
             blob.extend_from_slice(&[b'G', b'P', 0, 0b0000_0001]);
-            blob.extend_from_slice(&(SRS_ID as i32).to_le_bytes());
+            blob.extend_from_slice(&SRS_ID.to_le_bytes());
             write_wkb(kind, &row.coords, &mut blob);
             stmt.execute(rusqlite::params![blob, row.num, row.value, row.name])
                 .expect("insert");

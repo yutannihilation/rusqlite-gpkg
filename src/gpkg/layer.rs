@@ -23,7 +23,9 @@ pub struct GpkgLayer {
     pub primary_key_column: String,
     pub geometry_type: GeometryTypeSpec,
     pub geometry_dimension: DimensionSpec,
-    pub srs_id: u32,
+    /// The `srs_id` in `gpkg_spatial_ref_sys`. It can be negative: `-1` is the
+    /// undefined Cartesian SRS.
+    pub srs_id: i32,
     pub property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
     pub(super) insert_sql: String,
@@ -561,7 +563,7 @@ pub(super) mod tests {
 
     fn gpkg_blob_from_geometry<G: GeometryTrait<T = f64>>(
         geometry: G,
-        srs_id: u32,
+        srs_id: i32,
     ) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         wkb::writer::write_geometry(&mut buf, &geometry, &Default::default())?;

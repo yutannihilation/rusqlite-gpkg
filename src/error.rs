@@ -76,7 +76,7 @@ pub enum GpkgError {
     },
     /// Referenced `srs_id` does not exist in `gpkg_spatial_ref_sys`.
     MissingSpatialRefSysId {
-        srs_id: u32,
+        srs_id: i32,
     },
     /// The table is registered in the GeoPackage metadata (e.g., `gpkg_contents`) but does not
     /// exist in the database.
