@@ -5,7 +5,6 @@ use super::{ColumnArray, check_same_columns, field_to_column_spec};
 use crate::Gpkg;
 use crate::error::Result;
 use crate::gpkg::GpkgAttributeTable;
-use crate::types::ColumnSpec;
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage attribute table (no geometry).
 ///
@@ -13,8 +12,10 @@ use crate::types::ColumnSpec;
 /// Arrow schema of the first batch and then inserts rows from each batch written
 /// via [`write`][Self::write].
 ///
+/// A primary key column is handled as in [`ArrowGpkgWriter`][crate::ArrowGpkgWriter].
+///
 /// All batches must have the same columns as the first one: the same names and
-/// GeoPackage column types in the same order. Otherwise, [`write`][Self::write]
+/// GeoPackage column types in the same order, and the same primary key. Otherwise, [`write`][Self::write]
 /// returns [`GpkgError::ArrowSchemaMismatch`][crate::GpkgError::ArrowSchemaMismatch].
 /// Arrow types that are stored in the same way, such as `Utf8` and `LargeUtf8`,
 /// can be mixed.
@@ -40,6 +41,9 @@ struct AttributeWriterState {
     /// The schema of the first batch, which the following ones must match.
     schema: SchemaRef,
     insert_sql: String,
+    /// Column indices in the Arrow schema of the columns to insert: the property columns, and the
+    /// primary key, if any.
+    col_indices: Vec<usize>,
 }
 
 impl<'a> ArrowGpkgAttributeWriter<'a> {
@@ -81,22 +85,41 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     }
 
     fn initialize(&self, schema: SchemaRef) -> Result<AttributeWriterState> {
-        let property_columns = build_property_columns(&schema)?;
+        let primary_key_index = super::primary_key_index(&schema);
+        let mut col_indices: Vec<usize> = (0..schema.fields().len())
+            .filter(|&i| Some(i) != primary_key_index)
+            .collect();
+        let mut columns = col_indices
+            .iter()
+            .map(|&i| field_to_column_spec(schema.field(i)))
+            .collect::<Result<Vec<_>>>()?;
 
-        self.gpkg
-            .create_attribute_table(&self.table_name, &property_columns)?;
+        let table = self
+            .gpkg
+            .create_attribute_table(&self.table_name, &columns)?;
 
-        let insert_sql = GpkgAttributeTable::build_insert_sql(&self.table_name, &property_columns);
+        // The new table already has a primary key, so only the insert statement needs it.
+        if let Some(index) = primary_key_index {
+            col_indices.push(index);
+            columns.push(table.primary_key().clone());
+        }
+        let insert_sql = GpkgAttributeTable::build_insert_sql(&self.table_name, &columns);
 
-        Ok(AttributeWriterState { schema, insert_sql })
+        Ok(AttributeWriterState {
+            schema,
+            insert_sql,
+            col_indices,
+        })
     }
 
     fn write_batch(&self, state: &AttributeWriterState, batch: &RecordBatch) -> Result<()> {
+        super::check_primary_key_values(batch)?;
+
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
-        let columns: Vec<ColumnArray> = batch
-            .columns()
+        let columns: Vec<ColumnArray> = state
+            .col_indices
             .iter()
-            .map(|array| ColumnArray::new(array))
+            .map(|&i| ColumnArray::new(batch.column(i)))
             .collect();
 
         for row_idx in 0..batch.num_rows() {
@@ -108,14 +131,6 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
         }
         Ok(())
     }
-}
-
-fn build_property_columns(schema: &SchemaRef) -> Result<Vec<ColumnSpec>> {
-    schema
-        .fields()
-        .iter()
-        .map(|field| field_to_column_spec(field))
-        .collect()
 }
 
 #[cfg(all(test, feature = "arrow"))]
@@ -153,10 +168,10 @@ mod tests {
         let read_batch = reader.next().unwrap()?;
 
         assert_eq!(read_batch.num_rows(), 2);
-        assert_eq!(read_batch.num_columns(), 2);
+        assert_eq!(read_batch.num_columns(), 3);
 
         let names = read_batch
-            .column(0)
+            .column(1)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
@@ -164,7 +179,7 @@ mod tests {
         assert_eq!(names.value(1), "beta");
 
         let values = read_batch
-            .column(1)
+            .column(2)
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();

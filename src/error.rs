@@ -60,16 +60,19 @@ pub enum GpkgError {
     GeometryColumnInAttributeTable { column: String },
     /// Referenced `srs_id` does not exist in `gpkg_spatial_ref_sys`.
     MissingSpatialRefSysId { srs_id: i32 },
+    /// The GeoPackage has no layer, attribute table, or tile pyramid of this name, i.e., the name
+    /// is not in `gpkg_contents`.
+    TableNotFound { table_name: String },
     /// The table is registered in the GeoPackage metadata (e.g., `gpkg_contents`) but does not
-    /// exist in the database.
+    /// exist in the database. See [`GpkgError::TableNotFound`] for a table that is not registered.
     MissingTable { table_name: String },
     /// Layer schema has multiple primary key columns, which is unsupported.
     CompositePrimaryKeyUnsupported { layer_name: String },
     /// Layer schema has no primary key column.
     MissingPrimaryKeyColumn { layer_name: String },
     /// A row has no usable ID, because its primary key is not an integer (e.g., text or NULL).
-    /// Of the readers of this crate, only the Arrow ones, which don't return the ID, support
-    /// such keys.
+    /// Of the readers of this crate, only the Arrow ones support such keys, which they
+    /// return as they are.
     NonIntegerPrimaryKey {
         column: String,
         actual: rusqlite::types::Type,
@@ -78,8 +81,8 @@ pub enum GpkgError {
     /// primary key. It does so only for a column declared as `INTEGER PRIMARY KEY`; one of
     /// another type (e.g., `BIGINT`) would be NULL.
     PrimaryKeyNotAssigned { table_name: String, column: String },
-    /// Layer schema has no geometry column. For an Arrow schema, that is a column with a
-    /// GeoArrow extension type.
+    /// Layer schema has no geometry column, or the layer has no row in `gpkg_geometry_columns`.
+    /// For an Arrow schema, a geometry column is a column with a GeoArrow extension type.
     MissingGeometryColumn { layer_name: String },
     /// The layer has no R-tree spatial index (e.g., `rebuild_spatial_index()` on a layer that
     /// was created without one).
@@ -138,6 +141,10 @@ pub enum GpkgError {
     /// A batch passed to an Arrow writer does not have the same columns as the first batch.
     #[cfg(feature = "arrow")]
     ArrowSchemaMismatch { reason: String },
+    /// A column passed to an Arrow writer cannot be stored, because it conflicts with the primary
+    /// key of the new table, or because it is the primary key and contains nulls.
+    #[cfg(feature = "arrow")]
+    InvalidPrimaryKeyColumn { column: String, reason: String },
     /// A column passed to an Arrow writer is of a data type that has no corresponding GeoPackage
     /// column type (e.g., `Date32` or `Struct`).
     #[cfg(feature = "arrow")]
@@ -232,6 +239,9 @@ impl fmt::Display for GpkgError {
             }
             Self::MissingSpatialRefSysId { srs_id } => {
                 write!(f, "srs_id {srs_id} not found in gpkg_spatial_ref_sys")
+            }
+            Self::TableNotFound { table_name } => {
+                write!(f, "table '{table_name}' not found in gpkg_contents")
             }
             Self::MissingTable { table_name } => write!(
                 f,
@@ -347,6 +357,10 @@ impl fmt::Display for GpkgError {
                     f,
                     "batch does not match the schema of the first batch: {reason}"
                 )
+            }
+            #[cfg(feature = "arrow")]
+            Self::InvalidPrimaryKeyColumn { column, reason } => {
+                write!(f, "cannot write column '{column}': {reason}")
             }
             #[cfg(feature = "arrow")]
             Self::UnsupportedArrowType { column, data_type } => {

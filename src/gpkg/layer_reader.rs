@@ -166,7 +166,7 @@ impl<'a> GpkgLayerReader<'a> {
         sql_select_features(
             &self.layer.layer_name,
             &self.layer.geometry_column,
-            &self.layer.primary_key_column,
+            &self.layer.primary_key.name,
             self.property_columns.iter().map(|spec| spec.name.as_str()),
             range,
         )
@@ -185,7 +185,7 @@ impl<'a> GpkgLayerReader<'a> {
         Ok(sql_select_features_in_bbox(
             &layer.layer_name,
             &layer.geometry_column,
-            &layer.primary_key_column,
+            &layer.primary_key.name,
             self.property_columns.iter().map(|spec| spec.name.as_str()),
             use_rtree,
         ))

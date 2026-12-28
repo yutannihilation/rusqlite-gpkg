@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchOptions, RecordBatchReader};
+use arrow_array::RecordBatchReader;
 use arrow_schema::{FieldRef, SchemaRef};
 
 use super::array_builder::ArrayBuilder;
@@ -14,10 +14,11 @@ use crate::{
 /// Iterator that yields Arrow `RecordBatch`es from a GeoPackage attribute table.
 ///
 /// This is the attribute-table counterpart of [`ArrowGpkgReader`][crate::ArrowGpkgReader].
-/// The schema contains only property columns (no geometry).
+/// The schema contains only the primary key and the property columns (no geometry).
 pub struct ArrowGpkgAttributeReader<'a> {
     query: PagedQuery<'a>,
-    property_columns: Vec<ColumnSpec>,
+    /// The primary key, followed by the property columns.
+    columns: Vec<ColumnSpec>,
     batch_size: usize,
     end_or_invalid_state: bool,
     schema_ref: SchemaRef,
@@ -34,9 +35,10 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
     /// Create a new Arrow reader for an attribute table that reads only the given
     /// property columns.
     ///
-    /// The schema has these columns in the given order. The other columns are
-    /// not read from the database. This returns [`GpkgError::MissingProperty`]
-    /// if there is no property column of a given name.
+    /// The schema has the primary key, followed by these columns in the given
+    /// order. The other columns are not read from the database. This returns
+    /// [`GpkgError::MissingProperty`] if there is no property column of a given
+    /// name.
     ///
     /// Example:
     /// ```no_run
@@ -81,19 +83,22 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                 range,
             )
         })?;
-        let schema_ref = Self::construct_arrow_schema(&property_columns);
+        let columns: Vec<_> = std::iter::once(super::primary_key_to_read(table.primary_key()))
+            .chain(property_columns)
+            .collect();
+        let schema_ref = Self::construct_arrow_schema(&columns);
 
         Ok(Self {
             query,
             batch_size: batch_size as usize,
-            property_columns,
+            columns,
             end_or_invalid_state: false,
             schema_ref,
         })
     }
 
-    fn construct_arrow_schema(property_columns: &[ColumnSpec]) -> SchemaRef {
-        let fields: Vec<FieldRef> = property_columns
+    fn construct_arrow_schema(columns: &[ColumnSpec]) -> SchemaRef {
+        let mut fields: Vec<FieldRef> = columns
             .iter()
             .map(|col| {
                 let field = match col.column_type {
@@ -124,12 +129,13 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
             })
             .collect();
 
+        super::mark_primary_key(Arc::make_mut(&mut fields[0]));
         Arc::new(arrow_schema::Schema::new(fields))
     }
 
     fn create_record_batch_builder(&self) -> AttributeRecordBatchBuilder {
         let builders = self
-            .property_columns
+            .columns
             .iter()
             .map(|col| ArrayBuilder::new(col.column_type, self.batch_size))
             .collect();
@@ -159,7 +165,7 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
         if let Some(key) = last_key {
             self.query.advance(key);
         }
-        builders.finish(n_rows)
+        builders.finish()
     }
 }
 
@@ -206,27 +212,20 @@ struct AttributeRecordBatchBuilder {
 
 impl AttributeRecordBatchBuilder {
     fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
-        // Column 0 is the primary key (skipped), properties start at column 1.
         for (i, builder) in self.builders.iter_mut().enumerate() {
-            builder.push(read_value(row, i + 1)?)?;
+            builder.push(read_value(row, i)?)?;
         }
         Ok(())
     }
 
-    fn finish(self, n_rows: usize) -> crate::error::Result<arrow_array::RecordBatch> {
+    fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
         let columns = self
             .builders
             .into_iter()
             .map(ArrayBuilder::finish)
             .collect();
 
-        // Without any column, the number of rows cannot be told from the columns.
-        let options = RecordBatchOptions::new().with_row_count(Some(n_rows));
-        Ok(RecordBatch::try_new_with_options(
-            self.schema_ref,
-            columns,
-            &options,
-        )?)
+        Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
     }
 }
 
@@ -292,16 +291,16 @@ mod tests {
         let batch = reader.next().unwrap()?;
 
         assert_eq!(batch.num_rows(), 2);
-        assert_eq!(batch.num_columns(), 2);
+        assert_eq!(batch.num_columns(), 3);
 
         let schema = batch.schema();
-        assert_eq!(schema.field(0).name(), "name");
-        assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
-        assert_eq!(schema.field(1).name(), "value");
-        assert_eq!(schema.field(1).data_type(), &DataType::Int64);
+        assert_eq!(schema.field(1).name(), "name");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).name(), "value");
+        assert_eq!(schema.field(2).data_type(), &DataType::Int64);
 
         let names = batch
-            .column(0)
+            .column(1)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
@@ -309,7 +308,7 @@ mod tests {
         assert_eq!(names.value(1), "beta");
 
         let values = batch
-            .column(1)
+            .column(2)
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
@@ -337,23 +336,25 @@ mod tests {
         {
             let batch = batch?;
             let schema = batch.schema();
-            assert_eq!(schema.field(0).name(), "c");
-            assert_eq!(schema.field(1).name(), "a");
-            assert_eq!(batch.num_columns(), 2);
+            assert_eq!(schema.field(0).name(), "fid");
+            assert_eq!(schema.field(1).name(), "c");
+            assert_eq!(schema.field(2).name(), "a");
+            assert_eq!(batch.num_columns(), 3);
             let column = |i: usize| {
                 let array = batch.column(i).as_any().downcast_ref::<Int64Array>();
                 array.unwrap().values().to_vec()
             };
-            rows.extend(column(0).into_iter().zip(column(1)));
+            rows.extend(column(1).into_iter().zip(column(2)));
         }
         assert_eq!(rows, [(20, 0), (21, 1), (22, 2)]);
 
-        // Without any column, the batches still have the number of rows.
-        let n_rows: Vec<usize> =
-            ArrowGpkgAttributeReader::new_with_columns(&gpkg, "observations", &[], 2)?
-                .map(|batch| batch.map(|batch| batch.num_rows()))
-                .collect::<std::result::Result<_, _>>()?;
-        assert_eq!(n_rows, [2, 1]);
+        // Only the primary key
+        let mut reader =
+            ArrowGpkgAttributeReader::new_with_columns(&gpkg, "observations", &[], 10)?;
+        let batch = reader.next().unwrap()?;
+        assert_eq!(batch.num_columns(), 1);
+        let ids = batch.column(0).as_any().downcast_ref::<Int64Array>();
+        assert_eq!(ids.unwrap().values(), &[1, 2, 3]);
 
         assert!(matches!(
             ArrowGpkgAttributeReader::new_with_columns(&gpkg, "observations", &["d"], 2),
@@ -380,7 +381,7 @@ mod tests {
             for batch in ArrowGpkgAttributeReader::new(&gpkg, "observations", batch_size)? {
                 let batch = batch?;
                 batch_sizes.push(batch.num_rows());
-                let array = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                let array = batch.column(1).as_any().downcast_ref::<Int64Array>();
                 values.extend(array.unwrap().values());
             }
             assert_eq!(values, [0, 1, 2, 3, 4]);
@@ -410,12 +411,12 @@ mod tests {
 
         let mut reader = ArrowGpkgAttributeReader::new(&gpkg, "attrs", 10)?;
         let batch = reader.next().unwrap()?;
-        let extra = batch.column(0).as_any().downcast_ref::<StringArray>();
+        let extra = batch.column(1).as_any().downcast_ref::<StringArray>();
         assert_eq!(
             extra.unwrap().iter().collect::<Vec<_>>(),
             [Some("1"), Some("2.5"), Some("text"), Some("0A")]
         );
-        let size = batch.column(1).as_any().downcast_ref::<Float64Array>();
+        let size = batch.column(2).as_any().downcast_ref::<Float64Array>();
         assert_eq!(
             size.unwrap().iter().collect::<Vec<_>>(),
             [Some(1.0), Some(2.5), None, Some(4.0)]
