@@ -189,7 +189,7 @@ fn read_property<'a>(row: &'a rusqlite::Row<'a>, index: usize) -> Result<ValueRe
     read_value(row, index + FIRST_PROPERTY_INDEX)
 }
 
-/// Borrow the value of a column from the current row.
+/// Read a column of a row without copying the value.
 pub(crate) fn read_value<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> Result<ValueRef<'a>> {
     let value = match row.get_ref(column)? {
         rusqlite::types::ValueRef::Null => ValueRef::Null,

@@ -245,6 +245,32 @@ mod tests {
     use wkb::reader::GeometryType;
 
     #[test]
+    fn returns_error_for_invalid_utf8() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = [ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        gpkg.create_layer(
+            "t",
+            "geom",
+            wkb::reader::GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        gpkg.conn
+            .execute("INSERT INTO t (name) VALUES (CAST(X'FF' AS TEXT))", [])?;
+
+        let mut reader = ArrowGpkgReader::new(&gpkg, "t", 10)?;
+        let error = reader.next().expect("an item").unwrap_err();
+        assert!(error.to_string().contains("utf-8"), "{error}");
+        // The error ends the iterator.
+        assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_zero_batch_size() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         create_test_layer(&gpkg)?;

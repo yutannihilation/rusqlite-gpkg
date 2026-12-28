@@ -200,6 +200,25 @@ mod tests {
     use arrow_schema::DataType;
 
     #[test]
+    fn returns_error_for_invalid_utf8() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = [ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        gpkg.create_attribute_table("t", &columns)?;
+        gpkg.conn
+            .execute("INSERT INTO t (name) VALUES (CAST(X'FF' AS TEXT))", [])?;
+
+        let mut reader = ArrowGpkgAttributeReader::new(&gpkg, "t", 10)?;
+        let error = reader.next().expect("an item").unwrap_err();
+        assert!(error.to_string().contains("utf-8"), "{error}");
+        // The error ends the iterator.
+        assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_zero_batch_size() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         gpkg.create_attribute_table("observations", &[])?;
@@ -316,32 +335,6 @@ mod tests {
             size.unwrap().iter().collect::<Vec<_>>(),
             [Some(1.0), Some(2.5), None, Some(4.0)]
         );
-        Ok(())
-    }
-
-    #[test]
-    fn returns_error_for_invalid_utf8() -> Result<()> {
-        let gpkg = Gpkg::open_in_memory()?;
-        let columns = vec![ColumnSpec {
-            name: "name".to_string(),
-            column_type: ColumnType::Varchar,
-        }];
-        let table = gpkg.create_attribute_table("observations", &columns)?;
-        table.insert(params!["alpha"])?;
-        gpkg.conn
-            .execute("UPDATE observations SET name = CAST(x'fffe' AS TEXT)", [])?;
-
-        let err = ArrowGpkgAttributeReader::new(&gpkg, "observations", 10)?
-            .next()
-            .expect("an item")
-            .expect_err("invalid UTF-8");
-        let arrow_schema::ArrowError::ExternalError(err) = err else {
-            panic!("{err:?}");
-        };
-        assert!(matches!(
-            err.downcast_ref::<GpkgError>(),
-            Some(GpkgError::Sql(rusqlite::Error::Utf8Error(1, _)))
-        ));
         Ok(())
     }
 }
