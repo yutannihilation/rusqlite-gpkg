@@ -38,16 +38,6 @@ wkt = ["dep:wkt"]
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:geoarrow-array", "dep:geoarrow-schema", "dep:epsg-utils", "dep:serde_json"]
 image = ["dep:image"]
 
-[[bin]]
-name = "read_gpkg"
-path = "src/bin/read_gpkg.rs"
-required-features = ["wkt"]
-
-[[bin]]
-name = "write_gpkg"
-path = "src/bin/write_gpkg.rs"
-required-features = ["wkt"]
-
 [dev-dependencies]
 geo-types = "0.7"
 wkt = "0.15"

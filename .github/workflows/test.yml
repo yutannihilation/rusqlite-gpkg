@@ -31,7 +31,7 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Generate GeoPackage with write_gpkg
-        run: cargo run --features wkt --bin write_gpkg -- /tmp/test_output.gpkg
+        run: cargo run --example write_gpkg -- /tmp/test_output.gpkg
 
       - name: Validate GeoPackage with GDAL
         run: |
