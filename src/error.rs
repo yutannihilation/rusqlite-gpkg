@@ -78,8 +78,8 @@ pub enum GpkgError {
     /// primary key. It does so only for a column declared as `INTEGER PRIMARY KEY`; one of
     /// another type (e.g., `BIGINT`) would be NULL.
     PrimaryKeyNotAssigned { table_name: String, column: String },
-    /// Layer schema has no geometry column. For an Arrow schema, that is a column with the
-    /// extension type `geoarrow.wkb`.
+    /// Layer schema has no geometry column. For an Arrow schema, that is a column with a
+    /// GeoArrow extension type.
     MissingGeometryColumn { layer_name: String },
     /// The layer has no R-tree spatial index (e.g., `rebuild_spatial_index()` on a layer that
     /// was created without one).
@@ -145,8 +145,8 @@ pub enum GpkgError {
         column: String,
         data_type: arrow_schema::DataType,
     },
-    /// The geometry column passed to [`ArrowGpkgWriter`](crate::ArrowGpkgWriter) is not
-    /// `geoarrow.wkb` stored as `Binary` or `LargeBinary`.
+    /// The geometry column passed to [`ArrowGpkgWriter`](crate::ArrowGpkgWriter) is in an encoding
+    /// that it doesn't support (e.g., `geoarrow.wkt` or `geoarrow.box`).
     #[cfg(feature = "arrow")]
     UnsupportedGeometryEncoding { column: String, encoding: String },
     /// The `srs_id` cannot be determined from the CRS of a GeoArrow geometry column, because the
@@ -357,7 +357,7 @@ impl fmt::Display for GpkgError {
             #[cfg(feature = "arrow")]
             Self::UnsupportedGeometryEncoding { column, encoding } => write!(
                 f,
-                "geometry column '{column}' must be geoarrow.wkb stored as Binary or LargeBinary, got {encoding}"
+                "unsupported encoding of geometry column '{column}': {encoding}"
             ),
             #[cfg(feature = "arrow")]
             Self::UnsupportedCrs { reason } => write!(f, "unsupported CRS: {reason}"),

@@ -548,11 +548,12 @@ use std::sync::Arc;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gpkg = Gpkg::open_in_memory()?;
 
-    // Build a RecordBatch with a GeoArrow WKB geometry column and property columns.
+    // Build a RecordBatch with a GeoArrow geometry column (WKB or a native type) and
+    // property columns.
     // (The geometry field must carry GeoArrow extension metadata with CRS information
     // so that the writer can derive the EPSG srs_id.)
     let schema = Arc::new(Schema::new(vec![
-        Arc::new(geom_field),   // WKB geometry field with GeoArrow metadata
+        Arc::new(geom_field),   // geometry field with GeoArrow metadata
         Arc::new(Field::new("name", arrow_schema::DataType::Utf8, true)),
         Arc::new(Field::new("value", arrow_schema::DataType::Int64, true)),
     ]));

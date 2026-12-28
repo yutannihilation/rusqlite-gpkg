@@ -65,7 +65,7 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         match &self.state {
             Some(state) => {
-                check_same_columns(&state.schema, &batch.schema())?;
+                check_same_columns(&state.schema, &batch.schema(), None)?;
                 self.gpkg.transaction(|| self.write_batch(state, batch))
             }
             None => {
