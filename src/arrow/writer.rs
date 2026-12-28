@@ -25,6 +25,10 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 /// - **authority:code** strings of the form `EPSG:<code>` are parsed directly.
 /// - **SRID** strings are parsed as plain integers.
 ///
+/// `OGC:CRS84`, the default CRS of GeoParquet, is written as EPSG:4326 in any of the
+/// first three forms. They differ only in the axis order, which doesn't matter here:
+/// both GeoArrow and GeoPackage always store longitude first.
+///
 /// If there is a CRS but its EPSG code cannot be resolved, layer creation will fail.
 /// A geometry column without a CRS gets the srs_id 0 (undefined geographic SRS).
 ///
@@ -214,6 +218,7 @@ impl<'a> ArrowGpkgWriter<'a> {
 }
 
 const UNDEFINED_GEOGRAPHIC_SRS_ID: i32 = 0;
+const WGS84_SRS_ID: i32 = 4326;
 
 /// Identify the geometry column from GeoArrow extension metadata and extract its EPSG srs_id.
 fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
@@ -231,7 +236,24 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
     ))
 }
 
-/// Convert GeoArrow CRS metadata to an srs_id: the EPSG code, or 0 if there is no CRS.
+/// Whether the identifier is `OGC:CRS84`, i.e. EPSG:4326 with longitude first.
+fn is_ogc_crs84(authority: &str, code: &str) -> bool {
+    authority.eq_ignore_ascii_case("OGC") && code.eq_ignore_ascii_case("CRS84")
+}
+
+/// The same as [`is_ogc_crs84`], for the identifiers of a parsed WKT2.
+fn is_wkt2_ogc_crs84(crs: &epsg_utils::Crs) -> bool {
+    let epsg_utils::Crs::GeogCrs(crs) = crs else {
+        return false;
+    };
+    crs.identifiers.iter().any(|id| {
+        matches!(&id.authority_unique_id, epsg_utils::crs::AuthorityId::Text(code)
+            if is_ogc_crs84(&id.authority_name, code))
+    })
+}
+
+/// Convert GeoArrow CRS metadata to an srs_id: the EPSG code (4326 for `OGC:CRS84`), or 0
+/// if there is no CRS.
 fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
     let Some(crs_value) = crs.crs_value() else {
         return Ok(UNDEFINED_GEOGRAPHIC_SRS_ID);
@@ -245,9 +267,14 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
                 .get("id")
                 .ok_or_else(|| GpkgError::GeoArrow("PROJJSON has no 'id' field".to_string()))?;
             let authority = id.get("authority").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(code) = id.get("code").and_then(|v| v.as_str())
+                && is_ogc_crs84(authority, code)
+            {
+                return Ok(WGS84_SRS_ID);
+            }
             if !authority.eq_ignore_ascii_case("EPSG") {
                 return Err(GpkgError::GeoArrow(format!(
-                    "Unsupported PROJJSON authority '{authority}', only EPSG is supported"
+                    "Unsupported PROJJSON authority '{authority}', only EPSG and OGC:CRS84 are supported"
                 )));
             }
             id.get("code")
@@ -263,6 +290,9 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
                 .ok_or_else(|| GpkgError::GeoArrow("WKT2 CRS value is not a string".to_string()))?;
             let parsed = epsg_utils::parse_wkt2(wkt_str)
                 .map_err(|e| GpkgError::GeoArrow(format!("Failed to parse WKT2: {e}")))?;
+            if is_wkt2_ogc_crs84(&parsed) {
+                return Ok(WGS84_SRS_ID);
+            }
             parsed.to_epsg().ok_or_else(|| {
                 GpkgError::GeoArrow("WKT2 CRS does not contain an EPSG identifier".to_string())
             })
@@ -274,9 +304,12 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
             let (authority, code) = code_str.split_once(':').ok_or_else(|| {
                 GpkgError::GeoArrow(format!("Invalid authority:code format: '{code_str}'"))
             })?;
+            if is_ogc_crs84(authority, code) {
+                return Ok(WGS84_SRS_ID);
+            }
             if !authority.eq_ignore_ascii_case("EPSG") {
                 return Err(GpkgError::GeoArrow(format!(
-                    "Unsupported CRS authority in '{code_str}', only EPSG is supported"
+                    "Unsupported CRS '{code_str}', only EPSG and OGC:CRS84 are supported"
                 )));
             }
             code.parse::<i32>()
@@ -396,7 +429,7 @@ mod tests {
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
-    use geoarrow_schema::Crs;
+    use geoarrow_schema::{Crs, Metadata, WkbType};
 
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema};
@@ -437,6 +470,58 @@ mod tests {
         for code in [-1, 1 << 31, (1 << 32) + 4326] {
             assert!(authority_code(code).is_err(), "{code}");
             assert!(projjson(code).is_err(), "{code}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ogc_crs84_is_written_as_4326() -> Result<()> {
+        let wkt2 = |code: &str| {
+            Crs::from_wkt2_2019(format!(
+                r#"GEOGCRS["WGS 84 (CRS84)",
+                    DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],
+                    CS[ellipsoidal,2],
+                    AXIS["geodetic longitude (Lon)",east],
+                    AXIS["geodetic latitude (Lat)",north],
+                    ANGLEUNIT["degree",0.0174532925199433],
+                    ID["OGC","{code}"]]"#
+            ))
+        };
+        let projjson = |code: &str| {
+            Crs::from_projjson(serde_json::json!({
+                "type": "GeographicCRS",
+                "name": "WGS 84 (CRS84)",
+                "id": { "authority": "OGC", "code": code }
+            }))
+        };
+        let authority_code = |code: &str| Crs::from_authority_code(format!("OGC:{code}"));
+
+        let gpkg = Gpkg::open_in_memory()?;
+        for (i, crs) in [projjson("CRS84"), wkt2("CRS84"), authority_code("CRS84")]
+            .into_iter()
+            .enumerate()
+        {
+            let wkb_type = WkbType::new(Arc::new(Metadata::new(crs, None)));
+            let field = crate::arrow::wkb_field("geom", &wkb_type);
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![field])),
+                vec![make_wkb_array(&[(1.0, 2.0)])],
+            )
+            .expect("valid batch");
+
+            let layer_name = format!("layer{i}");
+            ArrowGpkgWriter::new(&gpkg, &layer_name)?.write(&batch)?;
+            let layer = gpkg.get_layer(&layer_name)?;
+            assert_eq!(layer.srs_id, 4326);
+            assert_eq!(layer.features()?.len(), 1);
+        }
+
+        // Other CRSs of OGC, such as NAD27, are still not supported.
+        for crs in [projjson("CRS27"), wkt2("CRS27"), authority_code("CRS27")] {
+            assert!(
+                matches!(srs_id_from_crs(&crs), Err(GpkgError::GeoArrow(_))),
+                "{crs:?}"
+            );
         }
         Ok(())
     }
