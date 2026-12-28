@@ -35,6 +35,7 @@
 - `src/test/test_generated.gpkg` is the sample GeoPackage used by CLI/test workflows. `scripts/generate_test_gpkg.sh` generates it.
 - `benchmarks/` holds the speed benchmarks against GDAL and other implementations (separate packages, not part of the crate; see `benchmarks/README.md`).
 - `web/` holds the web demo, which uses the crate through Wasm (a separate package; see `web/README.md`).
+- `experiments/turso/` holds a spike and a plan for reading and writing GeoPackages with Turso instead of SQLite (Python scripts, not part of the crate; the implementation is planned for a separate repository; see `experiments/turso/README.md`).
 - `docs/rtree.md` explains the R-tree spatial index and the bulk build of `src/rtree.rs`; its figures are in `docs/img/`.
 
 ## Build, Test, and Development Commands

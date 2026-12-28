@@ -15,3 +15,7 @@ web-dist
 .claude/settings.local.json
 
 /Cargo.lock
+
+# experiments
+experiments/**/venv
+__pycache__
