@@ -32,7 +32,8 @@ pub fn generate_tiles_to_opfs(
 }
 
 fn write_tiles(writer: OpfsFile, max_zoom: u32) -> rusqlite_gpkg::Result<u32> {
-    // The filename must end with `.sqlite` so HybridVfs routes writes to the writer.
+    // This is only a name inside HybridVfs; the bytes go to the writer. Any name works
+    // unless it ends with `-wal`, `-shm`, or `-journal`, which stay in memory.
     let gpkg = Gpkg::open_with_writer("demo.sqlite", writer)?;
 
     // A new GeoPackage only knows EPSG:4326, so register Web Mercator first.

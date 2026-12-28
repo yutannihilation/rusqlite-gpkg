@@ -19,7 +19,8 @@ pub fn generate_gpkg_to_opfs(
     point_count: u32,
 ) -> Result<u32, JsValue> {
     let writer = OpfsFile::new(output_file).map_err(|e| JsValue::from_str(&e))?;
-    // The filename must end with `.sqlite` so HybridVfs routes writes to the writer.
+    // This is only a name inside HybridVfs; the bytes go to the writer. Any name works
+    // unless it ends with `-wal`, `-shm`, or `-journal`, which stay in memory.
     let gpkg = Gpkg::open_with_writer("demo.sqlite", writer)
         .map_err(|e| JsValue::from_str(&format!("{e}")))?;
 

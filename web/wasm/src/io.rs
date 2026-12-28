@@ -63,24 +63,24 @@ impl std::io::Read for OpfsFile {
 
 impl std::io::Seek for OpfsFile {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        let size = self.file.get_size().map_err(convert_js_error_to_io_error)? as i64;
-        let new_offset = match pos {
-            std::io::SeekFrom::Start(offset) => offset as i64,
-            std::io::SeekFrom::End(offset) => size - offset,
+        let (base, offset) = match pos {
+            std::io::SeekFrom::Start(offset) => (offset, 0),
+            std::io::SeekFrom::End(offset) => {
+                let size = self.file.get_size().map_err(convert_js_error_to_io_error)?;
+                (size as u64, offset)
+            }
             std::io::SeekFrom::Current(offset) => {
-                self.offset.get_at().unwrap_or(0.0) as i64 + offset
+                (self.offset.get_at().unwrap_or(0.0) as u64, offset)
             }
         };
 
-        if new_offset < 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Invalid offset",
-            ));
-        }
+        let new_offset = base.checked_add_signed(offset).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid offset")
+        })?;
 
-        // Clamp to file size to keep behavior predictable in this demo.
-        let new_offset = std::cmp::min(new_offset, size) as u64;
+        // Don't clamp this to the file size. In a large transaction, SQLite can
+        // write a page past the end before the pages in between. OPFS fills the
+        // gap with zeros.
         self.offset.set_at(new_offset as f64);
 
         Ok(new_offset)
