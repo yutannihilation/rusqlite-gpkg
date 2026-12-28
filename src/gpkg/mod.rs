@@ -16,6 +16,7 @@ mod feature_ref;
 mod gpkg;
 mod layer;
 mod maybe_geometry;
+mod paged_query;
 mod tile;
 mod tile_pyramid;
 mod transaction;
@@ -34,3 +35,5 @@ pub use tile_pyramid::GpkgTilePyramid;
 pub(crate) use feature::{geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_to_wkb};
 #[cfg(feature = "arrow")]
 pub(crate) use feature::{gpkg_geometry_to_wkb_bytes, wkb_to_gpkg_geometry};
+#[cfg(feature = "arrow")]
+pub(crate) use paged_query::PagedQuery;

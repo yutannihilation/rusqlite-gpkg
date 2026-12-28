@@ -1,3 +1,4 @@
+use super::paged_query::PagedQuery;
 use crate::gpkg::GpkgFeature;
 use crate::types::ColumnSpec;
 use crate::{GpkgLayer, Result};
@@ -10,22 +11,20 @@ use std::rc::Rc;
 /// `batch_size` features. This provides a chunked alternative to `features()`,
 /// which always allocates a single vector for the whole layer.
 pub struct GpkgFeatureBatchIterator<'a> {
-    pub(super) stmt: rusqlite::Statement<'a>,
+    pub(super) query: PagedQuery<'a>,
     pub(super) property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
     pub(super) batch_size: u32,
-    pub(super) offset: u32,
     pub(super) end_or_invalid_state: bool,
 }
 
 impl<'a> GpkgFeatureBatchIterator<'a> {
-    pub(crate) fn new(stmt: rusqlite::Statement<'a>, layer: &GpkgLayer, batch_size: u32) -> Self {
+    pub(crate) fn new(query: PagedQuery<'a>, layer: &GpkgLayer, batch_size: u32) -> Self {
         Self {
-            stmt,
+            query,
             batch_size,
             property_columns: layer.property_columns.clone(),
             property_index_by_name: layer.property_index_by_name.clone(),
-            offset: 0,
             end_or_invalid_state: false,
         }
     }
@@ -39,20 +38,18 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
             return None;
         }
 
-        let result = self.stmt.query_map([self.offset], |row| {
-            super::layer::row_to_feature(row, &self.property_columns, &self.property_index_by_name)
+        let result = self.query.query().and_then(|rows| {
+            rows.mapped(|row| {
+                super::layer::row_to_feature(
+                    row,
+                    &self.property_columns,
+                    &self.property_index_by_name,
+                )
+            })
+            .collect::<rusqlite::Result<Vec<GpkgFeature>>>()
         });
 
-        let collected_result = match result {
-            Ok(mapped_rows) => mapped_rows.collect::<rusqlite::Result<Vec<GpkgFeature>>>(),
-            Err(e) => {
-                // I don't know in what case some error happens, but I bet it's unrecoverable.
-                self.end_or_invalid_state = true;
-                return Some(Err(e.into()));
-            }
-        };
-
-        let features = match collected_result {
+        let features = match result {
             Ok(features) => features,
             Err(e) => {
                 // I don't know in what case some error happens, but I bet it's unrecoverable.
@@ -65,12 +62,10 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
         let result_size = features.len();
         if result_size < self.batch_size as usize {
             self.end_or_invalid_state = true;
-            if result_size == 0 {
-                return None;
-            }
         }
 
-        self.offset += result_size as u32;
+        let last_id = features.last()?.id();
+        self.query.advance(last_id.into());
 
         Some(Ok(features))
     }
@@ -81,7 +76,8 @@ mod tests {
     use crate::Result;
     use crate::Value;
     use crate::error::GpkgError;
-    use crate::gpkg::Gpkg;
+    use crate::gpkg::{Gpkg, GpkgFeature, GpkgLayer};
+    use crate::ogc_sql::{RowRange, sql_select_features};
     use crate::types::{ColumnSpec, DimensionSpec};
     use geo_types::Point;
     use wkb::reader::GeometryType;
@@ -166,6 +162,86 @@ mod tests {
             assert_batch_iteration(0, 0),
             Err(GpkgError::InvalidBatchSize)
         ));
+    }
+
+    fn create_points(gpkg: &Gpkg, ids: &[i64]) -> Result<GpkgLayer> {
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+        for id in ids {
+            layer.insert(Point::new(0.0, 0.0), std::iter::empty::<&Value>())?;
+            let rowid = gpkg.conn.last_insert_rowid();
+            gpkg.conn
+                .execute("UPDATE points SET fid = ?1 WHERE fid = ?2", [*id, rowid])?;
+        }
+        Ok(layer)
+    }
+
+    fn ids(features: Vec<GpkgFeature>) -> Vec<i64> {
+        features.iter().map(|feature| feature.id()).collect()
+    }
+
+    #[test]
+    fn batch_iterator_handles_sparse_and_extreme_ids() -> Result<()> {
+        let expected = [i64::MIN, -5, 0, 3, 1000, i64::MAX];
+        let gpkg = Gpkg::open_in_memory()?;
+        // Not in the order of the insertion. (`i64::MAX` must be the last,
+        // because AUTOINCREMENT cannot go further.)
+        let layer = create_points(&gpkg, &[1000, -5, 3, i64::MIN, 0, i64::MAX])?;
+
+        for batch_size in 1..=7 {
+            let mut seen = Vec::new();
+            for batch in layer.features_batch(batch_size)? {
+                seen.extend(ids(batch?));
+            }
+            assert_eq!(seen, expected, "batch_size = {batch_size}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_iterator_is_not_shifted_by_changes_between_batches() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, &[10, 20, 30, 40, 50])?;
+        let mut batches = layer.features_batch(2)?;
+        assert_eq!(ids(batches.next().unwrap()?), [10, 20]);
+
+        // With `OFFSET`, 30 and 40 would be skipped.
+        gpkg.conn
+            .execute("DELETE FROM points WHERE fid <= 20", [])?;
+        assert_eq!(ids(batches.next().unwrap()?), [30, 40]);
+
+        // With `OFFSET`, 30 and 40 would be returned again.
+        gpkg.conn.execute(
+            "INSERT INTO points (fid, geom) SELECT fid - 25, geom FROM points",
+            [],
+        )?;
+        assert_eq!(ids(batches.next().unwrap()?), [50]);
+        assert!(batches.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn batches_are_read_without_scanning_or_sorting() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        create_points(&gpkg, &[])?;
+        let sql = sql_select_features("points", "geom", "fid", [], RowRange::After(10));
+        let plan: Vec<String> = gpkg
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map([1], |row| row.get("detail"))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            plan,
+            ["SEARCH points USING INTEGER PRIMARY KEY (rowid>?)"],
+            "{sql}"
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,12 +1,15 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
-use crate::ogc_sql::{sql_delete_all, sql_insert_row, sql_select_features, sql_update_row};
+use crate::ogc_sql::{
+    RowRange, sql_delete_all, sql_insert_row, sql_select_features, sql_update_row,
+};
 use crate::rtree::{drop_rtree_triggers, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::paged_query::PagedQuery;
 use super::transaction::Transaction;
 use super::{GpkgFeature, MaybeGeometry, geometry_to_gpkg_geometry};
 
@@ -67,7 +70,7 @@ impl GpkgLayer {
             &self.geometry_column,
             &self.primary_key_column,
             columns,
-            None,
+            RowRange::All,
         );
 
         let sql: &str = &sql;
@@ -87,6 +90,13 @@ impl GpkgLayer {
     /// could be expensive. Each iterator item is a `Vec<GpkgFeature>` with up to
     /// `batch_size` features. `batch_size` must be greater than zero; otherwise, this
     /// returns [`GpkgError::InvalidBatchSize`].
+    ///
+    /// Each batch is a query of its own, which continues after the primary key
+    /// of the last feature of the previous batch. So, the layer can be modified
+    /// between two batches: no feature is returned twice, and none is skipped
+    /// because others were inserted or deleted. A feature that is inserted
+    /// after the current position (e.g. by [`insert()`](Self::insert)) is
+    /// returned by a later batch, unless the last batch was already returned.
     ///
     /// Example:
     /// ```no_run
@@ -108,18 +118,17 @@ impl GpkgLayer {
             return Err(GpkgError::InvalidBatchSize);
         }
 
-        let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
-        let sql = sql_select_features(
-            &self.layer_name,
-            &self.geometry_column,
-            &self.primary_key_column,
-            columns,
-            Some(batch_size),
-        );
+        let query = PagedQuery::new(&self.conn, batch_size, |range| {
+            sql_select_features(
+                &self.layer_name,
+                &self.geometry_column,
+                &self.primary_key_column,
+                self.property_columns.iter().map(|spec| spec.name.as_str()),
+                range,
+            )
+        })?;
 
-        let stmt = self.conn.prepare(&sql)?;
-
-        Ok(GpkgFeatureBatchIterator::new(stmt, self, batch_size))
+        Ok(GpkgFeatureBatchIterator::new(query, self, batch_size))
     }
 
     /// Call a function for each feature in the layer, without collecting them.
@@ -214,7 +223,7 @@ impl GpkgLayer {
             &self.geometry_column,
             &self.primary_key_column,
             columns,
-            None,
+            RowRange::All,
         );
 
         let mut stmt = self.conn.prepare(&sql).map_err(GpkgError::from)?;

@@ -16,6 +16,7 @@
   - `src/gpkg/feature_ref.rs` models features that borrow from the current row (`GpkgFeatureRef`, `ValueRef`), used by `GpkgLayer::for_each_feature()`.
   - `src/gpkg/maybe_geometry.rs` defines `MaybeGeometry`, a geometry or an `Option` of one, which `GpkgLayer::insert()` and `update()` accept.
   - `src/gpkg/batch_iterator.rs` provides batched feature iteration.
+  - `src/gpkg/paged_query.rs` reads a table in pages by primary key, for the batched readers.
   - `src/gpkg/tile_pyramid.rs` models tile pyramids (raster tiles) and tile-level access.
   - `src/gpkg/tile.rs` models individual tiles with encoded bytes and metadata.
   - `src/gpkg/transaction.rs` provides the nestable transaction used internally.
