@@ -1,3 +1,5 @@
+use crate::error::{GpkgError, Result};
+
 // cf. https://www.geopackage.org/spec140/index.html#table_definition_sql
 
 // gpkg_contents: lists all geospatial contents in the package with identifying
@@ -382,11 +384,54 @@ where
     )
 }
 
-pub(crate) fn initialize_gpkg(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+// Whether the database has anything in it, and whether that includes
+// `gpkg_contents`, which every GeoPackage has (Requirement 13). This is a single
+// statement so that both are of the same moment. `application_id` is not of use
+// here: it differs among the versions of GeoPackage, and some writers don't set it.
+const SQL_SCHEMA_STATE: &str = "
+SELECT
+  EXISTS(SELECT 1 FROM sqlite_master),
+  EXISTS(
+    SELECT 1 FROM sqlite_master
+    WHERE type IN ('table', 'view') AND name = 'gpkg_contents' COLLATE NOCASE
+  )
+";
+
+/// Return true if the database is empty, false if it is a GeoPackage, and an
+/// error if it is anything else.
+///
+/// This looks at the database, not at the file: an existing file can be empty,
+/// and on `wasm32-unknown-unknown` `Path::exists()` is always false.
+fn needs_initialization(conn: &rusqlite::Connection) -> Result<bool> {
+    let (has_schema, has_contents): (bool, bool) =
+        conn.query_row(SQL_SCHEMA_STATE, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    match (has_schema, has_contents) {
+        (false, _) => Ok(true),
+        (true, true) => Ok(false),
+        (true, false) => Err(GpkgError::NotAGeoPackage),
+    }
+}
+
+/// Create the GeoPackage tables if the database is empty, and check that it is
+/// a GeoPackage otherwise. This takes the write lock only if it is empty.
+pub(crate) fn initialize_gpkg_if_empty(conn: &rusqlite::Connection) -> Result<()> {
+    if needs_initialization(conn)? {
+        initialize_gpkg(conn)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn initialize_gpkg(conn: &rusqlite::Connection) -> Result<()> {
     // Rolled back on drop unless committed, so a failure in any step doesn't
     // leave a half-initialized GeoPackage. This runs only on a connection that
     // was just opened, so no transaction is active yet.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+
+    // Another connection may have written to the same file before this one got
+    // the write lock: a GeoPackage, or something else.
+    if !needs_initialization(&tx)? {
+        return Ok(());
+    }
 
     // 0x47504B47 = ASCII "GPKG" (GeoPackage 1.2+)
     tx.execute_batch("PRAGMA application_id = 0x47504B47;")?;
@@ -399,7 +444,7 @@ pub(crate) fn initialize_gpkg(conn: &rusqlite::Connection) -> rusqlite::Result<(
     tx.execute_batch(SQL_GPKG_TILE_MATRIX_SET)?;
     tx.execute_batch(SQL_GPKG_TILE_MATRIX)?;
     tx.execute_batch(SQL_GPKG_EXTENSIONS)?;
-    tx.commit()
+    Ok(tx.commit()?)
 }
 
 // gpkg_geometry_columns: identifies geometry columns and geometry types for

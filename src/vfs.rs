@@ -140,7 +140,6 @@ impl HybridVfsBuilder {
             let mut slot = slot.borrow_mut();
             if let Some(handle) = slot.as_ref() {
                 handle.replace_boxed_writer(writer);
-                handle.clear_files();
                 return Ok(handle.clone());
             }
 
@@ -173,11 +172,18 @@ fn register_hybrid_vfs(
 
 impl HybridVfsHandle {
     /// Replace the writer used for main database file writes.
+    ///
+    /// This also drops the files that this VFS holds in memory, because the new
+    /// writer would get only the later changes to them, i.e. a part of the file.
+    /// So, the next `open_gpkg()` creates a new GeoPackage, also with a filename
+    /// used before. Finish with the previous `Gpkg` first: if it is still alive,
+    /// its reads and writes fail.
     pub fn replace_writer<W: Write + Seek + 'static>(&self, writer: W) {
         self.replace_boxed_writer(Box::new(writer));
     }
 
     fn replace_boxed_writer(&self, writer: Box<dyn HybridWriter>) {
+        self.clear_files();
         self.writer.borrow_mut().replace(writer);
     }
 
@@ -191,8 +197,29 @@ impl HybridVfsHandle {
         }
     }
 
-    /// Open a GeoPackage using this registered Hybrid VFS.
+    /// Whether a connection has a database file open. It may be of any name,
+    /// because all of them are written to the same writer.
+    fn has_open_database(&self) -> bool {
+        self.files
+            .borrow()
+            .iter()
+            // One reference is of `files` itself, and the others are of handles.
+            .any(|(name, file)| is_main_sqlite_file(name) && Rc::strong_count(file) > 1)
+    }
+
+    /// Open a new or existing GeoPackage using this registered Hybrid VFS.
+    ///
+    /// This returns [`GpkgError::Vfs`] if a database is already open on this VFS.
+    /// The VFS does not lock files, so two connections would overwrite each
+    /// other's changes. Drop the previous `Gpkg` first, and its layers and
+    /// tables, which keep the connection open.
     pub fn open_gpkg<P: AsRef<Path>>(&self, sqlite_filename: P) -> CrateResult<Gpkg> {
+        if self.has_open_database() {
+            return Err(GpkgError::Vfs(format!(
+                "a database is already open on '{}'; drop its Gpkg, layers, and tables first",
+                self.vfs_name
+            )));
+        }
         Gpkg::open_with_vfs(sqlite_filename, &self.vfs_name)
     }
 }

@@ -78,7 +78,8 @@ let restored = Gpkg::from_bytes(&bytes)?;
 operations. There are multiple ways to open it:
 
 - `Gpkg::open_read_only(path)`: open an existing file without write access.
-- `Gpkg::open(path)`: open a new or existing file for read/write.
+- `Gpkg::open(path)`: open a new or existing file for read/write. An empty file is
+  initialized as a new GeoPackage.
 - `Gpkg::open_in_memory()`: create a transient in-memory GeoPackage.
 
 From a `Gpkg`, you can discover or create content:

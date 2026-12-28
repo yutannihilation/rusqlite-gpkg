@@ -79,7 +79,7 @@ impl Drop for Transaction<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::gpkg::Gpkg;
     use crate::gpkg::layer::tests::create_points;
     use crate::gpkg::tile_pyramid::tests::webp;
@@ -236,7 +236,16 @@ mod tests {
     }
 
     /// A database file that is removed on drop.
-    struct TempFile(std::path::PathBuf);
+    pub(in crate::gpkg) struct TempFile(pub(in crate::gpkg) std::path::PathBuf);
+
+    impl TempFile {
+        /// Choose a path. This does not create the file. `name` must be unique
+        /// among the tests.
+        pub(in crate::gpkg) fn new(name: &str) -> Self {
+            let name = format!("rusqlite_gpkg_{name}_{}.gpkg", std::process::id());
+            Self(std::env::temp_dir().join(name))
+        }
+    }
 
     impl Drop for TempFile {
         fn drop(&mut self) {
@@ -250,8 +259,7 @@ mod tests {
 
     #[test]
     fn transaction_can_write_after_read_with_another_writer() -> Result<()> {
-        let name = format!("rusqlite_gpkg_two_writers_{}.gpkg", std::process::id());
-        let file = TempFile(std::env::temp_dir().join(name));
+        let file = TempFile::new("two_writers");
         let gpkg = Gpkg::open(&file.0)?;
         gpkg.conn
             .query_row("PRAGMA journal_mode = wal", [], |_| Ok(()))?;
