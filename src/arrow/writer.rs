@@ -58,13 +58,13 @@ use crate::types::{DimensionSpec, GeometryTypeSpec};
 ///
 /// A column that the readers of this crate marked as the primary key is stored as the `fid` of the
 /// new layer, if it is an integer, so a copy keeps the ids. An id that is already in the layer is an
-/// error. SQLite assigns the ids that are null, and all of them without such a column. Any other
-/// column named `fid` is an error, too, because it conflicts with the primary key. To use one of
-/// your own as the primary key, set `rusqlite_gpkg:primary_key` to `true` in the metadata of the
-/// field.
+/// error, and so is a null. Without such a column, SQLite assigns the ids. Any other column named
+/// `fid` is an error, too ([`GpkgError::InvalidPrimaryKeyColumn`]), because it conflicts with the
+/// primary key. To use one of your own as the primary key, set `rusqlite_gpkg:primary_key` to
+/// `true` in the metadata of the field.
 ///
 /// All batches must have the same columns as the first one: the same names and
-/// GeoPackage column types in the same order, and the same CRS. Otherwise,
+/// GeoPackage column types in the same order, the same primary key, and the same CRS. Otherwise,
 /// [`write`][Self::write] returns [`GpkgError::ArrowSchemaMismatch`]. Arrow types
 /// that are stored in the same way, such as `Utf8` and `LargeUtf8`, can be mixed, and
 /// so can the encodings of the geometry column.
@@ -210,6 +210,8 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// Insert the rows. This must be called in a transaction, so that a failure
     /// never leaves a Z or M row in a layer that prohibits it.
     fn write_batch(&self, state: &WriterState, batch: &RecordBatch) -> Result<()> {
+        super::check_primary_key_values(batch)?;
+
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
         let num_params = 1 + state.col_indices.len();
         let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);

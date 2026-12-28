@@ -89,7 +89,7 @@ impl<'a> ArrowGpkgReader<'a> {
         };
         let query = PagedQuery::new(&gpkg.conn, batch_size, |range| reader.select_sql(range))?;
         let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id())?;
-        let columns: Vec<_> = std::iter::once(layer.primary_key().clone())
+        let columns: Vec<_> = std::iter::once(super::primary_key_to_read(layer.primary_key()))
             .chain(reader.property_columns().iter().cloned())
             .collect();
         let schema_ref = Self::construct_arrow_schema(&columns, layer.geometry_column(), &wkb_type);

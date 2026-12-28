@@ -138,6 +138,10 @@ pub enum GpkgError {
     /// A batch passed to an Arrow writer does not have the same columns as the first batch.
     #[cfg(feature = "arrow")]
     ArrowSchemaMismatch { reason: String },
+    /// A column passed to an Arrow writer cannot be stored, because it conflicts with the primary
+    /// key of the new table, or because it is the primary key and contains nulls.
+    #[cfg(feature = "arrow")]
+    InvalidPrimaryKeyColumn { column: String, reason: String },
     /// A column passed to an Arrow writer is of a data type that has no corresponding GeoPackage
     /// column type (e.g., `Date32` or `Struct`).
     #[cfg(feature = "arrow")]
@@ -347,6 +351,10 @@ impl fmt::Display for GpkgError {
                     f,
                     "batch does not match the schema of the first batch: {reason}"
                 )
+            }
+            #[cfg(feature = "arrow")]
+            Self::InvalidPrimaryKeyColumn { column, reason } => {
+                write!(f, "cannot write column '{column}': {reason}")
             }
             #[cfg(feature = "arrow")]
             Self::UnsupportedArrowType { column, data_type } => {

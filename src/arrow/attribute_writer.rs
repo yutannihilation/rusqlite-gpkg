@@ -15,7 +15,7 @@ use crate::gpkg::GpkgAttributeTable;
 /// A primary key column is handled as in [`ArrowGpkgWriter`][crate::ArrowGpkgWriter].
 ///
 /// All batches must have the same columns as the first one: the same names and
-/// GeoPackage column types in the same order. Otherwise, [`write`][Self::write]
+/// GeoPackage column types in the same order, and the same primary key. Otherwise, [`write`][Self::write]
 /// returns [`GpkgError::ArrowSchemaMismatch`][crate::GpkgError::ArrowSchemaMismatch].
 /// Arrow types that are stored in the same way, such as `Utf8` and `LargeUtf8`,
 /// can be mixed.
@@ -113,6 +113,8 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     }
 
     fn write_batch(&self, state: &AttributeWriterState, batch: &RecordBatch) -> Result<()> {
+        super::check_primary_key_values(batch)?;
+
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
         let num_params = state.col_indices.len();
         let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);

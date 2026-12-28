@@ -82,7 +82,7 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                 range,
             )
         })?;
-        let columns: Vec<_> = std::iter::once(table.primary_key().clone())
+        let columns: Vec<_> = std::iter::once(super::primary_key_to_read(table.primary_key()))
             .chain(property_columns)
             .collect();
         let schema_ref = Self::construct_arrow_schema(&columns);
