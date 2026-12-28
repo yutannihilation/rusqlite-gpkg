@@ -19,9 +19,12 @@ use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec};
 /// the first batch and then inserts rows from each batch written via [`write`][Self::write].
 ///
 /// The geometry column is the first one with the extension type `geoarrow.wkb` (or
-/// `ogc.wkb`, its older name), stored as `Binary` or `LargeBinary`. The other GeoArrow
-/// encodings, such as `geoarrow.point`, are not supported. Columns with other extension
-/// types, such as `arrow.json`, are property columns.
+/// `ogc.wkb`, which GDAL uses by default), stored as `Binary` or `LargeBinary`. The
+/// other GeoArrow encodings, such as `geoarrow.point`, are not supported. Columns with
+/// other extension types, such as `arrow.json`, are property columns.
+///
+/// GDAL doesn't include the CRS with `ogc.wkb`. To keep it, set the option
+/// `GEOMETRY_METADATA_ENCODING=GEOARROW` of the Arrow stream (GDAL >= 3.8).
 ///
 /// The EPSG code (srs_id) is derived from the CRS embedded in the extension metadata:
 ///
@@ -259,7 +262,8 @@ const UNDEFINED_GEOGRAPHIC_SRS_ID: i32 = 0;
 
 /// Check whether the extension type of a field is WKB, whatever the storage type is.
 ///
-/// `ogc.wkb` is the name before GeoArrow defined `geoarrow.wkb`. GDAL still uses it by default.
+/// `ogc.wkb` is not a GeoArrow name, but GDAL uses it by default for the WKB in its Arrow streams
+/// (`GEOMETRY_METADATA_ENCODING=OGC`).
 fn is_wkb_field(field: &Field) -> bool {
     matches!(field.extension_type_name(), Some(WkbType::NAME | "ogc.wkb"))
 }
