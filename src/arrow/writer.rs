@@ -56,8 +56,15 @@ use crate::types::{DimensionSpec, GeometryTypeSpec};
 ///
 /// A null in the geometry column is written as a NULL geometry.
 ///
+/// A column that the readers of this crate marked as the primary key is stored as the `fid` of the
+/// new layer, if it is an integer, so a copy keeps the ids. An id that is already in the layer is an
+/// error, and so is a null. Without such a column, SQLite assigns the ids. Any other column named
+/// `fid` is an error, too ([`GpkgError::InvalidPrimaryKeyColumn`]), because it conflicts with the
+/// primary key. To use one of your own as the primary key, set `rusqlite_gpkg:primary_key` to
+/// `true` in the metadata of the field.
+///
 /// All batches must have the same columns as the first one: the same names and
-/// GeoPackage column types in the same order, and the same CRS. Otherwise,
+/// GeoPackage column types in the same order, the same primary key, and the same CRS. Otherwise,
 /// [`write`][Self::write] returns [`GpkgError::ArrowSchemaMismatch`]. Arrow types
 /// that are stored in the same way, such as `Utf8` and `LargeUtf8`, can be mixed, and
 /// so can the encodings of the geometry column.
@@ -87,8 +94,9 @@ struct WriterState {
     geom_index: usize,
     srs_id: i32,
     insert_sql: String,
-    /// Column indices in the Arrow schema that map to property columns (excludes geometry).
-    property_col_indices: Vec<usize>,
+    /// Column indices in the Arrow schema of the columns to insert after the geometry: the property
+    /// columns, and the primary key, if any.
+    col_indices: Vec<usize>,
 }
 
 impl<'a> ArrowGpkgWriter<'a> {
@@ -107,8 +115,8 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// Write a `RecordBatch` into the GeoPackage layer.
     ///
     /// On the first call, the layer is created from the batch's schema. The
-    /// geometry column is identified by its GeoArrow extension type; all other
-    /// columns become property columns.
+    /// geometry column is identified by its GeoArrow extension type, and the
+    /// primary key by its mark; all other columns become property columns.
     ///
     /// Each batch is written in a single transaction. If it fails, nothing of
     /// the batch is written, and if it is the first one, the layer is not
@@ -138,10 +146,11 @@ impl<'a> ArrowGpkgWriter<'a> {
     fn initialize(&self, schema: SchemaRef) -> Result<WriterState> {
         let (geom_index, geom_field_name, srs_id) =
             resolve_geometry_column(&schema, &self.layer_name)?;
-        let property_col_indices: Vec<usize> = (0..schema.fields().len())
-            .filter(|&i| i != geom_index)
+        let primary_key_index = super::primary_key_index(&schema);
+        let mut col_indices: Vec<usize> = (0..schema.fields().len())
+            .filter(|&i| i != geom_index && Some(i) != primary_key_index)
             .collect();
-        let property_columns = property_col_indices
+        let mut columns = col_indices
             .iter()
             .map(|&i| field_to_column_spec(schema.field(i)))
             .collect::<Result<Vec<_>>>()?;
@@ -149,25 +158,29 @@ impl<'a> ArrowGpkgWriter<'a> {
         // Register the SRS if it's not already present (e.g. non-4326 EPSG codes).
         self.ensure_srs_registered(srs_id)?;
 
-        self.gpkg.create_layer(
+        let layer = self.gpkg.create_layer(
             &self.layer_name,
             &geom_field_name,
             // GeoPackage stores WKB, which carries its own geometry type per row.
             GeometryTypeSpec::Any,
             DimensionSpec::xy(),
             srs_id,
-            &property_columns,
+            &columns,
         )?;
 
-        let insert_sql =
-            GpkgLayer::build_insert_sql(&self.layer_name, &geom_field_name, &property_columns);
+        // The new table already has a primary key, so only the insert statement needs it.
+        if let Some(index) = primary_key_index {
+            col_indices.push(index);
+            columns.push(layer.primary_key().clone());
+        }
+        let insert_sql = GpkgLayer::build_insert_sql(&self.layer_name, &geom_field_name, &columns);
 
         Ok(WriterState {
             schema,
             geom_index,
             srs_id,
             insert_sql,
-            property_col_indices,
+            col_indices,
         })
     }
 
@@ -197,8 +210,10 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// Insert the rows. This must be called in a transaction, so that a failure
     /// never leaves a Z or M row in a layer that prohibits it.
     fn write_batch(&self, state: &WriterState, batch: &RecordBatch) -> Result<()> {
+        super::check_primary_key_values(batch)?;
+
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
-        let num_params = 1 + state.property_col_indices.len();
+        let num_params = 1 + state.col_indices.len();
         let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);
         let mut has_z = false;
         let mut has_m = false;
@@ -230,8 +245,7 @@ impl<'a> ArrowGpkgWriter<'a> {
                 None => rusqlite::types::Value::Null,
             });
 
-            // Property columns in schema order (skipping the geometry column)
-            for &col_idx in &state.property_col_indices {
+            for &col_idx in &state.col_indices {
                 let array = batch.column(col_idx);
                 params.push(extract_value(array, row_idx)?);
             }
@@ -708,10 +722,10 @@ mod tests {
         let read_batch = reader.next().unwrap()?;
 
         assert_eq!(read_batch.num_rows(), 2);
-        assert_eq!(read_batch.num_columns(), 3); // name, value, geom
+        assert_eq!(read_batch.num_columns(), 4); // fid, name, value, geom
 
         let names = read_batch
-            .column(0)
+            .column(1)
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
@@ -719,7 +733,7 @@ mod tests {
         assert_eq!(names.value(1), "beta");
 
         let values = read_batch
-            .column(1)
+            .column(2)
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();

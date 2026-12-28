@@ -7,7 +7,7 @@
 
 - The readers can read only some of the property columns (#141). The other columns are not read from the database, which is several times faster for a layer with many columns or with long text or blob values.
   - `GpkgLayer::select_columns()` returns a `GpkgLayerReader`, which has the same methods for reading features as the layer: `features()`, `features_batch()`, `features_in_bbox()`, `for_each_feature()`, and so on.
-  - `ArrowGpkgReader::new_with_columns()` and `ArrowGpkgAttributeReader::new_with_columns()` do the same for Arrow. The schema has only the selected columns (and the geometry).
+  - `ArrowGpkgReader::new_with_columns()` and `ArrowGpkgAttributeReader::new_with_columns()` do the same for Arrow. The schema has only the primary key and the selected columns (and the geometry).
 - Spatial queries and layer statistics (#111).
   - `GpkgLayer::features_in_bbox()` returns the features whose bounding box intersects a box, `[min_x, min_y, max_x, max_y]`. It finds them through the R-tree spatial index. `for_each_feature_in_bbox()` and `try_for_each_feature_in_bbox()` visit them without collecting them.
   - `GpkgLayer::feature_count()` returns the number of features, and `GpkgLayer::extent()` the bounding box of all of them.
@@ -40,6 +40,9 @@
 
 ### Changed
 
+- **Breaking:** The record batches of `ArrowGpkgReader` and `ArrowGpkgAttributeReader` now contain the primary key, as the first column (#105). The other columns are therefore shifted by one; the geometry is still the last one. An integer key is an `Int64`, and a text key a string (a BLOB in it is in hexadecimal). A key of another type is converted like any other column of that type. To get the same batches as before, remove the column, e.g. with `RecordBatch::remove_column(0)`.
+  - `ArrowGpkgWriter` and `ArrowGpkgAttributeWriter` store this column as the `fid` of the new table if it is an integer, so copying a layer now keeps the ids. It is recognized by the field metadata `rusqlite_gpkg:primary_key` = `true`, not by its name. Writing the same id twice into a table is an error, so remove the column to write batches whose ids overlap, e.g. those of two layers.
+  - A column named `fid` that is not stored as the primary key, and a primary key that contains nulls, are reported as the new `GpkgError::InvalidPrimaryKeyColumn`. Remove or rename such a column to copy the table.
 - **Breaking:** The fields of `GpkgLayer` and `GpkgAttributeTable` are now private. Read them with the methods of the same names, e.g. replace `layer.srs_id` with `layer.srs_id()`. Previously, changing a field left the handle inconsistent with the SQL it caches (#113). The changes to the fields of `GpkgLayer` below apply to these methods.
 - **Breaking:** The dimension of a layer is now a `DimensionSpec` instead of `wkb::reader::Dimension`. This affects the `geometry_dimension` argument of `Gpkg::create_layer()` and the `geometry_dimension` field of `GpkgLayer` and `GpkgLayerMetadata`. Replace `Dimension::Xy` with `DimensionSpec::xy()`, and likewise for `xyz()`, `xym()`, and `xyzm()`. To get a `Dimension` from the field, use `Dimension::try_from()`, which returns an error if Z or M is optional (#77).
 - **Breaking:** The geometry type of a layer is now a `GeometryTypeSpec` instead of `wkb::reader::GeometryType`. This affects the `geometry_type` field of `GpkgLayer` and `GpkgLayerMetadata`. `GeometryTypeSpec::Any` is `GEOMETRY`, and `GeometryTypeSpec::Only(geometry_type)` is a specific type. Previously, `GEOMETRY` could not be told apart from `GEOMETRYCOLLECTION`. `Gpkg::create_layer()` accepts both `GeometryTypeSpec` and `GeometryType`, so it can now create a `GEOMETRY` layer, and existing calls do not need to change their `geometry_type` argument.
@@ -67,7 +70,7 @@
 
 ### Fixed
 
-- `ArrowGpkgAttributeReader` can now read an attribute table that has no column other than the primary key. The batches have no columns, but they have the number of rows. Previously, it returned an error.
+- `ArrowGpkgAttributeReader` can now read an attribute table that has no column other than the primary key. Previously, it returned an error.
 - `Gpkg::get_layer()` and `Gpkg::get_attribute_table()` no longer fail with `UnsupportedColumnType` when a column has a declared type that GeoPackage does not define, which files written by other tools have (#103). The type is now determined by SQLite's type affinity rules: for example, `VARCHAR(10)` is `ColumnType::Varchar`, and `DOUBLE PRECISION` is `Double`. Common names are matched before that: `BIGINT`, `INT8`, and the like are `Integer`, `BOOL` is `Boolean`, and `NUMERIC` and `DECIMAL` are `Double`. If the type does not tell what the values are, as for `TIMESTAMP`, `JSON`, `INTERVAL`, or no declared type, it is the new `ColumnType::Other`, whose values are returned as they are stored. `ArrowGpkgReader` and `ArrowGpkgAttributeReader` return them as strings, and BLOBs in hexadecimal.
 - `GpkgLayer::insert()` and `GpkgAttributeTable::insert()` now return the new `GpkgError::PrimaryKeyNotAssigned` when the primary key is not declared as `INTEGER PRIMARY KEY` and has no default value, e.g. `INT PRIMARY KEY` or `BIGINT PRIMARY KEY`. SQLite does not assign a value to such a key, so previously, the row was inserted with a NULL key, after which the features of the layer could not be read anymore (#103).
 - Reading the features or rows of a table whose primary key is not an integer now returns the new `GpkgError::NonIntegerPrimaryKey` instead of `InvalidColumnType` in `GpkgError::Sql` (#103). The Arrow readers support such keys.
