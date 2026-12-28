@@ -84,6 +84,7 @@
   - On `wasm32-unknown-unknown`, an existing database (e.g. on OPFS) can now be opened again. Previously, this failed with `table gpkg_spatial_ref_sys already exists`, because `Path::exists()` is always false there. This also applies to `HybridVfsHandle::open_gpkg()`, which returns `GpkgError::Vfs` while another database is open on the same VFS, because the VFS does not lock files.
   - `HybridVfsHandle::replace_writer()` now drops the files that the VFS holds in memory, so that opening the same filename again writes a complete file to the new writer. A `Gpkg` that is still alive can no longer be used after it.
   - Several connections can now open the same new file at once. Previously, all but one could fail.
+- `ArrowGpkgWriter` now takes only a WKB column (the extension type `geoarrow.wkb`) as the geometry column. Previously, it took the first column with any extension type, so a batch with, for example, an `arrow.json` column before the geometry column could not be written. The encodings that are not supported (the native GeoArrow types, `geoarrow.wkt`, and WKB in a `BinaryView`) are now reported from the schema, before the layer is created; previously, a batch without rows created an empty layer (#92).
 
 ## [v0.0.8] (2026-05-02)
 
