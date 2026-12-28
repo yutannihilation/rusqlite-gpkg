@@ -4,7 +4,8 @@ use arrow_array::{ArrayRef, RecordBatchReader};
 use arrow_schema::{FieldRef, SchemaRef};
 
 use crate::{
-    ColumnSpec, Gpkg, GpkgAttributeTable, GpkgError, gpkg::PagedQuery,
+    ColumnSpec, Gpkg, GpkgAttributeTable, GpkgError, ValueRef,
+    gpkg::{PagedQuery, read_value},
     ogc_sql::sql_select_attribute_rows,
 };
 
@@ -195,58 +196,48 @@ enum AttributeArrayBuilder {
     Other(arrow_array::builder::StringBuilder),
 }
 
-fn rusqlite_value_type_name(value: &rusqlite::types::Value) -> &'static str {
-    match value {
-        rusqlite::types::Value::Null => "NULL",
-        rusqlite::types::Value::Integer(_) => "INTEGER",
-        rusqlite::types::Value::Real(_) => "REAL",
-        rusqlite::types::Value::Text(_) => "TEXT",
-        rusqlite::types::Value::Blob(_) => "BLOB",
-    }
-}
-
 impl AttributeArrayBuilder {
-    fn push(&mut self, value: rusqlite::types::Value) -> crate::error::Result<()> {
+    fn push(&mut self, value: ValueRef<'_>) -> crate::error::Result<()> {
         match self {
             AttributeArrayBuilder::Boolean(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Integer(i) => builder.append_value(i == 1),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Integer(i) => builder.append_value(i == 1),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "INTEGER or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: other.type_name(),
                     });
                 }
             },
             AttributeArrayBuilder::Varchar(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Text(t) => builder.append_value(t),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Text(t) => builder.append_value(t),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "TEXT or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: other.type_name(),
                     });
                 }
             },
             AttributeArrayBuilder::Double(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Real(f) => builder.append_value(f),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Real(f) => builder.append_value(f),
                 // NUMERIC and DECIMAL columns store whole numbers as integers.
-                rusqlite::types::Value::Integer(i) => builder.append_value(i as f64),
+                ValueRef::Integer(i) => builder.append_value(i as f64),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "REAL, INTEGER, or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: other.type_name(),
                     });
                 }
             },
             AttributeArrayBuilder::Integer(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Integer(i) => builder.append_value(i),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Integer(i) => builder.append_value(i),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "INTEGER or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: other.type_name(),
                     });
                 }
             },
@@ -254,12 +245,12 @@ impl AttributeArrayBuilder {
                 builder.append_option(super::value_to_string(value))
             }
             AttributeArrayBuilder::Blob(builder) => match value {
-                rusqlite::types::Value::Null => builder.append_null(),
-                rusqlite::types::Value::Blob(b) => builder.append_value(b),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Blob(b) => builder.append_value(b),
                 other => {
                     return Err(GpkgError::InvalidArrowValue {
                         expected: "BLOB or NULL",
-                        actual: rusqlite_value_type_name(&other),
+                        actual: other.type_name(),
                     });
                 }
             },
@@ -277,11 +268,7 @@ impl AttributeRecordBatchBuilder {
     fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
         // Column 0 is the primary key (skipped), properties start at column 1.
         for (i, builder) in self.builders.iter_mut().enumerate() {
-            let column_index = i + 1;
-            match row.get::<usize, rusqlite::types::Value>(column_index) {
-                Ok(v) => builder.push(v)?,
-                Err(e) => return Err(GpkgError::Sql(e)),
-            }
+            builder.push(read_value(row, i + 1)?)?;
         }
         Ok(())
     }
@@ -442,6 +429,32 @@ mod tests {
             size.unwrap().iter().collect::<Vec<_>>(),
             [Some(1.0), Some(2.5), None, Some(4.0)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn returns_error_for_invalid_utf8() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = vec![ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        let table = gpkg.create_attribute_table("observations", &columns)?;
+        table.insert(params!["alpha"])?;
+        gpkg.conn
+            .execute("UPDATE observations SET name = CAST(x'fffe' AS TEXT)", [])?;
+
+        let err = ArrowGpkgAttributeReader::new(&gpkg, "observations", 10)?
+            .next()
+            .expect("an item")
+            .expect_err("invalid UTF-8");
+        let arrow_schema::ArrowError::ExternalError(err) = err else {
+            panic!("{err:?}");
+        };
+        assert!(matches!(
+            err.downcast_ref::<GpkgError>(),
+            Some(GpkgError::Sql(rusqlite::Error::Utf8Error(1, _)))
+        ));
         Ok(())
     }
 }

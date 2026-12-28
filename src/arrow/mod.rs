@@ -57,10 +57,17 @@ pub mod writer;
 
 use crate::ogc_sql::SQL_SELECT_GPKG_SPATIAL_REF_SYS;
 use crate::types::{ColumnSpec, ColumnType};
-use crate::{Gpkg, GpkgError};
+use crate::{Gpkg, GpkgError, ValueRef};
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, BinaryArray, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
+    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+};
 use geoarrow_array::builder::WkbBuilder;
 use geoarrow_schema::{Crs, Metadata, WkbType};
 use rusqlite::OptionalExtension;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Look up the CRS of `srs_id`, which is only a key of `gpkg_spatial_ref_sys` and not
@@ -210,106 +217,111 @@ fn non_null_primary_key(
 /// Convert a value of a `ColumnType::Other` column, which can be of any type, to
 /// a string. NULL is `None`, and a BLOB is in hexadecimal, as `hex()` of SQLite
 /// returns it.
-fn value_to_string(value: rusqlite::types::Value) -> Option<String> {
+fn value_to_string(value: ValueRef<'_>) -> Option<Cow<'_, str>> {
     match value {
-        rusqlite::types::Value::Null => None,
-        rusqlite::types::Value::Integer(i) => Some(i.to_string()),
+        ValueRef::Null => None,
+        ValueRef::Integer(i) => Some(i.to_string().into()),
         // `{:?}` keeps `.0`, and uses an exponent for very large and small numbers.
-        rusqlite::types::Value::Real(f) => Some(format!("{f:?}")),
-        rusqlite::types::Value::Text(t) => Some(t),
-        rusqlite::types::Value::Blob(b) => {
+        ValueRef::Real(f) => Some(format!("{f:?}").into()),
+        ValueRef::Text(t) => Some(t.into()),
+        ValueRef::Blob(b) => {
             const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
             let mut hex = String::with_capacity(2 * b.len());
             for byte in b {
                 hex.push(DIGITS[usize::from(byte >> 4)] as char);
                 hex.push(DIGITS[usize::from(byte & 0xF)] as char);
             }
-            Some(hex)
+            Some(hex.into())
         }
     }
 }
 
-/// Extract a rusqlite-compatible value from an Arrow array at the given row index.
+/// An Arrow array of one of the types that [`arrow_type_to_column_type`] supports.
 ///
-/// The array must be of a type that [`arrow_type_to_column_type`] supports.
-fn extract_value(
-    array: &dyn arrow_array::Array,
-    row_idx: usize,
-) -> crate::Result<rusqlite::types::Value> {
-    if array.is_null(row_idx) {
-        return Ok(rusqlite::types::Value::Null);
+/// The type is determined once per column, not for every value.
+enum ColumnArray<'a> {
+    Boolean(&'a BooleanArray),
+    Int8(&'a Int8Array),
+    Int16(&'a Int16Array),
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    UInt8(&'a UInt8Array),
+    UInt16(&'a UInt16Array),
+    UInt32(&'a UInt32Array),
+    UInt64(&'a UInt64Array),
+    Float32(&'a Float32Array),
+    Float64(&'a Float64Array),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+    Binary(&'a BinaryArray),
+    LargeBinary(&'a LargeBinaryArray),
+    BinaryView(&'a BinaryViewArray),
+}
+
+impl<'a> ColumnArray<'a> {
+    fn new(array: &'a dyn Array) -> Self {
+        use arrow_schema::DataType;
+        match array.data_type() {
+            DataType::Boolean => Self::Boolean(array.as_boolean()),
+            DataType::Int8 => Self::Int8(array.as_primitive()),
+            DataType::Int16 => Self::Int16(array.as_primitive()),
+            DataType::Int32 => Self::Int32(array.as_primitive()),
+            DataType::Int64 => Self::Int64(array.as_primitive()),
+            DataType::UInt8 => Self::UInt8(array.as_primitive()),
+            DataType::UInt16 => Self::UInt16(array.as_primitive()),
+            DataType::UInt32 => Self::UInt32(array.as_primitive()),
+            DataType::UInt64 => Self::UInt64(array.as_primitive()),
+            DataType::Float32 => Self::Float32(array.as_primitive()),
+            DataType::Float64 => Self::Float64(array.as_primitive()),
+            DataType::Utf8 => Self::Utf8(array.as_string()),
+            DataType::LargeUtf8 => Self::LargeUtf8(array.as_string()),
+            DataType::Utf8View => Self::Utf8View(array.as_string_view()),
+            DataType::Binary => Self::Binary(array.as_binary()),
+            DataType::LargeBinary => Self::LargeBinary(array.as_binary()),
+            DataType::BinaryView => Self::BinaryView(array.as_binary_view()),
+            // The writers reject the other types from the schema, before they read any value.
+            other => unreachable!("unsupported Arrow data type: {other}"),
+        }
     }
 
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::BooleanArray>() {
-        return Ok(rusqlite::types::Value::Integer(if a.value(row_idx) {
-            1
-        } else {
-            0
-        }));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int8Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int16Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int32Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int64Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx)));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt8Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt16Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt32Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt64Array>() {
-        return Ok(crate::Value::try_from(a.value(row_idx))?.into());
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float32Array>() {
-        return Ok(rusqlite::types::Value::Real(a.value(row_idx) as f64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float64Array>() {
-        return Ok(rusqlite::types::Value::Real(a.value(row_idx)));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::StringArray>() {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::LargeStringArray>()
-    {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::StringViewArray>()
-    {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::LargeBinaryArray>()
-    {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::BinaryViewArray>()
-    {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
+    /// Borrow the value of a row, to bind it to a parameter.
+    fn value(&self, row_idx: usize) -> crate::Result<rusqlite::types::ValueRef<'a>> {
+        use rusqlite::types::ValueRef;
 
-    // The writers reject the other types from the schema, before they read any value.
-    unreachable!("unsupported Arrow data type: {}", array.data_type())
+        macro_rules! value {
+            ($array:expr, $value:ident => $to_value_ref:expr) => {
+                if $array.is_null(row_idx) {
+                    ValueRef::Null
+                } else {
+                    let $value = $array.value(row_idx);
+                    $to_value_ref
+                }
+            };
+        }
+
+        Ok(match *self {
+            Self::Boolean(a) => value!(a, v => ValueRef::Integer(v.into())),
+            Self::Int8(a) => value!(a, v => ValueRef::Integer(v.into())),
+            Self::Int16(a) => value!(a, v => ValueRef::Integer(v.into())),
+            Self::Int32(a) => value!(a, v => ValueRef::Integer(v.into())),
+            Self::Int64(a) => value!(a, v => ValueRef::Integer(v)),
+            Self::UInt8(a) => value!(a, v => ValueRef::Integer(v.into())),
+            Self::UInt16(a) => value!(a, v => ValueRef::Integer(v.into())),
+            Self::UInt32(a) => value!(a, v => ValueRef::Integer(v.into())),
+            Self::UInt64(a) => value!(a, v => ValueRef::Integer(
+                i64::try_from(v).map_err(|_| GpkgError::ValueOutOfRange { target: "i64" })?
+            )),
+            Self::Float32(a) => value!(a, v => ValueRef::Real(v.into())),
+            Self::Float64(a) => value!(a, v => ValueRef::Real(v)),
+            Self::Utf8(a) => value!(a, v => ValueRef::Text(v.as_bytes())),
+            Self::LargeUtf8(a) => value!(a, v => ValueRef::Text(v.as_bytes())),
+            Self::Utf8View(a) => value!(a, v => ValueRef::Text(v.as_bytes())),
+            Self::Binary(a) => value!(a, v => ValueRef::Blob(v)),
+            Self::LargeBinary(a) => value!(a, v => ValueRef::Blob(v)),
+            Self::BinaryView(a) => value!(a, v => ValueRef::Blob(v)),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -332,7 +344,7 @@ pub(crate) fn wkb_geometry_builder(epsg_code: u32, capacity: usize) -> WkbBuilde
 
 #[cfg(test)]
 mod tests {
-    use super::extract_value;
+    use super::ColumnArray;
     use crate::params;
     use crate::types::DimensionSpec;
     use crate::{ArrowGpkgReader, ArrowGpkgWriter, Gpkg, GpkgError, Result};
@@ -370,15 +382,16 @@ mod tests {
     }
 
     #[test]
-    fn extract_value_rejects_uint64_above_i64_max() -> Result<()> {
+    fn column_array_rejects_uint64_above_i64_max() -> Result<()> {
         let max = i64::MAX as u64;
         let array = UInt64Array::from(vec![max, max + 1]);
+        let column = ColumnArray::new(&array);
         assert_eq!(
-            extract_value(&array, 0)?,
-            rusqlite::types::Value::Integer(i64::MAX)
+            column.value(0)?,
+            rusqlite::types::ValueRef::Integer(i64::MAX)
         );
         assert!(matches!(
-            extract_value(&array, 1),
+            column.value(1),
             Err(GpkgError::ValueOutOfRange { target: "i64" })
         ));
         Ok(())

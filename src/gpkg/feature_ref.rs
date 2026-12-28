@@ -186,7 +186,11 @@ impl<'a> GpkgFeatureRef<'a> {
 const FIRST_PROPERTY_INDEX: usize = 2;
 
 fn read_property<'a>(row: &'a rusqlite::Row<'a>, index: usize) -> Result<ValueRef<'a>> {
-    let column = index + FIRST_PROPERTY_INDEX;
+    read_value(row, index + FIRST_PROPERTY_INDEX)
+}
+
+/// Borrow the value of a column from the current row.
+pub(crate) fn read_value<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> Result<ValueRef<'a>> {
     let value = match row.get_ref(column)? {
         rusqlite::types::ValueRef::Null => ValueRef::Null,
         rusqlite::types::ValueRef::Integer(value) => ValueRef::Integer(value),
@@ -240,16 +244,25 @@ impl From<ValueRef<'_>> for Value {
     }
 }
 
+impl ValueRef<'_> {
+    /// The name of the SQLite type, for error messages.
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            ValueRef::Null => "NULL",
+            ValueRef::Integer(_) => "INTEGER",
+            ValueRef::Real(_) => "REAL",
+            ValueRef::Text(_) => "TEXT",
+            ValueRef::Blob(_) => "BLOB",
+        }
+    }
+}
+
 #[inline]
 fn invalid_type(expected: &'static str, value: ValueRef<'_>) -> GpkgError {
-    let actual = match value {
-        ValueRef::Null => "NULL",
-        ValueRef::Integer(_) => "INTEGER",
-        ValueRef::Real(_) => "REAL",
-        ValueRef::Text(_) => "TEXT",
-        ValueRef::Blob(_) => "BLOB",
-    };
-    GpkgError::ValueTypeMismatch { expected, actual }
+    GpkgError::ValueTypeMismatch {
+        expected,
+        actual: value.type_name(),
+    }
 }
 
 // The conversions below accept the same values as those of `Value`.

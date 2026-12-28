@@ -8,9 +8,11 @@ use geoarrow_schema::{
     CrsType, GeoArrowType, GeometryCollectionType, LineStringType, Metadata, MultiLineStringType,
     MultiPointType, MultiPolygonType, PointType, PolygonType, WkbType,
 };
+use rusqlite::types::ValueRef;
+use std::sync::Arc;
 use wkb::reader::Wkb;
 
-use super::{check_same_columns, extract_value, field_to_column_spec};
+use super::{ColumnArray, check_same_columns, field_to_column_spec};
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
@@ -198,8 +200,11 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// never leaves a Z or M row in a layer that prohibits it.
     fn write_batch(&self, state: &WriterState, batch: &RecordBatch) -> Result<()> {
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
-        let num_params = 1 + state.property_col_indices.len();
-        let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);
+        let property_columns: Vec<ColumnArray> = state
+            .property_col_indices
+            .iter()
+            .map(|&i| ColumnArray::new(batch.column(i)))
+            .collect();
         let mut has_z = false;
         let mut has_m = false;
 
@@ -207,36 +212,32 @@ impl<'a> ArrowGpkgWriter<'a> {
         // Use the field of this batch, because its encoding can differ from the first one.
         let schema = batch.schema_ref();
         let geom_field = schema.field(state.geom_index);
-        let native_array = if is_wkb_field(geom_field) {
-            None
+        let geometry_column = if is_wkb_field(geom_field) {
+            GeometryColumn::Wkb(ColumnArray::new(geom_array))
         } else {
-            Some(from_arrow_array(geom_array, geom_field)?)
+            GeometryColumn::Native(from_arrow_array(geom_array, geom_field)?)
         };
 
         for row_idx in 0..batch.num_rows() {
-            params.clear();
-
             // Geometry column first (matching the layer's insert SQL column order)
-            let geometry = match &native_array {
-                Some(array) => encode_native_geometry(array.as_ref(), row_idx, state.srs_id)?,
-                None => encode_wkb_geometry(geom_array, row_idx, state.srs_id)?,
-            };
-            params.push(match geometry {
-                Some((geom_blob, dimensions)) => {
-                    has_z |= matches!(dimensions, Dimensions::Xyz | Dimensions::Xyzm);
-                    has_m |= matches!(dimensions, Dimensions::Xym | Dimensions::Xyzm);
-                    rusqlite::types::Value::Blob(geom_blob)
+            let geometry = match &geometry_column {
+                GeometryColumn::Wkb(column) => encode_wkb_geometry(column, row_idx, state.srs_id)?,
+                GeometryColumn::Native(array) => {
+                    encode_native_geometry(array.as_ref(), row_idx, state.srs_id)?
                 }
-                None => rusqlite::types::Value::Null,
-            });
+            };
+            if let Some((_, dimensions)) = &geometry {
+                has_z |= matches!(dimensions, Dimensions::Xyz | Dimensions::Xyzm);
+                has_m |= matches!(dimensions, Dimensions::Xym | Dimensions::Xyzm);
+            }
+            stmt.raw_bind_parameter(1, geometry.map(|(geom_blob, _)| geom_blob))?;
 
             // Property columns in schema order (skipping the geometry column)
-            for &col_idx in &state.property_col_indices {
-                let array = batch.column(col_idx);
-                params.push(extract_value(array, row_idx)?);
+            for (i, column) in property_columns.iter().enumerate() {
+                stmt.raw_bind_parameter(i + 2, column.value(row_idx)?)?;
             }
 
-            stmt.execute(rusqlite::params_from_iter(&params))?;
+            stmt.raw_execute()?;
         }
 
         for (has_value, sql) in [(has_z, SQL_SET_Z_OPTIONAL), (has_m, SQL_SET_M_OPTIONAL)] {
@@ -444,19 +445,28 @@ fn srs_id_from_crs(crs: &geoarrow_schema::Crs) -> Result<i32> {
     }
 }
 
+/// The geometry column of a batch.
+enum GeometryColumn<'a> {
+    Wkb(ColumnArray<'a>),
+    Native(Arc<dyn GeoArrowArray>),
+}
+
 /// A GeoPackage geometry and its dimensions.
 type EncodedGeometry = (Vec<u8>, Dimensions);
 
 /// Encode a value of a WKB column, or return `None` if it is null.
+///
+/// The column must be `Binary`, `LargeBinary`, or `BinaryView`, which [`geometry_srs_id`] checks.
 fn encode_wkb_geometry(
-    array: &dyn arrow_array::Array,
+    column: &ColumnArray<'_>,
     row_idx: usize,
     srs_id: i32,
 ) -> Result<Option<EncodedGeometry>> {
-    if array.is_null(row_idx) {
-        return Ok(None);
-    }
-    let wkb = Wkb::try_new(extract_wkb_bytes(array, row_idx))?;
+    let wkb = match column.value(row_idx)? {
+        ValueRef::Null => return Ok(None),
+        ValueRef::Blob(bytes) => Wkb::try_new(bytes)?,
+        other => unreachable!("unsupported type of WKB: {}", other.data_type()),
+    };
     let dimensions = wkb.dim();
     let geom_blob = if contains_ewkb(&wkb)? {
         // GeoPackage allows only ISO WKB, so encode the geometry again.
@@ -489,28 +499,6 @@ fn encode_native_geometry(
         return Ok(None);
     }
     downcast_geoarrow_array!(array, encode, row_idx, srs_id).map(Some)
-}
-
-/// Extract raw WKB bytes from a geometry array at the given row index.
-///
-/// The array must be `Binary`, `LargeBinary`, or `BinaryView`, which [`geometry_srs_id`] checks.
-fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> &[u8] {
-    if let Some(binary) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-        return binary.value(row_idx);
-    }
-    if let Some(binary) = array
-        .as_any()
-        .downcast_ref::<arrow_array::LargeBinaryArray>()
-    {
-        return binary.value(row_idx);
-    }
-    if let Some(binary) = array
-        .as_any()
-        .downcast_ref::<arrow_array::BinaryViewArray>()
-    {
-        return binary.value(row_idx);
-    }
-    unreachable!("unsupported type of WKB: {}", array.data_type())
 }
 
 /// The flags in the geometry type of EWKB: Z, M, and SRID.
@@ -569,6 +557,7 @@ mod tests {
         PolygonType,
     };
 
+    use arrow_array::cast::AsArray;
     use arrow_array::{Date32Array, Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
     use arrow_schema::{DataType, Field, Schema};
@@ -1310,7 +1299,7 @@ mod tests {
             let batch = batch?;
             let geom_array = batch.column(batch.num_columns() - 1);
             for row_idx in 0..batch.num_rows() {
-                let wkb_bytes = super::extract_wkb_bytes(geom_array, row_idx);
+                let wkb_bytes = geom_array.as_binary::<i32>().value(row_idx);
                 arrow_dimensions.push(Wkb::try_new(wkb_bytes)?.dimension());
             }
         }

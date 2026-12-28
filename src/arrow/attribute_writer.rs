@@ -1,7 +1,7 @@
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
-use super::{check_same_columns, extract_value, field_to_column_spec};
+use super::{ColumnArray, check_same_columns, field_to_column_spec};
 use crate::Gpkg;
 use crate::error::Result;
 use crate::gpkg::GpkgAttributeTable;
@@ -100,18 +100,18 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
 
     fn write_batch(&self, state: &AttributeWriterState, batch: &RecordBatch) -> Result<()> {
         let mut stmt = self.gpkg.conn.prepare_cached(&state.insert_sql)?;
-        let num_params = state.col_indices.len();
-        let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(num_params);
+        let columns: Vec<ColumnArray> = state
+            .col_indices
+            .iter()
+            .map(|&i| ColumnArray::new(batch.column(i)))
+            .collect();
 
         for row_idx in 0..batch.num_rows() {
-            params.clear();
-
-            for &col_idx in &state.col_indices {
-                let array = batch.column(col_idx);
-                params.push(extract_value(array, row_idx)?);
+            // The parameters are 1-based.
+            for (i, column) in columns.iter().enumerate() {
+                stmt.raw_bind_parameter(i + 1, column.value(row_idx)?)?;
             }
-
-            stmt.execute(rusqlite::params_from_iter(&params))?;
+            stmt.raw_execute()?;
         }
         Ok(())
     }
@@ -282,6 +282,91 @@ mod tests {
 
         writer.write(&make_batch(vec![2, 3]))?;
         assert_eq!(gpkg.get_attribute_table("attrs")?.rows()?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn writes_values_and_nulls_of_all_supported_types() -> Result<()> {
+        use arrow_array::*;
+        use rusqlite::types::Value::{self, Blob, Integer, Null, Real, Text};
+
+        let text = || Text("a".to_string());
+        let blob = || Blob(vec![1, 2]);
+        let bytes = || vec![Some([1_u8, 2].as_slice()), None];
+        let columns: Vec<(ArrayRef, Value)> = vec![
+            (
+                Arc::new(BooleanArray::from(vec![Some(true), None])),
+                Integer(1),
+            ),
+            (
+                Arc::new(Int8Array::from(vec![Some(i8::MIN), None])),
+                Integer(i8::MIN.into()),
+            ),
+            (
+                Arc::new(Int16Array::from(vec![Some(i16::MIN), None])),
+                Integer(i16::MIN.into()),
+            ),
+            (
+                Arc::new(Int32Array::from(vec![Some(i32::MIN), None])),
+                Integer(i32::MIN.into()),
+            ),
+            (
+                Arc::new(Int64Array::from(vec![Some(i64::MIN), None])),
+                Integer(i64::MIN),
+            ),
+            (
+                Arc::new(UInt8Array::from(vec![Some(u8::MAX), None])),
+                Integer(u8::MAX.into()),
+            ),
+            (
+                Arc::new(UInt16Array::from(vec![Some(u16::MAX), None])),
+                Integer(u16::MAX.into()),
+            ),
+            (
+                Arc::new(UInt32Array::from(vec![Some(u32::MAX), None])),
+                Integer(u32::MAX.into()),
+            ),
+            (Arc::new(UInt64Array::from(vec![Some(7), None])), Integer(7)),
+            (
+                Arc::new(Float32Array::from(vec![Some(0.5), None])),
+                Real(0.5),
+            ),
+            (
+                Arc::new(Float64Array::from(vec![Some(0.1), None])),
+                Real(0.1),
+            ),
+            (Arc::new(StringArray::from(vec![Some("a"), None])), text()),
+            (
+                Arc::new(LargeStringArray::from(vec![Some("a"), None])),
+                text(),
+            ),
+            (
+                Arc::new(StringViewArray::from(vec![Some("a"), None])),
+                text(),
+            ),
+            (Arc::new(BinaryArray::from(bytes())), blob()),
+            (Arc::new(LargeBinaryArray::from(bytes())), blob()),
+            (Arc::new(BinaryViewArray::from(bytes())), blob()),
+        ];
+        let batch = RecordBatch::try_from_iter_with_nullable(
+            columns
+                .iter()
+                .enumerate()
+                .map(|(i, (array, _))| (format!("c{i}"), Arc::clone(array), true)),
+        )?;
+
+        let gpkg = Gpkg::open_in_memory()?;
+        ArrowGpkgAttributeWriter::new(&gpkg, "test_attrs")?.write(&batch)?;
+
+        for (i, (array, expected)) in columns.iter().enumerate() {
+            let values = gpkg
+                .conn
+                .prepare(&format!("SELECT c{i} FROM test_attrs ORDER BY rowid"))?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<Value>>>()?;
+            // The value of the first row must not remain in the second one, which is NULL.
+            assert_eq!(values, [expected.clone(), Null], "{}", array.data_type());
+        }
         Ok(())
     }
 }

@@ -252,8 +252,10 @@ Reading is where it still loses time, most important first:
    matters. The tables still show the old numbers.
 2. **`ArrowGpkgReader` is 4 to 6 times slower than GDAL**, and 2.7 to 2.9 times
    slower than `geopackage` on a single thread. It shared the `OFFSET` paging
-   (fixed as well) and copies every value into a `rusqlite::types::Value` before appending it
-   to a builder.
+   (fixed as well), and copied every value into a `rusqlite::types::Value`
+   before appending it to a builder. The copy is gone after the commit measured
+   here, too ([#102](https://github.com/yutannihilation/rusqlite-gpkg/issues/102)),
+   which makes it around 15% faster.
 3. **`features()` reaches about 60% of GDAL's speed**, and about 40% of the
    floor's. It allocates the geometry, every `Value`, and the whole result
    `Vec`; `geopackage`'s materialising `Layer::features()` is not much faster,
