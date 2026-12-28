@@ -119,6 +119,36 @@ pub(crate) fn wkb_builder(wkb_type: &WkbType, batch_size: usize) -> WkbBuilder<i
     )
 }
 
+/// Check that a batch has the same columns as the first one that a writer got: the same names and
+/// data types in the same order. Nullability and metadata don't matter.
+fn check_same_columns(
+    expected: &arrow_schema::Schema,
+    actual: &arrow_schema::Schema,
+) -> crate::Result<()> {
+    let mismatch = |reason| Err(crate::GpkgError::ArrowSchemaMismatch { reason });
+
+    let (expected, actual) = (expected.fields(), actual.fields());
+    if expected.len() != actual.len() {
+        return mismatch(format!(
+            "expected {} columns, got {}",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    for (i, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+        if expected.name() != actual.name() || expected.data_type() != actual.data_type() {
+            return mismatch(format!(
+                "expected column {i} to be '{}' ({}), got '{}' ({})",
+                expected.name(),
+                expected.data_type(),
+                actual.name(),
+                actual.data_type()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Get the primary key of a row, to read the next batch from there.
 ///
 /// It can be of any type, because the batches don't contain it. SQLite allows

@@ -1,6 +1,7 @@
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
+use super::check_same_columns;
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgAttributeTable;
@@ -11,6 +12,10 @@ use crate::types::{ColumnSpec, ColumnType};
 /// `ArrowGpkgAttributeWriter` creates a new GeoPackage attribute table from the
 /// Arrow schema of the first batch and then inserts rows from each batch written
 /// via [`write`][Self::write].
+///
+/// All batches must have the same columns as the first one: the same names and
+/// data types in the same order. Otherwise, [`write`][Self::write] returns
+/// [`GpkgError::ArrowSchemaMismatch`].
 ///
 /// ## Example
 ///
@@ -30,6 +35,8 @@ pub struct ArrowGpkgAttributeWriter<'a> {
 }
 
 struct AttributeWriterState {
+    /// The schema of the first batch, which the following ones must match.
+    schema: SchemaRef,
     insert_sql: String,
     col_indices: Vec<usize>,
 }
@@ -55,7 +62,10 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
     /// created either.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         match &self.state {
-            Some(state) => self.gpkg.transaction(|| self.write_batch(state, batch)),
+            Some(state) => {
+                check_same_columns(&state.schema, &batch.schema())?;
+                self.gpkg.transaction(|| self.write_batch(state, batch))
+            }
             None => {
                 let state = self.gpkg.transaction(|| {
                     let state = self.initialize(batch.schema())?;
@@ -80,6 +90,7 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
         let col_indices: Vec<usize> = (0..schema.fields().len()).collect();
 
         Ok(AttributeWriterState {
+            schema,
             insert_sql,
             col_indices,
         })
@@ -217,6 +228,7 @@ fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusql
 #[cfg(all(test, feature = "arrow"))]
 mod tests {
     use super::ArrowGpkgAttributeWriter;
+    use crate::GpkgError;
     use crate::Result;
     use crate::arrow::attribute_reader::ArrowGpkgAttributeReader;
     use crate::gpkg::Gpkg;
@@ -292,6 +304,47 @@ mod tests {
         let rows = table.rows()?;
         assert_eq!(rows.len(), 3);
 
+        Ok(())
+    }
+
+    #[test]
+    fn write_rejects_batch_with_different_columns() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        // The value of each column is its name.
+        let make_batch = |names: &[&str]| {
+            RecordBatch::try_from_iter(
+                names
+                    .iter()
+                    .map(|&name| (name, Arc::new(StringArray::from(vec![name])) as _)),
+            )
+            .expect("valid batch")
+        };
+        let other_type = RecordBatch::try_from_iter([
+            ("a", Arc::new(StringArray::from(vec!["a"])) as _),
+            ("b", Arc::new(Int64Array::from(vec![1])) as _),
+        ])
+        .expect("valid batch");
+
+        let mut writer = ArrowGpkgAttributeWriter::new(&gpkg, "attrs")?;
+        writer.write(&make_batch(&["a", "b"]))?;
+
+        for (case, batch) in [
+            ("fewer columns", make_batch(&["a"])),
+            ("more columns", make_batch(&["a", "b", "c"])),
+            ("order", make_batch(&["b", "a"])),
+            ("name", make_batch(&["a", "c"])),
+            ("type", other_type),
+        ] {
+            let err = writer.write(&batch).expect_err(case);
+            assert!(
+                matches!(err, GpkgError::ArrowSchemaMismatch { .. }),
+                "{case}: {err:?}"
+            );
+        }
+        assert_eq!(gpkg.get_attribute_table("attrs")?.rows()?.len(), 1);
+
+        writer.write(&make_batch(&["a", "b"]))?;
+        assert_eq!(gpkg.get_attribute_table("attrs")?.rows()?.len(), 2);
         Ok(())
     }
 

@@ -65,6 +65,7 @@
 - Building for `wasm32-wasip1` or `wasm32-unknown-emscripten` no longer pulls in `sqlite-wasm-rs`. The wasm-specific API (`vfs`, `HybridVfsBuilder`, `HybridVfsHandle`, `Gpkg::open_with_writer()`) and the `opfs-sahpool` default of `Gpkg::open()` and `Gpkg::open_read_only()` are now enabled only on `wasm32-unknown-unknown`, the target on which `rusqlite` uses `sqlite-wasm-rs`. Previously, these targets compiled a second SQLite alongside `rusqlite`'s, and linking failed on `wasm32-unknown-emscripten` (#62).
 - Empty geometries are now written with the empty geometry flag in the GeoPackage geometry header. Previously, the flag was not set, so readers that rely on it (e.g. `ST_IsEmpty()` of GDAL) took them for non-empty (#96). A point whose coordinates are all NaN, which is how WKB encodes an empty point, is an empty geometry too.
 - `ArrowGpkgWriter` now writes a null geometry as NULL. Previously, it returned `GpkgError::NullGeometryValue`, so a layer read with `ArrowGpkgReader` could not always be written back (#93).
+- `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now return the new `GpkgError::ArrowSchemaMismatch` when the columns of a batch differ from those of the first batch in number, name, order, or data type, or when the CRS of the geometry column differs. Previously, a batch with fewer columns caused a panic, a batch with the columns in another order was written into the wrong columns, and geometries with another CRS were stored with the `srs_id` of the first batch (#90).
 
 ## [v0.0.8] (2026-05-02)
 

@@ -4,6 +4,7 @@ use geo_traits::{GeometryCollectionTrait, GeometryTrait, GeometryType};
 use geoarrow_schema::{CrsType, Metadata};
 use wkb::reader::{Dimension, Wkb};
 
+use super::check_same_columns;
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
@@ -39,6 +40,10 @@ use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 ///
 /// A null in the geometry column is written as a NULL geometry.
 ///
+/// All batches must have the same columns as the first one: the same names and
+/// data types in the same order, and the same CRS. Otherwise,
+/// [`write`][Self::write] returns [`GpkgError::ArrowSchemaMismatch`].
+///
 /// ## Example
 ///
 /// ```no_run
@@ -59,6 +64,8 @@ pub struct ArrowGpkgWriter<'a> {
 
 /// Schema-derived state cached after initialization.
 struct WriterState {
+    /// The schema of the first batch, which the following ones must match.
+    schema: SchemaRef,
     geom_index: usize,
     srs_id: i32,
     insert_sql: String,
@@ -93,7 +100,10 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// written in [`GpkgLayer::bulk_write`], which is faster for many rows.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         match &self.state {
-            Some(state) => self.gpkg.transaction(|| self.write_batch(state, batch)),
+            Some(state) => {
+                check_batch_schema(state, &batch.schema())?;
+                self.gpkg.transaction(|| self.write_batch(state, batch))
+            }
             None => {
                 let state = self.gpkg.transaction(|| {
                     let state = self.initialize(batch.schema())?;
@@ -132,6 +142,7 @@ impl<'a> ArrowGpkgWriter<'a> {
             .collect();
 
         Ok(WriterState {
+            schema,
             geom_index,
             srs_id,
             insert_sql,
@@ -210,6 +221,35 @@ impl<'a> ArrowGpkgWriter<'a> {
         }
         Ok(())
     }
+}
+
+/// Check that a batch can be written with the state derived from the first one.
+fn check_batch_schema(state: &WriterState, schema: &SchemaRef) -> Result<()> {
+    if state.schema == *schema {
+        return Ok(());
+    }
+    check_same_columns(&state.schema, schema)?;
+
+    // The CRS is not part of the data type. The geometries are stored with the
+    // srs_id of the first batch, so another CRS would silently be lost.
+    let (geom_index, geom_field_name, srs_id) = resolve_geometry_column(schema)?;
+    if geom_index != state.geom_index {
+        return Err(GpkgError::ArrowSchemaMismatch {
+            reason: format!(
+                "expected geometry column '{}', got '{geom_field_name}'",
+                state.schema.field(state.geom_index).name()
+            ),
+        });
+    }
+    if srs_id != state.srs_id {
+        return Err(GpkgError::ArrowSchemaMismatch {
+            reason: format!(
+                "expected srs_id {} for geometry column '{geom_field_name}', got {srs_id}",
+                state.srs_id
+            ),
+        });
+    }
+    Ok(())
 }
 
 const UNDEFINED_GEOGRAPHIC_SRS_ID: i32 = 0;
@@ -623,6 +663,72 @@ mod tests {
         let features = layer.features()?;
         assert_eq!(features.len(), 3);
 
+        Ok(())
+    }
+
+    #[test]
+    fn write_rejects_batch_with_different_columns() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let text = |name: &str| Field::new(name, arrow_schema::DataType::Utf8, true);
+        let int = |name: &str| Field::new(name, arrow_schema::DataType::Int64, true);
+        // The value of a text column is its name.
+        let make_batch = |fields: Vec<Field>| {
+            let columns = fields
+                .iter()
+                .map(|field| match field.data_type() {
+                    arrow_schema::DataType::Utf8 => {
+                        Arc::new(StringArray::from(vec![field.name().as_str()])) as _
+                    }
+                    arrow_schema::DataType::Int64 => Arc::new(Int64Array::from(vec![1])) as _,
+                    _ => make_wkb_array(&[(1.0, 2.0)]),
+                })
+                .collect();
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("valid batch")
+        };
+
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "layer")?;
+        writer.write(&make_batch(vec![wkb_field_4326(), text("a"), text("b")]))?;
+
+        for (case, fields) in [
+            ("fewer columns", vec![wkb_field_4326(), text("a")]),
+            (
+                "more columns",
+                vec![wkb_field_4326(), text("a"), text("b"), text("c")],
+            ),
+            ("order", vec![wkb_field_4326(), text("b"), text("a")]),
+            ("name", vec![wkb_field_4326(), text("a"), text("c")]),
+            ("type", vec![wkb_field_4326(), text("a"), int("b")]),
+            (
+                "CRS",
+                vec![
+                    super::super::wkb_geometry_field("geom", 3857),
+                    text("a"),
+                    text("b"),
+                ],
+            ),
+        ] {
+            let err = writer.write(&make_batch(fields)).expect_err(case);
+            assert!(
+                matches!(err, GpkgError::ArrowSchemaMismatch { .. }),
+                "{case}: {err:?}"
+            );
+        }
+        assert_eq!(gpkg.get_layer("layer")?.features()?.len(), 1);
+
+        // The writer can still be used, and nullability and metadata don't matter.
+        let a = text("a").with_nullable(false);
+        let b = text("b").with_metadata(std::collections::HashMap::from([(
+            "key".to_string(),
+            "value".to_string(),
+        )]));
+        writer.write(&make_batch(vec![wkb_field_4326(), a, b]))?;
+
+        let features = gpkg.get_layer("layer")?.features()?;
+        assert_eq!(features.len(), 2);
+        for feature in features {
+            assert_eq!(feature.property("a"), Some("a".into()));
+            assert_eq!(feature.property("b"), Some("b".into()));
+        }
         Ok(())
     }
 
