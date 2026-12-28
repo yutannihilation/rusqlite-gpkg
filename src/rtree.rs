@@ -262,28 +262,46 @@ fn sort_along_hilbert_curve(cells: &mut [Cell]) {
     let grid_position =
         |rank: usize| (rank as u64 * u64::from(HILBERT_GRID_SIZE) / count as u64) as u32;
 
-    // `order` is sorted three times: by X and by Y to rank the cells, and
-    // then along the curve. `keys` is indexed by the cell.
-    let mut order: Vec<usize> = (0..count).collect();
-    let mut keys = vec![0_u32; count];
+    // The sorts keep the key next to the index of the cell. Looking the cells
+    // up in every comparison would jump around in memory, which is slow for
+    // many cells. Only ties need the cells.
+    let sorted_by = |center: fn(&Cell) -> f64, cmp: fn(&Cell, &Cell) -> Ordering| {
+        let mut order: Vec<(f64, usize)> = cells.iter().map(center).zip(0..).collect();
+        order.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| cmp(&cells[a.1], &cells[b.1]))
+        });
+        order
+    };
 
-    order.sort_unstable_by(|&a, &b| cells[a].cmp_by_x(&cells[b]));
-    for (rank, &index) in order.iter().enumerate() {
+    // The positions along the curve, indexed by the cell.
+    let mut keys = vec![0_u32; count];
+    for (rank, (_, index)) in sorted_by(Cell::center_x, Cell::cmp_by_x)
+        .into_iter()
+        .enumerate()
+    {
         keys[index] = grid_position(rank);
     }
-    order.sort_unstable_by(|&a, &b| cells[a].cmp_by_y(&cells[b]));
-    for (rank, &index) in order.iter().enumerate() {
+    for (rank, (_, index)) in sorted_by(Cell::center_y, Cell::cmp_by_y)
+        .into_iter()
+        .enumerate()
+    {
         keys[index] = hilbert_index(keys[index], grid_position(rank));
     }
-    order.sort_unstable_by_key(|&index| (keys[index], cells[index].id));
 
-    // Move each cell to its place, i.e. `order[i]` to `i`, following the
+    let mut order: Vec<(u32, usize)> = keys.into_iter().zip(0..).collect();
+    order.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| cells[a.1].id.cmp(&cells[b.1].id))
+    });
+
+    // Move each cell to its place, i.e. `order[i].1` to `i`, following the
     // cycles of the permutation so that no second copy of the cells is needed.
     for start in 0..count {
         let first = cells[start];
         let mut to = start;
         loop {
-            let from = std::mem::replace(&mut order[to], to);
+            let from = std::mem::replace(&mut order[to].1, to);
             if from == start {
                 cells[to] = first;
                 break;
@@ -479,7 +497,7 @@ fn read_entries(
 
 /// Rebuild the R-tree of a geometry column from the rows of the feature table.
 ///
-/// It needs about 40 bytes of memory per row.
+/// It needs about 45 bytes of memory per row.
 pub(crate) fn rebuild_rtree(
     conn: &Connection,
     table: &str,
