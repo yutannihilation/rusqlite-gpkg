@@ -6,6 +6,8 @@ use std::fmt;
 pub enum GpkgError {
     /// Wraps errors returned by `rusqlite`.
     Sql(rusqlite::Error),
+    /// The database has tables but is not a GeoPackage, i.e., it has no `gpkg_contents`.
+    NotAGeoPackage,
     /// Wraps errors returned by the `wkb` crate.
     Wkb(wkb::error::WkbError),
     /// Wraps errors returned by Arrow APIs.
@@ -179,6 +181,10 @@ impl fmt::Display for GpkgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sql(err) => write!(f, "{err}"),
+            Self::NotAGeoPackage => write!(
+                f,
+                "the database is not a GeoPackage: it has tables, but no gpkg_contents"
+            ),
             Self::Wkb(err) => write!(f, "{err}"),
             #[cfg(feature = "arrow")]
             Self::Arrow(err) => write!(f, "{err}"),

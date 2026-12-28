@@ -73,6 +73,11 @@
 - `ArrowGpkgWriter` and `ArrowGpkgAttributeWriter` now return `GpkgError::ValueOutOfRange` for a `UInt64` value above `i64::MAX`. Previously, it was silently stored as a negative number (#98).
 - `ArrowGpkgWriter` now writes a null geometry as NULL. Previously, it returned `GpkgError::NullGeometryValue`, so a layer read with `ArrowGpkgReader` could not always be written back (#93).
 - `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now return the new `GpkgError::ArrowSchemaMismatch` when the columns of a batch differ from those of the first batch in number, name, order, or type, or when the CRS of the geometry column differs. Arrow types that are stored in the same way, such as `Utf8` and `LargeUtf8`, can still be mixed. Previously, a batch with fewer columns caused a panic, a batch with the columns in another order was written into the wrong columns, and geometries with another CRS were stored with the `srs_id` of the first batch (#90).
+- `Gpkg::open()` now creates the GeoPackage tables when the database is empty, instead of when the path does not exist (#97).
+  - An existing empty file is now initialized. Previously, it was opened as it was, and every call failed with `no such table: gpkg_contents`.
+  - An SQLite database that has tables but is not a GeoPackage is now rejected with the new `GpkgError::NotAGeoPackage`, and a file that is not an SQLite database with `GpkgError::Sql`. Previously, `open()` succeeded, and the calls after it failed.
+  - On `wasm32-unknown-unknown`, an existing database (e.g. on OPFS) can now be opened again. Previously, this failed with `table gpkg_spatial_ref_sys already exists`, because `Path::exists()` is always false there. This also applies to `HybridVfsHandle::open_gpkg()`.
+  - Several connections can now open the same new file at once. Previously, all but one could fail.
 
 ## [v0.0.8] (2026-05-02)
 

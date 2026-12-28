@@ -13,9 +13,10 @@ use crate::ogc_sql::{
     SQL_LIST_TILE_PYRAMIDS, SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_GEOMETRY_COLUMN_META,
     SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE, SQL_SELECT_GPKG_TILE_MATRIX,
     SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_REGISTERED_TABLE, SQL_TABLE_COLUMNS,
-    ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg, is_view,
-    register_tile_extension, rtree_name, sql_create_table, sql_create_tile_pyramid_table,
-    sql_create_tile_pyramid_triggers, sql_drop_table, sql_drop_tile_pyramid_table, table_exists,
+    ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg,
+    initialize_gpkg_if_empty, is_view, register_tile_extension, rtree_name, sql_create_table,
+    sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers, sql_drop_table,
+    sql_drop_tile_pyramid_table, table_exists,
 };
 use crate::sql_functions::register_spatial_functions;
 use crate::types::{
@@ -90,6 +91,11 @@ impl Gpkg {
 
     /// Open a new or existing GeoPackage in read-write mode.
     ///
+    /// If the file does not exist, or is an empty database (e.g. a file of zero
+    /// bytes), the GeoPackage tables are created. If it is an SQLite database
+    /// with other content, this returns [`GpkgError::NotAGeoPackage`] and leaves
+    /// the file unchanged.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -98,15 +104,9 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path = path.as_ref();
-        let is_existing = path.exists();
-
         let conn = rusqlite_open_path(path, rusqlite::OpenFlags::default())?;
 
-        // In the case of new file, initialize it
-        if !is_existing {
-            initialize_gpkg(&conn)?;
-        }
+        initialize_gpkg_if_empty(&conn)?;
 
         Self::new_from_conn(Rc::new(conn), false)
     }
@@ -117,14 +117,9 @@ impl Gpkg {
     /// required (for example, a user-registered hybrid VFS).
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     pub(crate) fn open_with_vfs<P: AsRef<Path>>(path: P, vfs_name: &str) -> Result<Self> {
-        let path = path.as_ref();
-        let is_existing = path.exists();
-
         let conn = rusqlite_open_path_with_vfs(path, rusqlite::OpenFlags::default(), vfs_name)?;
 
-        if !is_existing {
-            initialize_gpkg(&conn)?;
-        }
+        initialize_gpkg_if_empty(&conn)?;
 
         Self::new_from_conn(Rc::new(conn), false)
     }
@@ -1305,6 +1300,8 @@ fn ensure_table_has_columns<T>(table_name: &str, columns: &[T]) -> Result<()> {
 mod tests {
     use super::Gpkg;
     use crate::error::GpkgError;
+    use crate::gpkg::layer::tests::create_points;
+    use crate::gpkg::transaction::tests::TempFile;
     use crate::ogc_sql::initialize_gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec, TileMatrixSet};
@@ -1586,6 +1583,71 @@ mod tests {
         gpkg.conn.execute_batch("DELETE FROM refers")?;
         gpkg.delete_attribute_table("attrs")?;
         assert!(gpkg.list_attribute_tables()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn open_initializes_new_and_empty_files() -> Result<(), GpkgError> {
+        let new = TempFile::new("open_new");
+
+        let zero_bytes = TempFile::new("open_zero_bytes");
+        fs::write(&zero_bytes.0, b"").expect("create an empty file");
+
+        // Not of zero bytes, but has no tables.
+        let no_tables = TempFile::new("open_no_tables");
+        rusqlite::Connection::open(&no_tables.0)?
+            .execute_batch("CREATE TABLE t (a); DROP TABLE t;")?;
+        assert_ne!(fs::metadata(&no_tables.0).expect("metadata").len(), 0);
+
+        for file in [new, zero_bytes, no_tables] {
+            let gpkg = Gpkg::open(&file.0)?;
+            create_points(&gpkg, "points")?;
+            let application_id: i64 =
+                gpkg.conn
+                    .pragma_query_value(None, "application_id", |row| row.get(0))?;
+            assert_eq!(application_id, 0x47504B47);
+            drop(gpkg);
+
+            // Opening it again keeps the content.
+            assert_eq!(Gpkg::open(&file.0)?.list_layers()?, vec!["points"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_accepts_gpkg_without_application_id() -> Result<(), GpkgError> {
+        let file = TempFile::new("open_no_application_id");
+        create_points(&Gpkg::open(&file.0)?, "points")?;
+        rusqlite::Connection::open(&file.0)?
+            .execute_batch("PRAGMA application_id = 0; PRAGMA user_version = 0;")?;
+
+        assert_eq!(Gpkg::open(&file.0)?.list_layers()?, vec!["points"]);
+        Ok(())
+    }
+
+    #[test]
+    fn open_rejects_other_databases() -> Result<(), GpkgError> {
+        let file = TempFile::new("open_other_database");
+        rusqlite::Connection::open(&file.0)?.execute_batch("CREATE TABLE t (a)")?;
+        let before = fs::read(&file.0).expect("read the file");
+
+        let err = Gpkg::open(&file.0).expect_err("not a GeoPackage");
+
+        assert!(matches!(err, GpkgError::NotAGeoPackage), "{err:?}");
+        assert_eq!(fs::read(&file.0).expect("read the file"), before);
+        Ok(())
+    }
+
+    #[test]
+    fn initialize_gpkg_does_nothing_if_already_initialized() -> Result<(), GpkgError> {
+        // This happens when two connections open the same new file at once.
+        let gpkg = Gpkg::open_in_memory()?;
+        create_points(&gpkg, "points")?;
+
+        initialize_gpkg(&gpkg.conn)?;
+
+        assert!(gpkg.conn.is_autocommit());
+        assert_eq!(gpkg.list_layers()?, vec!["points"]);
         Ok(())
     }
 

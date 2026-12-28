@@ -173,6 +173,11 @@ fn register_hybrid_vfs(
 
 impl HybridVfsHandle {
     /// Replace the writer used for main database file writes.
+    ///
+    /// The new writer gets only the writes from now on, not what the open or
+    /// previously opened files already contain. To write a new GeoPackage to it,
+    /// use a filename that was not used with this VFS yet; `open_gpkg()` with a
+    /// used one opens the existing database.
     pub fn replace_writer<W: Write + Seek + 'static>(&self, writer: W) {
         self.replace_boxed_writer(Box::new(writer));
     }
@@ -191,7 +196,7 @@ impl HybridVfsHandle {
         }
     }
 
-    /// Open a GeoPackage using this registered Hybrid VFS.
+    /// Open a new or existing GeoPackage using this registered Hybrid VFS.
     pub fn open_gpkg<P: AsRef<Path>>(&self, sqlite_filename: P) -> CrateResult<Gpkg> {
         Gpkg::open_with_vfs(sqlite_filename, &self.vfs_name)
     }
