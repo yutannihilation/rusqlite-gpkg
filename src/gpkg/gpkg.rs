@@ -143,6 +143,10 @@ impl Gpkg {
     /// The writer must implement `Seek` because SQLite writes pages at arbitrary
     /// offsets (page splits, journal replay, etc.) — a stream-only writer would
     /// receive pages in write-order and produce a corrupt file.
+    ///
+    /// The writer is flushed and dropped when the connection is closed, i.e. when the
+    /// `Gpkg` and all its layers and tables are dropped, or when this returns an error.
+    /// An error of this last flush is not reported.
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
     pub fn open_with_writer<P: AsRef<Path>, W: Write + Seek + 'static>(

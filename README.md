@@ -58,6 +58,9 @@ let gpkg = Gpkg::open_with_writer("demo.gpkg", opfs_writer)?;
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+The writer is flushed and dropped when `gpkg` and all its layers and tables are
+dropped.
+
 If you prefer a storage-agnostic flow, serialize a GeoPackage to bytes with
 `to_bytes()` and load it back with `from_bytes()`:
 
