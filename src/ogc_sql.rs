@@ -321,7 +321,8 @@ where
 
 /// Select the features whose bounding box intersects the box that is bound to
 /// `?1` (min x), `?2` (min y), `?3` (max x), and `?4` (max y), in the order of
-/// the primary key.
+/// the primary key. A box that is inverted or contains NaN (which is bound as
+/// NULL) selects nothing.
 ///
 /// With `use_rtree`, the candidates are looked up in the R-tree of the geometry
 /// column. Otherwise, the bounds of every geometry of the layer are read.
@@ -351,7 +352,7 @@ where
     };
 
     format!(
-        "SELECT {columns} FROM {t} WHERE {candidates}\
+        "SELECT {columns} FROM {t} WHERE ?1 <= ?3 AND ?2 <= ?4 AND {candidates}\
          ST_MaxX({c}) >= ?1 AND ST_MaxY({c}) >= ?2 AND ST_MinX({c}) <= ?3 AND ST_MinY({c}) <= ?4 \
          ORDER BY {i}",
         t = quote_identifier(layer_name),

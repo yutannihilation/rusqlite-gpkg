@@ -1,8 +1,8 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    RowRange, sql_count_rows, sql_delete_all, sql_insert_row, sql_select_features,
-    sql_select_features_in_bbox, sql_update_row,
+    RowRange, rtree_name, sql_count_rows, sql_delete_all, sql_insert_row, sql_select_features,
+    sql_select_features_in_bbox, sql_update_row, table_exists,
 };
 use crate::rtree::{drop_rtree_triggers, for_each_geometry_bounds, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
@@ -78,6 +78,12 @@ impl GpkgLayer {
     /// no spatial index, the bounds of all the geometries are read instead,
     /// which gives the same result more slowly.
     ///
+    /// The spatial index is trusted to be up to date, as it is when the layer
+    /// is written by this crate or by another tool that maintains the index. If
+    /// it was bypassed, e.g. by writing with its triggers removed, features
+    /// can be missing from the result until
+    /// [`rebuild_spatial_index()`](Self::rebuild_spatial_index) is called.
+    ///
     /// Note that it is the bounding box of a feature that is compared, not its
     /// shape: a diagonal line is returned if the box is within its bounding
     /// box, even when the line doesn't cross the box. Use this to narrow down
@@ -132,8 +138,13 @@ impl GpkgLayer {
 
     fn select_in_bbox_sql(&self) -> Result<String> {
         // During `bulk_write()`, the R-tree is out of date. It has no triggers
-        // then, so it is not used.
-        let use_rtree = has_rtree(&self.conn, &self.layer_name, &self.geometry_column)?;
+        // then, so it is not used. Triggers can also be left without their
+        // R-tree table, by a tool that dropped only the table.
+        let use_rtree = has_rtree(&self.conn, &self.layer_name, &self.geometry_column)?
+            && table_exists(
+                &self.conn,
+                &rtree_name(&self.layer_name, &self.geometry_column),
+            )?;
         Ok(sql_select_features_in_bbox(
             &self.layer_name,
             &self.geometry_column,
@@ -2053,8 +2064,13 @@ pub(super) mod tests {
     fn expected_ids_in_bbox(indices: std::ops::Range<usize>, bbox: [f64; 4]) -> Vec<i64> {
         indices
             .filter(|i| {
+                let is_inverted = bbox[0] > bbox[2] || bbox[1] > bbox[3];
                 crate::bounds::Bounds::from_geometry(&sample_geometry(*i)).is_some_and(|b| {
-                    b.maxx >= bbox[0] && b.maxy >= bbox[1] && b.minx <= bbox[2] && b.miny <= bbox[3]
+                    !is_inverted
+                        && b.maxx >= bbox[0]
+                        && b.maxy >= bbox[1]
+                        && b.minx <= bbox[2]
+                        && b.miny <= bbox[3]
                 })
             })
             // The ids are assigned from 1.
@@ -2129,6 +2145,45 @@ pub(super) mod tests {
         // The same without the spatial index.
         drop_spatial_index(&layer)?;
         check_all()
+    }
+
+    #[test]
+    fn features_in_bbox_returns_nothing_for_inverted_box() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "lines")?;
+        // The bounding box of this line contains all the boxes below.
+        layer.insert(
+            LineString::from(vec![(0.0, -30.0), (40.0, 10.0)]),
+            params![],
+        )?;
+
+        let check_all = || -> Result<()> {
+            assert_eq!(ids_in_bbox(&layer, [10.0, -20.0, 30.0, 0.0])?, [1]);
+            // Inverted in x and y, in x only, and in y only.
+            assert!(ids_in_bbox(&layer, [30.0, 0.0, 10.0, -20.0])?.is_empty());
+            assert!(ids_in_bbox(&layer, [30.0, -20.0, 10.0, 0.0])?.is_empty());
+            assert!(ids_in_bbox(&layer, [10.0, 0.0, 30.0, -20.0])?.is_empty());
+            Ok(())
+        };
+        check_all()?;
+        drop_spatial_index(&layer)?;
+        check_all()
+    }
+
+    #[test]
+    fn features_in_bbox_scans_if_only_the_triggers_of_the_index_are_left() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        insert_samples(&layer, 0..100)?;
+        layer.conn.execute_batch("DROP TABLE rtree_points_geom")?;
+
+        let bbox = SAMPLE_BBOXES[0];
+        assert_eq!(
+            ids_in_bbox(&layer, bbox)?,
+            expected_ids_in_bbox(0..100, bbox)
+        );
+
+        Ok(())
     }
 
     #[test]
