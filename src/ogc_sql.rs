@@ -283,6 +283,24 @@ impl RowRange {
     }
 }
 
+/// The columns that a `SELECT` of features returns: the geometry, the primary
+/// key, and the others, quoted. The readers of the rows rely on this order.
+fn feature_columns<'a, I>(
+    geometry_column: &'a str,
+    primary_key_column: &'a str,
+    others: I,
+) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    [geometry_column, primary_key_column]
+        .into_iter()
+        .chain(others)
+        .map(quote_identifier)
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+
 pub(crate) fn sql_select_features<'a, I>(
     layer_name: &'a str,
     geometry_column: &'a str,
@@ -293,17 +311,59 @@ pub(crate) fn sql_select_features<'a, I>(
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let columns = [geometry_column, primary_key_column]
-        .into_iter()
-        .chain(other_columns)
-        .map(quote_identifier)
-        .collect::<Vec<String>>()
-        .join(", ");
+    let columns = feature_columns(geometry_column, primary_key_column, other_columns);
 
     let layer_name = quote_identifier(layer_name);
     let range_clause = range.to_sql(&quote_identifier(primary_key_column));
 
     format!("SELECT {columns} FROM {layer_name} {range_clause}")
+}
+
+/// Select the features whose bounding box intersects the box that is bound to
+/// `?1` (min x), `?2` (min y), `?3` (max x), and `?4` (max y), in the order of
+/// the primary key. A box that is inverted or contains NaN (which is bound as
+/// NULL) selects nothing.
+///
+/// With `use_rtree`, the candidates are looked up in the R-tree of the geometry
+/// column. Otherwise, the bounds of every geometry of the layer are read.
+pub(crate) fn sql_select_features_in_bbox<'a, I>(
+    layer_name: &'a str,
+    geometry_column: &'a str,
+    primary_key_column: &'a str,
+    other_columns: I,
+    use_rtree: bool,
+) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let columns = feature_columns(geometry_column, primary_key_column, other_columns);
+
+    // An R-tree holds the bounds as `f32`, rounded outwards, so it can return a
+    // feature that is slightly outside of the box. Checking the bounds of the
+    // geometry itself as well makes the result the same with and without it.
+    let candidates = if use_rtree {
+        format!(
+            "{i} IN (SELECT id FROM {rtree} WHERE maxx >= ?1 AND maxy >= ?2 AND minx <= ?3 AND miny <= ?4) AND ",
+            rtree = rtree_identifier(layer_name, geometry_column, ""),
+            i = quote_identifier(primary_key_column),
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "SELECT {columns} FROM {t} WHERE ?1 <= ?3 AND ?2 <= ?4 AND {candidates}\
+         ST_MaxX({c}) >= ?1 AND ST_MaxY({c}) >= ?2 AND ST_MinX({c}) <= ?3 AND ST_MinY({c}) <= ?4 \
+         ORDER BY {i}",
+        t = quote_identifier(layer_name),
+        c = quote_identifier(geometry_column),
+        i = quote_identifier(primary_key_column),
+    )
+}
+
+/// Count the rows of a table.
+pub(crate) fn sql_count_rows(table_name: &str) -> String {
+    format!("SELECT COUNT(*) FROM {}", quote_identifier(table_name))
 }
 
 pub(crate) fn sql_select_attribute_rows<'a, I>(
