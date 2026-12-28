@@ -53,7 +53,7 @@ closing it.
   WKB. The WKB is not decoded.
 - **Write, feature by feature**: create a file and a layer, then write every
   feature. The features are built in each API's own types (`geo_types`
-  geometries, `OGRGeometry`, WKB for `insert_wkb()`) before the clock starts.
+  geometries, `OGRGeometry`) before the clock starts.
 - **Write, from Arrow record batches**: the same, from record batches of 65,536
   rows built before the clock starts.
 
@@ -123,7 +123,6 @@ GDAL 3.13.4, Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39; Intel(R) Xeon(R) Proc
 |:--|:--|--:|--:|--:|--:|
 | rusqlite-gpkg | `GpkgLayer::insert()` | 3.086 (5,000 rows, 1 run) | 1,620 | 0.004x | 7 MB |
 | rusqlite-gpkg | `GpkgLayer::insert()` in `bulk_write()` | 1.856 | 538,789 | 1.48x | 222 MB |
-| rusqlite-gpkg | `GpkgLayer::insert_wkb()` in `bulk_write()` | 1.943 | 514,565 | 1.41x | 237 MB |
 | GDAL | `OGR_L_CreateFeature()` | 2.741 | 364,817 | 1.00x | 208 MB |
 | GDAL | `OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO` | 0.890 | 1,124,062 | 3.08x | 173 MB |
 | geopackage | `Layer::write_all()` | 1.229 | 813,519 | 2.23x | 273 MB |
@@ -168,7 +167,6 @@ GDAL 3.13.4, Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39; Intel(R) Xeon(R) Proc
 |:--|:--|--:|--:|--:|--:|
 | rusqlite-gpkg | `GpkgLayer::insert()` | 3.223 (5,000 rows, 1 run) | 1,551 | 0.004x | 10 MB |
 | rusqlite-gpkg | `GpkgLayer::insert()` in `bulk_write()` | 1.156 | 432,605 | 1.21x | 252 MB |
-| rusqlite-gpkg | `GpkgLayer::insert_wkb()` in `bulk_write()` | 1.185 | 422,014 | 1.18x | 352 MB |
 | GDAL | `OGR_L_CreateFeature()` | 1.401 | 356,998 | 1.00x | 301 MB |
 | GDAL | `OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO` | 0.692 | 722,083 | 2.02x | 283 MB |
 | geopackage | `Layer::write_all()` | 0.890 | 561,598 | 1.57x | 277 MB |
@@ -197,9 +195,6 @@ Writing, `rusqlite-gpkg` is fast when `GpkgLayer::bulk_write()` is used:
    each batch in one transaction, but the triggers make it 7 to 8 times slower
    than in `bulk_write()`, and 6 times slower than GDAL. The two plain
    `rusqlite` rows show the same cost: 12 to 22 times slower with the triggers.
-4. **`insert_wkb()` is no faster than `insert()`** with geometries this simple.
-   What it saves is decoding WKB that the caller already has, which is not part
-   of the measured time.
 
 Reading is where it still loses time, most important first:
 
