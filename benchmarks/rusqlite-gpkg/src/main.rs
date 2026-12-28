@@ -117,9 +117,10 @@ fn gpkg_header_len(blob: &[u8]) -> usize {
 /// The floor: step through the rows with plain `rusqlite` and borrow every
 /// value from SQLite, with no allocation per row.
 fn read_raw_rusqlite(path: &str) -> Checksum {
-    let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .expect("open");
+    // The same flags as `Gpkg::open_read_only()`.
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(path, flags).expect("open");
     let sql = format!(
         r#"SELECT "{GEOMETRY_COLUMN}", "{}", "{}", "{}" FROM "{LAYER_NAME}""#,
         COLUMNS[0], COLUMNS[1], COLUMNS[2]
