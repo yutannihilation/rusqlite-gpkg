@@ -18,7 +18,7 @@ pub enum GpkgError {
     #[cfg(feature = "image")]
     #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
     Image(image::ImageError),
-    /// A geometry type in metadata could not be mapped to a supported WKB geometry type.
+    /// A geometry type in metadata or WKB is not supported.
     UnsupportedGeometryType(String),
     /// A column type declared in SQLite metadata is not supported by this crate.
     UnsupportedColumnType {
