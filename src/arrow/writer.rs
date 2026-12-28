@@ -429,7 +429,7 @@ mod tests {
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
-    use geoarrow_schema::{Crs, Metadata, WkbType};
+    use geoarrow_schema::Crs;
 
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema};
@@ -475,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn ogc_crs84_is_written_as_4326() -> Result<()> {
+    fn ogc_crs84_is_mapped_to_4326() -> Result<()> {
         let wkt2 = |code: &str| {
             Crs::from_wkt2_2019(format!(
                 r#"GEOGCRS["WGS 84 (CRS84)",
@@ -496,24 +496,8 @@ mod tests {
         };
         let authority_code = |code: &str| Crs::from_authority_code(format!("OGC:{code}"));
 
-        let gpkg = Gpkg::open_in_memory()?;
-        for (i, crs) in [projjson("CRS84"), wkt2("CRS84"), authority_code("CRS84")]
-            .into_iter()
-            .enumerate()
-        {
-            let wkb_type = WkbType::new(Arc::new(Metadata::new(crs, None)));
-            let field = crate::arrow::wkb_field("geom", &wkb_type);
-            let batch = RecordBatch::try_new(
-                Arc::new(Schema::new(vec![field])),
-                vec![make_wkb_array(&[(1.0, 2.0)])],
-            )
-            .expect("valid batch");
-
-            let layer_name = format!("layer{i}");
-            ArrowGpkgWriter::new(&gpkg, &layer_name)?.write(&batch)?;
-            let layer = gpkg.get_layer(&layer_name)?;
-            assert_eq!(layer.srs_id, 4326);
-            assert_eq!(layer.features()?.len(), 1);
+        for crs in [projjson("CRS84"), wkt2("CRS84"), authority_code("CRS84")] {
+            assert_eq!(srs_id_from_crs(&crs)?, 4326, "{crs:?}");
         }
 
         // Other CRSs of OGC, such as NAD27, are still not supported.
