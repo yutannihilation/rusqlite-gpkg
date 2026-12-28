@@ -321,7 +321,10 @@ impl Gpkg {
         })
     }
 
-    // Create a new layer.
+    /// Create a new layer.
+    ///
+    /// The creation runs in a single transaction; if it fails, the GeoPackage
+    /// is left unchanged.
     ///
     /// Example:
     /// ```no_run
@@ -386,13 +389,17 @@ impl Gpkg {
         );
 
         let create_sql = sql_create_table(layer_name, columns);
-        self.conn.execute_batch(&create_sql)?;
 
-        self.conn.execute(
+        // Rolled back on drop unless committed, so a failure in any step
+        // leaves the GeoPackage unchanged.
+        let tx = Transaction::begin(&self.conn)?;
+
+        tx.execute_batch(&create_sql)?;
+        tx.execute(
             SQL_INSERT_GPKG_CONTENTS,
             rusqlite::params![layer_name, layer_name, srs_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             SQL_INSERT_GPKG_GEOMETRY_COLUMNS,
             rusqlite::params![
                 layer_name,
@@ -404,7 +411,9 @@ impl Gpkg {
             ],
         )?;
 
-        execute_rtree_sqls(&self.conn, layer_name, geometry_column, "fid")?;
+        execute_rtree_sqls(&tx, layer_name, geometry_column, "fid")?;
+
+        tx.commit()?;
 
         let insert_sql =
             GpkgLayer::build_insert_sql(layer_name, geometry_column, other_column_specs);
@@ -716,6 +725,9 @@ impl Gpkg {
 
     /// Create a new attribute table (non-spatial, no geometry column).
     ///
+    /// The creation runs in a single transaction; if it fails, the GeoPackage
+    /// is left unchanged.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::{ColumnSpec, ColumnType, Gpkg, params};
@@ -758,12 +770,18 @@ impl Gpkg {
             .iter()
             .map(|spec| (spec.name.as_str(), column_type_to_str(spec.column_type)));
         let create_sql = sql_create_table(table_name, columns);
-        self.conn.execute_batch(&create_sql)?;
 
-        self.conn.execute(
+        // Rolled back on drop unless committed, so a failure in any step
+        // leaves the GeoPackage unchanged.
+        let tx = Transaction::begin(&self.conn)?;
+
+        tx.execute_batch(&create_sql)?;
+        tx.execute(
             SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
             rusqlite::params![table_name, table_name],
         )?;
+
+        tx.commit()?;
 
         let insert_sql = GpkgAttributeTable::build_insert_sql(table_name, column_specs);
         let update_sql = GpkgAttributeTable::build_update_sql(table_name, "fid", column_specs);
@@ -784,6 +802,9 @@ impl Gpkg {
     }
 
     /// Delete an attribute table.
+    ///
+    /// The deletion runs in a single transaction; if it fails, the GeoPackage
+    /// is left unchanged.
     ///
     /// Example:
     /// ```no_run
@@ -811,8 +832,14 @@ impl Gpkg {
             });
         }
 
-        self.conn.execute_batch(&sql_drop_table(table_name))?;
-        self.conn.execute(SQL_DELETE_GPKG_CONTENTS, [table_name])?;
+        // Rolled back on drop unless committed, so a failure in any step
+        // leaves the GeoPackage unchanged.
+        let tx = Transaction::begin(&self.conn)?;
+
+        tx.execute_batch(&sql_drop_table(table_name))?;
+        tx.execute(SQL_DELETE_GPKG_CONTENTS, [table_name])?;
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -1264,6 +1291,7 @@ fn ensure_table_has_columns<T>(table_name: &str, columns: &[T]) -> Result<()> {
 mod tests {
     use super::Gpkg;
     use crate::error::GpkgError;
+    use crate::ogc_sql::initialize_gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec, TileMatrixSet};
     use geo_types::Point;
@@ -1449,6 +1477,118 @@ mod tests {
 
         a_b.insert(Point::new(1.0, 2.0), params![])?;
         assert_eq!(gpkg.list_layers()?, vec!["a_b".to_string()]);
+        Ok(())
+    }
+
+    /// The names of everything in the schema, to check that nothing is left.
+    fn schema_names(conn: &rusqlite::Connection) -> Result<Vec<String>, GpkgError> {
+        let names = conn
+            .prepare("SELECT name FROM sqlite_master ORDER BY name")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(names)
+    }
+
+    #[test]
+    fn create_layer_is_rolled_back_on_error() -> Result<(), GpkgError> {
+        let create = |gpkg: &Gpkg, layer_name: &str, geometry_column: &str| {
+            gpkg.create_layer(
+                layer_name,
+                geometry_column,
+                GeometryType::Point,
+                DimensionSpec::xy(),
+                4326,
+                &[],
+            )
+        };
+
+        // Both layers map to the R-tree name "rtree_a_b_c", so the last step
+        // of creating the second one fails.
+        let gpkg = Gpkg::open_in_memory()?;
+        let a = create(&gpkg, "a", "b_c")?;
+        let before = schema_names(&gpkg.conn)?;
+
+        for _ in 0..2 {
+            // The retry must fail for the same reason, not because the layer
+            // already exists.
+            let err = create(&gpkg, "a_b", "c").expect_err("R-tree name conflicts");
+            assert!(matches!(err, GpkgError::Sql(_)), "{err:?}");
+            assert!(gpkg.conn.is_autocommit());
+            assert_eq!(schema_names(&gpkg.conn)?, before);
+            assert_eq!(gpkg.list_layers()?, vec!["a".to_string()]);
+        }
+
+        // The name is still usable, and the existing layer still works.
+        create(&gpkg, "a_b", "geom")?.insert(Point::new(1.0, 2.0), params![])?;
+        a.insert(Point::new(1.0, 2.0), params![])?;
+        Ok(())
+    }
+
+    #[test]
+    fn create_attribute_table_is_rolled_back_on_error() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_attribute_table("other", &[])?;
+        // `identifier` is unique, so registering "attrs" fails.
+        gpkg.conn.execute_batch(
+            "UPDATE gpkg_contents SET identifier = 'attrs' WHERE table_name = 'other'",
+        )?;
+        let before = schema_names(&gpkg.conn)?;
+
+        let err = gpkg
+            .create_attribute_table("attrs", &[])
+            .expect_err("identifier conflicts");
+
+        assert!(matches!(err, GpkgError::Sql(_)), "{err:?}");
+        assert!(gpkg.conn.is_autocommit());
+        assert_eq!(schema_names(&gpkg.conn)?, before);
+        assert_eq!(gpkg.list_attribute_tables()?, vec!["other".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_attribute_table_is_rolled_back_on_error() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = [ColumnSpec {
+            name: "value".to_string(),
+            column_type: ColumnType::Integer,
+        }];
+        let table = gpkg.create_attribute_table("attrs", &columns)?;
+        table.insert(params![1_i64])?;
+        // Foreign keys are enforced, so the row in gpkg_contents can't be
+        // deleted while another table refers to it.
+        gpkg.conn.execute_batch(
+            "CREATE TABLE refers (table_name TEXT REFERENCES gpkg_contents(table_name));
+             INSERT INTO refers VALUES ('attrs');",
+        )?;
+
+        let err = gpkg
+            .delete_attribute_table("attrs")
+            .expect_err("the table is referred to");
+
+        assert!(matches!(err, GpkgError::Sql(_)), "{err:?}");
+        assert!(gpkg.conn.is_autocommit());
+        assert_eq!(gpkg.get_attribute_table("attrs")?.rows()?.len(), 1);
+
+        gpkg.conn.execute_batch("DELETE FROM refers")?;
+        gpkg.delete_attribute_table("attrs")?;
+        assert!(gpkg.list_attribute_tables()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn initialize_gpkg_is_rolled_back_on_error() -> Result<(), GpkgError> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        // This is the last table that initialize_gpkg() creates.
+        conn.execute_batch("CREATE TABLE gpkg_extensions (a)")?;
+
+        initialize_gpkg(&conn).expect_err("the table already exists");
+
+        assert!(conn.is_autocommit());
+        assert_eq!(schema_names(&conn)?, vec!["gpkg_extensions".to_string()]);
+        for pragma in ["application_id", "user_version"] {
+            let value: i64 = conn.pragma_query_value(None, pragma, |row| row.get(0))?;
+            assert_eq!(value, 0, "{pragma}");
+        }
         Ok(())
     }
 
