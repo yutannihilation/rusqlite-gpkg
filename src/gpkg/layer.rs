@@ -396,6 +396,10 @@ impl GpkgLayer {
     /// the name on every call. A loop over many features can look the position
     /// up once, and use it as an index for each feature.
     ///
+    /// This is not for features read with
+    /// [`select_columns()`](Self::select_columns), whose properties are only
+    /// the selected ones. Use [`GpkgLayerReader::property_index()`] for them.
+    ///
     /// This returns `None` if the layer has no property column of that name.
     /// The geometry column and the primary key column are not properties.
     ///

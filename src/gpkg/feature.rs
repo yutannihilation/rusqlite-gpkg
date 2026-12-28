@@ -85,7 +85,11 @@ impl GpkgFeature {
     /// The name is hashed on every call. To avoid that in a loop over many
     /// features, get the position of the property once with
     /// [`GpkgLayer::property_index()`](crate::GpkgLayer::property_index), and
-    /// use it as an index into [`properties()`](Self::properties).
+    /// use it as an index into [`properties()`](Self::properties). If the
+    /// feature was read with
+    /// [`GpkgLayer::select_columns()`](crate::GpkgLayer::select_columns), use
+    /// [`GpkgLayerReader::property_index()`](crate::GpkgLayerReader::property_index)
+    /// instead.
     ///
     /// Example:
     /// ```no_run

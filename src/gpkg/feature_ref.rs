@@ -123,6 +123,12 @@ impl<'a> GpkgFeatureRef<'a> {
     /// Looking it up once before the loop avoids hashing the name for every
     /// feature.
     ///
+    /// If the feature was read with
+    /// [`GpkgLayer::select_columns()`](crate::GpkgLayer::select_columns), the
+    /// position is among the selected columns. Get it from
+    /// [`GpkgLayerReader::property_index()`](crate::GpkgLayerReader::property_index)
+    /// instead: the one of the layer can be that of another column.
+    ///
     /// This returns [`GpkgError::MissingProperty`] if `index` is out of range.
     ///
     /// Example:
@@ -159,7 +165,9 @@ impl<'a> GpkgFeatureRef<'a> {
     }
 
     /// Iterate over the property values, in the order of
-    /// [`GpkgLayer::property_columns`](crate::GpkgLayer::property_columns).
+    /// [`GpkgLayer::property_columns`](crate::GpkgLayer::property_columns), or
+    /// of [`GpkgLayerReader::property_columns`](crate::GpkgLayerReader::property_columns)
+    /// if only some of the columns were selected.
     pub fn properties(&self) -> impl Iterator<Item = Result<ValueRef<'a>>> + use<'a> {
         let row = self.row;
         (0..self.property_columns.len()).map(move |index| read_property(row, index))
