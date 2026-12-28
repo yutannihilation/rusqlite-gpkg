@@ -20,7 +20,8 @@ pub enum GpkgError {
     Image(image::ImageError),
     /// A geometry type in metadata or WKB is not supported.
     UnsupportedGeometryType(String),
-    /// A column type declared in SQLite metadata is not supported by this crate.
+    /// A table cannot be created with a column of this type, because GeoPackage has no such
+    /// type ([`ColumnType::Other`](crate::ColumnType::Other)).
     UnsupportedColumnType {
         column: String,
         declared_type: String,
@@ -90,6 +91,20 @@ pub enum GpkgError {
     /// Layer schema has no primary key column.
     MissingPrimaryKeyColumn {
         layer_name: String,
+    },
+    /// A row has no usable ID, because its primary key is not an integer (e.g., text or NULL).
+    /// Of the readers of this crate, only the Arrow ones, which don't return the ID, support
+    /// such keys.
+    NonIntegerPrimaryKey {
+        column: String,
+        actual: rusqlite::types::Type,
+    },
+    /// Rows cannot be inserted into the table, because SQLite would not assign a value to its
+    /// primary key. It does so only for a column declared as `INTEGER PRIMARY KEY`; one of
+    /// another type (e.g., `BIGINT`) would be NULL.
+    PrimaryKeyNotAssigned {
+        table_name: String,
+        column: String,
     },
     /// Layer schema has no geometry column.
     MissingGeometryColumn {
@@ -252,6 +267,14 @@ impl fmt::Display for GpkgError {
             Self::MissingPrimaryKeyColumn { layer_name } => {
                 write!(f, "no primary key column found for layer: {layer_name}")
             }
+            Self::NonIntegerPrimaryKey { column, actual } => write!(
+                f,
+                "primary key '{column}' must be an integer to be used as the ID of a row, but it is {actual}"
+            ),
+            Self::PrimaryKeyNotAssigned { table_name, column } => write!(
+                f,
+                "cannot insert into table '{table_name}', because its primary key '{column}' is not declared as INTEGER PRIMARY KEY, so SQLite does not assign a value to it"
+            ),
             Self::MissingGeometryColumn { layer_name } => {
                 write!(f, "no geometry column found for layer: {layer_name}")
             }

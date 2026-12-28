@@ -191,6 +191,28 @@ fn non_null_primary_key(
     }
 }
 
+/// Convert a value of a `ColumnType::Other` column, which can be of any type, to
+/// a string. NULL is `None`, and a BLOB is in hexadecimal, as `hex()` of SQLite
+/// returns it.
+fn value_to_string(value: rusqlite::types::Value) -> Option<String> {
+    match value {
+        rusqlite::types::Value::Null => None,
+        rusqlite::types::Value::Integer(i) => Some(i.to_string()),
+        // `{:?}` keeps `.0`, and uses an exponent for very large and small numbers.
+        rusqlite::types::Value::Real(f) => Some(format!("{f:?}")),
+        rusqlite::types::Value::Text(t) => Some(t),
+        rusqlite::types::Value::Blob(b) => {
+            const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+            let mut hex = String::with_capacity(2 * b.len());
+            for byte in b {
+                hex.push(DIGITS[usize::from(byte >> 4)] as char);
+                hex.push(DIGITS[usize::from(byte & 0xF)] as char);
+            }
+            Some(hex)
+        }
+    }
+}
+
 /// Extract a rusqlite-compatible value from an Arrow array at the given row index.
 fn extract_value(
     array: &dyn arrow_array::Array,

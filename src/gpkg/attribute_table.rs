@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::attribute_row::GpkgAttributeRow;
+use super::layer::read_id;
 
 #[derive(Debug)]
 /// A GeoPackage attribute table (non-spatial, no geometry column).
@@ -18,6 +19,8 @@ pub struct GpkgAttributeTable {
     pub primary_key_column: String,
     pub property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
+    /// Whether an inserted row gets a primary key by itself.
+    pub(super) is_primary_key_assigned: bool,
     pub(super) insert_sql: String,
     pub(super) update_sql: String,
 }
@@ -35,10 +38,10 @@ impl GpkgAttributeTable {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_and_then([], |row| {
                 row_to_attribute_row(row, &self.property_columns, &self.property_index_by_name)
             })?
-            .collect::<rusqlite::Result<Vec<GpkgAttributeRow>>>()?;
+            .collect::<Result<Vec<GpkgAttributeRow>>>()?;
 
         Ok(rows)
     }
@@ -51,6 +54,10 @@ impl GpkgAttributeTable {
     }
 
     /// Insert a row with ordered property values (no geometry).
+    ///
+    /// The ID of the row is assigned by SQLite. If the primary key is not
+    /// declared as `INTEGER PRIMARY KEY`, SQLite doesn't do so, and this returns
+    /// [`GpkgError::PrimaryKeyNotAssigned`].
     pub fn insert<'p, P>(&self, properties: P) -> Result<()>
     where
         P: IntoIterator<Item = &'p Value>,
@@ -63,6 +70,12 @@ impl GpkgAttributeTable {
         }
 
         self.ensure_writable()?;
+        if !self.is_primary_key_assigned {
+            return Err(GpkgError::PrimaryKeyNotAssigned {
+                table_name: self.table_name.clone(),
+                column: self.primary_key_column.clone(),
+            });
+        }
 
         let params = params_from_properties(properties, None);
         let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
@@ -133,8 +146,8 @@ fn row_to_attribute_row(
     row: &rusqlite::Row<'_>,
     property_columns: &[ColumnSpec],
     property_index_by_name: &Rc<HashMap<String, usize>>,
-) -> std::result::Result<GpkgAttributeRow, rusqlite::Error> {
-    let id = row.get(PRIMARY_INDEX)?;
+) -> Result<GpkgAttributeRow> {
+    let id = read_id(row, PRIMARY_INDEX)?;
     let mut properties = Vec::with_capacity(property_columns.len());
     for i in 0..property_columns.len() {
         properties.push(row.get(i + 1)?);
