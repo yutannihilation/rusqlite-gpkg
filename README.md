@@ -170,21 +170,6 @@ let wkb = Wkb::try_new(&wkb_bytes)?;
 layer.insert_wkb(&wkb, params!["alpha", 7_i64])?;
 ```
 
-By default, every insert or update is committed on its own, which is slow on a
-file. To write many rows, use `Gpkg::transaction()`. The changes are committed
-if the closure returns `Ok`, and rolled back otherwise:
-
-```rs
-use rusqlite_gpkg::GpkgError;
-
-gpkg.transaction(|| {
-    for i in 0..10_000_i64 {
-        layer.insert(Point::new(i as f64, 0.0), params!["alpha", i])?;
-    }
-    Ok::<_, GpkgError>(())
-})?;
-```
-
 You might notice the `params!` macro in the example above. It is useful when
 you want to pass a fixed list of values.
 
@@ -212,6 +197,28 @@ let raw = vec!["alpha", "beta"];
 let values: Vec<Value> = raw.iter().map(|v| convert_to_value(v)).collect();
 layer.insert(Point::new(1.0, 2.0), values.iter())?;
 ```
+
+To write many features to one layer, wrap the writes in
+`GpkgLayer::bulk_write`. Normally, every `insert` is committed on its own and
+updates the R-tree spatial index of the layer. Within `bulk_write`, all the
+writes are one transaction, and the index is rebuilt once at the end, which is
+several times faster and makes a more compact index. If the closure returns an
+error, everything it wrote is rolled back.
+
+```rs
+layer.bulk_write(|| {
+    for (i, point) in points.iter().enumerate() {
+        layer.insert(*point, params![format!("point {i}"), i as i64])?;
+    }
+    Ok(())
+})?;
+```
+
+The rebuild reads every geometry of the layer and holds about 40 bytes of
+memory per feature, so `bulk_write` is for many writes, not for a few changes
+to a large layer. `GpkgLayer::rebuild_spatial_index` does the rebuild alone.
+[`docs/rtree.md`](./docs/rtree.md) explains, with figures, how the spatial
+index works and how `bulk_write` builds it.
 
 ### GpkgFeature
 

@@ -7,6 +7,7 @@
 - `src/conversions.rs` handles conversions between rusqlite values, GeoPackage values, and WKB.
 - `src/ogc_sql.rs` holds GeoPackage SQL schema constants and query builders.
 - `src/sql_functions.rs` registers SQLite spatial helper functions.
+- `src/rtree.rs` builds the R-tree spatial index in bulk, writing SQLite's R-tree shadow tables directly.
 - `src/gpkg/` implements the core GeoPackage API:
   - `src/gpkg/gpkg.rs` manages connections and high-level Gpkg operations.
   - `src/gpkg/layer.rs` models layers and layer-level CRUD.
@@ -14,11 +15,12 @@
   - `src/gpkg/batch_iterator.rs` provides batched feature iteration.
   - `src/gpkg/tile_pyramid.rs` models tile pyramids (raster tiles) and tile-level access.
   - `src/gpkg/tile.rs` models individual tiles with encoded bytes and metadata.
-  - `src/gpkg/transaction.rs` provides the nestable transaction used internally and by `Gpkg::transaction()`.
+  - `src/gpkg/transaction.rs` provides the nestable transaction used internally.
 - `src/arrow/` provides the optional Arrow reader integration (`ArrowGpkgReader`) behind the `arrow` feature.
 - `src/bin/read_gpkg.rs` reads and prints a sample GeoPackage.
 - `src/bin/write_gpkg.rs` writes a sample GeoPackage.
 - `src/test/test_generated.gpkg` is the sample GeoPackage used by CLI/test workflows.
+- `docs/rtree.md` explains the R-tree spatial index and the bulk build of `src/rtree.rs`; its figures are in `docs/img/`.
 
 ## Build, Test, and Development Commands
 - `cargo build`: compile the library and binaries.

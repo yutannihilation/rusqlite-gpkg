@@ -35,9 +35,6 @@
 //! already have WKB, `GpkgLayer::insert_wkb` and `GpkgLayer::update_wkb` store it
 //! without encoding the geometry again.
 //!
-//! To write many rows to a file, use [`Gpkg::transaction`]; otherwise, every
-//! insert or update is committed on its own, which is slow.
-//!
 //! ## Browser usage
 //!
 //! On `wasm32-unknown-unknown`, you can open with a custom writer (for example an OPFS-backed
@@ -89,6 +86,24 @@
 //! use rusqlite_gpkg::{Gpkg, params};
 //! let layer = Gpkg::open("data.gpkg")?.get_layer("points")?;
 //! layer.insert(Point::new(1.0, 2.0), params!["alpha", 7_i64])?;
+//! # Ok::<(), rusqlite_gpkg::GpkgError>(())
+//! ```
+//!
+//! To write many features to one layer, wrap the writes in
+//! `GpkgLayer::bulk_write`. The writes become one transaction, and the R-tree
+//! spatial index is rebuilt once at the end instead of being updated on every
+//! write.
+//!
+//! ```no_run
+//! use geo_types::Point;
+//! use rusqlite_gpkg::{Gpkg, params};
+//! let layer = Gpkg::open("data.gpkg")?.get_layer("points")?;
+//! layer.bulk_write(|| {
+//!     for i in 0..100_000_i64 {
+//!         layer.insert(Point::new(i as f64, 0.0), params!["alpha", i])?;
+//!     }
+//!     Ok(())
+//! })?;
 //! # Ok::<(), rusqlite_gpkg::GpkgError>(())
 //! ```
 //!
@@ -217,6 +232,7 @@ mod arrow;
 
 mod conversions;
 mod ogc_sql;
+mod rtree;
 mod types;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
