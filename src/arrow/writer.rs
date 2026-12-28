@@ -1,9 +1,14 @@
 use arrow_array::RecordBatch;
 use arrow_schema::extension::ExtensionType;
-use arrow_schema::{DataType, Field, SchemaRef};
-use geo_traits::{GeometryCollectionTrait, GeometryTrait, GeometryType};
-use geoarrow_schema::{CrsType, Metadata, WkbType};
-use wkb::reader::{Dimension, Wkb};
+use arrow_schema::{Field, SchemaRef};
+use geo_traits::{Dimensions, GeometryCollectionTrait, GeometryTrait, GeometryType};
+use geoarrow_array::array::from_arrow_array;
+use geoarrow_array::{GeoArrowArray, GeoArrowArrayAccessor, downcast_geoarrow_array};
+use geoarrow_schema::{
+    CrsType, GeoArrowType, GeometryCollectionType, LineStringType, MultiLineStringType,
+    MultiPointType, MultiPolygonType, PointType, PolygonType, WkbType,
+};
+use wkb::reader::Wkb;
 
 use super::{arrow_type_to_column_type, check_same_columns, extract_value};
 use crate::Gpkg;
@@ -18,10 +23,10 @@ use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec};
 /// `ArrowGpkgWriter` creates a new GeoPackage layer from the Arrow schema of
 /// the first batch and then inserts rows from each batch written via [`write`][Self::write].
 ///
-/// The geometry column is the first one with the extension type `geoarrow.wkb`, stored
-/// as `Binary`, `LargeBinary`, or `BinaryView`. The other GeoArrow encodings, such as `geoarrow.point`,
-/// are not supported. Columns with other extension types, such as `arrow.json`, are
-/// property columns.
+/// The geometry column is the first one with the extension type `geoarrow.wkb`, or, if
+/// there is none, the first one with a native GeoArrow type, such as `geoarrow.point` or
+/// `geoarrow.geometry`. `geoarrow.wkt` and `geoarrow.box` are not supported. Columns with
+/// other extension types, such as `arrow.json`, are property columns.
 ///
 /// The EPSG code (srs_id) is derived from the CRS embedded in the extension metadata:
 ///
@@ -52,7 +57,8 @@ use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec};
 /// All batches must have the same columns as the first one: the same names and
 /// GeoPackage column types in the same order, and the same CRS. Otherwise,
 /// [`write`][Self::write] returns [`GpkgError::ArrowSchemaMismatch`]. Arrow types
-/// that are stored in the same way, such as `Utf8` and `LargeUtf8`, can be mixed.
+/// that are stored in the same way, such as `Utf8` and `LargeUtf8`, can be mixed, and
+/// so can the encodings of the geometry column.
 ///
 /// ## Example
 ///
@@ -99,7 +105,7 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// Write a `RecordBatch` into the GeoPackage layer.
     ///
     /// On the first call, the layer is created from the batch's schema. The
-    /// first WKB column (`geoarrow.wkb`) is the geometry column; all other
+    /// geometry column is identified by its GeoArrow extension type; all other
     /// columns become property columns.
     ///
     /// Each batch is written in a single transaction. If it fails, nothing of
@@ -193,27 +199,32 @@ impl<'a> ArrowGpkgWriter<'a> {
         let mut has_z = false;
         let mut has_m = false;
 
+        let geom_array = batch.column(state.geom_index);
+        // Use the field of this batch, because its encoding can differ from the first one.
+        let schema = batch.schema_ref();
+        let geom_field = schema.field(state.geom_index);
+        let native_array = if is_wkb_field(geom_field) {
+            None
+        } else {
+            Some(from_arrow_array(geom_array, geom_field).map_err(geoarrow_error)?)
+        };
+
         for row_idx in 0..batch.num_rows() {
             params.clear();
 
             // Geometry column first (matching the layer's insert SQL column order)
-            let geom_array = batch.column(state.geom_index);
-            if geom_array.is_null(row_idx) {
-                params.push(rusqlite::types::Value::Null);
-            } else {
-                let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
-                let wkb = Wkb::try_new(wkb_bytes)?;
-                let dimension = wkb.dimension();
-                has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
-                has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
-                let geom_blob = if contains_ewkb(&wkb)? {
-                    // GeoPackage allows only ISO WKB, so encode the geometry again.
-                    geometry_to_gpkg_geometry(&wkb, state.srs_id)?
-                } else {
-                    wkb_to_gpkg_geometry(wkb, state.srs_id)?
-                };
-                params.push(rusqlite::types::Value::Blob(geom_blob));
-            }
+            let geometry = match &native_array {
+                Some(array) => encode_native_geometry(array.as_ref(), row_idx, state.srs_id)?,
+                None => encode_wkb_geometry(geom_array, row_idx, state.srs_id)?,
+            };
+            params.push(match geometry {
+                Some((geom_blob, dimensions)) => {
+                    has_z |= matches!(dimensions, Dimensions::Xyz | Dimensions::Xyzm);
+                    has_m |= matches!(dimensions, Dimensions::Xym | Dimensions::Xyzm);
+                    rusqlite::types::Value::Blob(geom_blob)
+                }
+                None => rusqlite::types::Value::Null,
+            });
 
             // Property columns in schema order (skipping the geometry column)
             for &col_idx in &state.property_col_indices {
@@ -238,7 +249,7 @@ fn check_batch_schema(state: &WriterState, schema: &SchemaRef) -> Result<()> {
     if state.schema == *schema {
         return Ok(());
     }
-    check_same_columns(&state.schema, schema)?;
+    check_same_columns(&state.schema, schema, Some(state.geom_index))?;
 
     // The extension type and the CRS are not part of the data type. The geometries
     // are stored with the srs_id of the first batch, so another CRS would silently
@@ -267,16 +278,44 @@ fn is_wkb_field(field: &Field) -> bool {
     field.extension_type_name() == Some(WkbType::NAME)
 }
 
+/// Check whether the extension type of a field is a native GeoArrow type that the writer supports.
+///
+/// `geoarrow.box` is not one of them, because the `wkb` crate cannot encode it correctly.
+fn is_native_field(field: &Field) -> bool {
+    matches!(
+        field.extension_type_name(),
+        Some(
+            PointType::NAME
+                | LineStringType::NAME
+                | PolygonType::NAME
+                | MultiPointType::NAME
+                | MultiLineStringType::NAME
+                | MultiPolygonType::NAME
+                | GeometryCollectionType::NAME
+                | geoarrow_schema::GeometryType::NAME
+        )
+    )
+}
+
+fn geoarrow_error(err: geoarrow_schema::error::GeoArrowError) -> GpkgError {
+    GpkgError::GeoArrow(err.to_string())
+}
+
 /// Identify the geometry column from the extension types, and extract its EPSG srs_id.
 fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
-    let fields = schema.fields();
-    let geom_index = fields
-        .iter()
-        .position(|field| is_wkb_field(field))
+    let position = |predicate: fn(&Field) -> bool| {
+        schema
+            .fields()
+            .iter()
+            .position(|field| predicate(field.as_ref()))
+    };
+    // WKB comes first, because a WKB column could be stored as a property column, too.
+    let geom_index = position(is_wkb_field)
+        .or_else(|| position(is_native_field))
         // Look for other GeoArrow types only for the error message. A `geoarrow.wkt` column,
-        // for example, can be stored as text if there is a WKB column, too.
+        // for example, can be stored as text if there is another geometry column.
         .or_else(|| {
-            fields.iter().position(|field| {
+            position(|field| {
                 field
                     .extension_type_name()
                     .is_some_and(|name| name.starts_with("geoarrow."))
@@ -284,8 +323,7 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
         })
         .ok_or_else(|| {
             GpkgError::GeoArrow(
-                "No geometry column found in Arrow schema (no column has the extension type \
-                 geoarrow.wkb)"
+                "No geometry column found in Arrow schema (no column has a GeoArrow extension type)"
                     .to_string(),
             )
         })?;
@@ -294,24 +332,20 @@ fn resolve_geometry_column(schema: &SchemaRef) -> Result<(usize, String, i32)> {
 }
 
 /// Get the srs_id from the extension metadata of a geometry field. This fails if the field is
-/// in an encoding that `extract_wkb_bytes()` doesn't support.
+/// in an encoding that the writer doesn't support.
 fn geometry_srs_id(field: &Field) -> Result<i32> {
-    let data_type = field.data_type();
-    if !is_wkb_field(field)
-        || !matches!(
-            data_type,
-            DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-        )
-    {
+    if !is_wkb_field(field) && !is_native_field(field) {
         return Err(GpkgError::GeoArrow(format!(
-            "Unsupported encoding of geometry column '{}': expected geoarrow.wkb stored as \
-             Binary, LargeBinary, or BinaryView, got {} stored as {data_type}",
+            "Unsupported encoding of geometry column '{}': expected WKB or a native GeoArrow \
+             type other than geoarrow.box, got {} stored as {}",
             field.name(),
-            field.extension_type_name().unwrap_or("no extension type")
+            field.extension_type_name().unwrap_or("no extension type"),
+            field.data_type()
         )));
     }
-    let metadata = Metadata::try_from(field).map_err(|e| GpkgError::GeoArrow(format!("{e}")))?;
-    srs_id_from_crs(metadata.crs())
+    // This also checks the storage type.
+    let geo_type = GeoArrowType::from_arrow_field(field).map_err(geoarrow_error)?;
+    srs_id_from_crs(geo_type.metadata().crs())
 }
 
 /// Whether the identifier is `OGC:CRS84`, i.e. EPSG:4326 with longitude first.
@@ -422,6 +456,53 @@ fn build_property_columns(schema: &SchemaRef, geom_index: usize) -> Result<Vec<C
     Ok(columns)
 }
 
+/// A GeoPackage geometry and its dimensions.
+type EncodedGeometry = (Vec<u8>, Dimensions);
+
+/// Encode a value of a WKB column, or return `None` if it is null.
+fn encode_wkb_geometry(
+    array: &dyn arrow_array::Array,
+    row_idx: usize,
+    srs_id: i32,
+) -> Result<Option<EncodedGeometry>> {
+    if array.is_null(row_idx) {
+        return Ok(None);
+    }
+    let wkb = Wkb::try_new(extract_wkb_bytes(array, row_idx)?)?;
+    let dimensions = wkb.dim();
+    let geom_blob = if contains_ewkb(&wkb)? {
+        // GeoPackage allows only ISO WKB, so encode the geometry again.
+        geometry_to_gpkg_geometry(&wkb, srs_id)?
+    } else {
+        wkb_to_gpkg_geometry(wkb, srs_id)?
+    };
+    Ok(Some((geom_blob, dimensions)))
+}
+
+/// Encode a value of a column of a native GeoArrow type, or return `None` if it is null.
+fn encode_native_geometry(
+    array: &dyn GeoArrowArray,
+    row_idx: usize,
+    srs_id: i32,
+) -> Result<Option<EncodedGeometry>> {
+    fn encode<'a>(
+        array: &'a impl GeoArrowArrayAccessor<'a>,
+        row_idx: usize,
+        srs_id: i32,
+    ) -> Result<Option<EncodedGeometry>> {
+        let geometry = array.value(row_idx).map_err(geoarrow_error)?;
+        let geom_blob = geometry_to_gpkg_geometry(&geometry, srs_id)?;
+        Ok(Some((geom_blob, geometry.dim())))
+    }
+
+    // `is_null()` of the Arrow array doesn't work here: `geoarrow.geometry` is a union, whose
+    // nulls are in its children.
+    if array.is_null(row_idx) {
+        return Ok(None);
+    }
+    downcast_geoarrow_array!(array, encode, row_idx, srs_id)
+}
+
 /// Extract raw WKB bytes from a geometry array at the given row index.
 fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<&[u8]> {
     if let Some(binary) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
@@ -494,12 +575,18 @@ mod tests {
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
-    use geoarrow_schema::{Crs, PointType};
+    use geoarrow_schema::{
+        BoxType, CoordType, Crs, GeoArrowType, GeometryCollectionType, GeometryType,
+        LineStringType, MultiLineStringType, MultiPointType, MultiPolygonType, PointType,
+        PolygonType,
+    };
 
     use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
     use arrow_schema::{Field, Schema};
     use geoarrow_array::GeoArrowArray;
+    use geoarrow_array::array::WkbArray;
+    use geoarrow_array::cast::from_wkb;
     use std::str::FromStr;
     use std::sync::Arc;
     use wkb::reader::{Dimension, Wkb};
@@ -849,16 +936,223 @@ mod tests {
         Ok(())
     }
 
+    /// Convert a batch of a WKB column, made by `make_batch()`, to another GeoArrow type.
+    fn to_native_batch(batch: &RecordBatch, geo_type: &GeoArrowType) -> RecordBatch {
+        let wkb = WkbArray::try_from((batch.column(0).as_ref(), batch.schema_ref().field(0)))
+            .expect("WKB column");
+        let array = from_wkb(&wkb, geo_type.clone()).expect("convertible to the native type");
+        let schema = Schema::new(vec![geo_type.to_field("geom", true)]);
+        RecordBatch::try_new(Arc::new(schema), vec![array.to_array_ref()]).expect("valid batch")
+    }
+
+    fn metadata_4326() -> Arc<geoarrow_schema::Metadata> {
+        let crs = Crs::from_authority_code("EPSG:4326".to_string());
+        Arc::new(geoarrow_schema::Metadata::new(crs, None))
+    }
+
+    /// Write the batch into a new layer, and return the stored geometries, and the `z` and `m`
+    /// flags and the `srs_id` of the layer.
+    #[allow(clippy::type_complexity)]
+    fn write_and_get_blobs(batch: &RecordBatch) -> Result<(Vec<Option<Vec<u8>>>, (i8, i8), i32)> {
+        let gpkg = Gpkg::open_in_memory()?;
+        ArrowGpkgWriter::new(&gpkg, "layer")?.write(batch)?;
+        let layer = gpkg.get_layer("layer")?;
+        let blobs = gpkg
+            .conn
+            .prepare("SELECT geom FROM layer ORDER BY fid")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((blobs, layer.geometry_dimension.to_zm(), layer.srs_id))
+    }
+
+    #[test]
+    fn write_stores_native_types_like_wkb() -> Result<()> {
+        use geoarrow_schema::Dimension::{XY, XYM, XYZ, XYZM};
+
+        // `#` is the dimension, and `a` to `d` are coordinates.
+        const POINT: &str = "POINT # (a)";
+        const LINE_STRING: &str = "LINESTRING # (a, b, c)";
+        const POLYGON: &str = "POLYGON # ((a, b, c, a), (b, c, d, b))";
+        const MULTI_POINT: &str = "MULTIPOINT # ((a), (b))";
+        const MULTI_LINE_STRING: &str = "MULTILINESTRING # ((a, b), (c, d, a))";
+        const MULTI_POLYGON: &str = "MULTIPOLYGON # (((a, b, c, a)), ((b, c, d, b)))";
+        const COLLECTION: &str = "GEOMETRYCOLLECTION # (POINT # (a), LINESTRING # (b, c))";
+
+        for (dimension, tag, zm) in [
+            (XY, "", (0, 0)),
+            (XYZ, "Z", (2, 0)),
+            (XYM, "M", (0, 2)),
+            (XYZM, "ZM", (2, 2)),
+        ] {
+            let m = metadata_4326;
+            for (geo_type, wkts) in [
+                (
+                    GeoArrowType::Point(PointType::new(dimension, m())),
+                    vec![POINT, "POINT # EMPTY"],
+                ),
+                (
+                    GeoArrowType::LineString(LineStringType::new(dimension, m())),
+                    vec![LINE_STRING, "LINESTRING # EMPTY"],
+                ),
+                (
+                    GeoArrowType::Polygon(PolygonType::new(dimension, m())),
+                    vec![POLYGON, "POLYGON # EMPTY"],
+                ),
+                (
+                    GeoArrowType::MultiPoint(MultiPointType::new(dimension, m())),
+                    vec![MULTI_POINT, "MULTIPOINT # EMPTY"],
+                ),
+                (
+                    GeoArrowType::MultiLineString(MultiLineStringType::new(dimension, m())),
+                    vec![MULTI_LINE_STRING, "MULTILINESTRING # EMPTY"],
+                ),
+                (
+                    GeoArrowType::MultiPolygon(MultiPolygonType::new(dimension, m())),
+                    vec![MULTI_POLYGON, "MULTIPOLYGON # EMPTY"],
+                ),
+                (
+                    GeoArrowType::GeometryCollection(GeometryCollectionType::new(dimension, m())),
+                    vec![COLLECTION, "GEOMETRYCOLLECTION # EMPTY"],
+                ),
+                (
+                    GeoArrowType::Geometry(GeometryType::new(m())),
+                    vec![
+                        POINT,
+                        LINE_STRING,
+                        POLYGON,
+                        MULTI_POINT,
+                        MULTI_LINE_STRING,
+                        MULTI_POLYGON,
+                        COLLECTION,
+                    ],
+                ),
+            ] {
+                let wkts: Vec<String> = wkts
+                    .iter()
+                    .map(|wkt| {
+                        let mut wkt = wkt.to_string();
+                        for (name, coord) in [
+                            ("a", [1, 2, 3, 4]),
+                            ("b", [5, 2, 7, 8]),
+                            ("c", [5, 6, 11, 12]),
+                            ("d", [1, 6, 15, 16]),
+                        ] {
+                            let coord = coord[..dimension.size()].iter().map(i32::to_string);
+                            wkt = wkt.replace(name, &coord.collect::<Vec<_>>().join(" "));
+                        }
+                        wkt.replace('#', tag)
+                    })
+                    .collect();
+                let wkts: Vec<&str> = wkts.iter().map(String::as_str).collect();
+                let wkb_batch = make_batch(&wkts, &[None]);
+                let expected = write_and_get_blobs(&wkb_batch)?;
+                assert_eq!(expected.0.last(), Some(&None));
+                assert_eq!((expected.1, expected.2), (zm, 4326));
+
+                for coord_type in [CoordType::Separated, CoordType::Interleaved] {
+                    let geo_type = geo_type.clone().with_coord_type(coord_type);
+                    let batch = to_native_batch(&wkb_batch, &geo_type);
+                    assert_eq!(write_and_get_blobs(&batch)?, expected, "{geo_type:?}");
+
+                    let sliced = write_and_get_blobs(&batch.slice(1, batch.num_rows() - 1))?;
+                    assert_eq!(sliced.0, expected.0[1..], "{geo_type:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_prefers_wkb_and_then_native_types() -> Result<()> {
+        let wkb_batch = make_wkt_batch(&["POINT (1 2)"]);
+        let point_type = PointType::new(geoarrow_schema::Dimension::XY, metadata_4326());
+        let native_batch = to_native_batch(&wkb_batch, &GeoArrowType::Point(point_type));
+        let native = || {
+            let schema = native_batch.schema();
+            (
+                schema.field(0).clone().with_name("native"),
+                native_batch.column(0).clone(),
+            )
+        };
+        let wkt: (Field, arrow_array::ArrayRef) = (
+            with_extension(
+                Field::new("wkt", arrow_schema::DataType::Utf8, true),
+                "geoarrow.wkt",
+            ),
+            Arc::new(StringArray::from(vec!["POINT (3 4)"])),
+        );
+        let make_batch = |columns: Vec<(Field, arrow_array::ArrayRef)>| {
+            let (fields, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("valid batch")
+        };
+
+        // `geoarrow.wkt` is stored as text.
+        let gpkg = Gpkg::open_in_memory()?;
+        ArrowGpkgWriter::new(&gpkg, "layer")?.write(&make_batch(vec![wkt, native()]))?;
+        let layer = gpkg.get_layer("layer")?;
+        assert_eq!(layer.geometry_column, "native");
+        assert_eq!(
+            layer.features()?[0].property("wkt"),
+            Some("POINT (3 4)".into())
+        );
+
+        // A native column cannot be stored as a property.
+        let wkb = (wkb_field_4326(), wkb_batch.column(0).clone());
+        let err = ArrowGpkgWriter::new(&gpkg, "two")?
+            .write(&make_batch(vec![native(), wkb]))
+            .expect_err("two geometry columns");
+        assert!(matches!(err, GpkgError::GeoArrow(_)), "{err:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn write_accepts_other_geometry_encodings_in_following_batches() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let wkb_batch = make_wkt_batch(&["POINT (1 2)"]);
+        let xy = geoarrow_schema::Dimension::XY;
+        let point = GeoArrowType::Point(PointType::new(xy, metadata_4326()));
+        let geometry = GeoArrowType::Geometry(GeometryType::new(metadata_4326()));
+
+        for (i, first) in [&wkb_batch, &to_native_batch(&wkb_batch, &point)]
+            .into_iter()
+            .enumerate()
+        {
+            let layer_name = format!("layer{i}");
+            let mut writer = ArrowGpkgWriter::new(&gpkg, &layer_name)?;
+            writer.write(first)?;
+            writer.write(&wkb_batch)?;
+            writer.write(&to_native_batch(&wkb_batch, &point))?;
+            writer.write(&to_native_batch(&wkb_batch, &geometry))?;
+
+            // The CRS is still checked.
+            let no_crs = GeoArrowType::Point(PointType::new(xy, Default::default()));
+            let err = writer
+                .write(&to_native_batch(&wkb_batch, &no_crs))
+                .expect_err("different CRS");
+            assert!(
+                matches!(err, GpkgError::ArrowSchemaMismatch { .. }),
+                "{err:?}"
+            );
+
+            let features = gpkg.get_layer(&layer_name)?.features()?;
+            assert_eq!(features.len(), 4);
+            for feature in &features {
+                assert_eq!(feature.geometry()?.buf(), features[0].geometry()?.buf());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn write_rejects_unsupported_geometry_encodings() -> Result<()> {
         use arrow_schema::DataType;
 
-        let point = PointType::new(geoarrow_schema::Dimension::XY, Default::default());
+        let rect = BoxType::new(geoarrow_schema::Dimension::XY, Default::default());
         let binary = Field::new("geom", DataType::Binary, true);
         for (field, expected) in [
             (
-                point.to_field("geom", true),
-                "got geoarrow.point stored as Struct",
+                GeoArrowType::Rect(rect).to_field("geom", true),
+                "got geoarrow.box stored as Struct",
             ),
             (
                 with_extension(Field::new("geom", DataType::Utf8, true), "geoarrow.wkt"),
@@ -866,8 +1160,9 @@ mod tests {
             ),
             (
                 wkb_field_4326().with_data_type(DataType::Utf8),
-                "got geoarrow.wkb stored as Utf8",
+                "Expected binary type",
             ),
+            (with_extension(binary.clone(), "geoarrow.point"), "Binary"),
             (
                 with_extension(binary.clone(), "arrow.opaque"),
                 "No geometry column found",

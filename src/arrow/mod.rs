@@ -142,9 +142,12 @@ fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> crate::Result<Colum
 /// Check that a batch has the same columns as the first one that a writer got: the same names and
 /// GeoPackage column types in the same order. Arrow types that are stored in the same way (e.g.,
 /// `Utf8` and `LargeUtf8`) can be mixed. Nullability and metadata don't matter.
+///
+/// The type of the geometry column, if any, is not checked, because it depends on the encoding.
 fn check_same_columns(
     expected: &arrow_schema::Schema,
     actual: &arrow_schema::Schema,
+    geom_index: Option<usize>,
 ) -> crate::Result<()> {
     let mismatch = |reason| Err(crate::GpkgError::ArrowSchemaMismatch { reason });
 
@@ -158,8 +161,9 @@ fn check_same_columns(
     }
     for (i, (expected, actual)) in expected.iter().zip(actual).enumerate() {
         // An unsupported type has no column type, so it never matches a supported one.
-        let same_type = arrow_type_to_column_type(expected.data_type()).ok()
-            == arrow_type_to_column_type(actual.data_type()).ok();
+        let same_type = geom_index == Some(i)
+            || arrow_type_to_column_type(expected.data_type()).ok()
+                == arrow_type_to_column_type(actual.data_type()).ok();
         if expected.name() != actual.name() || !same_type {
             return mismatch(format!(
                 "expected column {i} to be '{}' ({}), got '{}' ({})",
