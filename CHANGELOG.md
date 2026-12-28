@@ -28,6 +28,9 @@
   - `Option<String>` and `Option<&str>`, for nullable text columns, and `String` from `&Value`. `&str` and `Option<&str>` borrow, so they are converted from `&Value`.
   - `Vec<u8>` and `&[u8]` from `Value::Blob`, and `Option` of them.
   - `Value::from()` accepts `Vec<u8>` and `&[u8]`, so `params!` can take a blob.
+- `ArrowGpkgWriter` accepts more encodings of the geometry column. All of them are stored as WKB, and can be mixed between batches.
+  - The native GeoArrow types: `geoarrow.point`, `geoarrow.linestring`, `geoarrow.polygon`, `geoarrow.multipoint`, `geoarrow.multilinestring`, `geoarrow.multipolygon`, `geoarrow.geometrycollection`, and `geoarrow.geometry`. If there is a `geoarrow.wkb` column, too, it is the geometry column.
+  - WKB in a `BinaryView`, which DataFusion and the tools built on it use for the WKB in Parquet files.
 
 ### Changed
 
@@ -42,7 +45,7 @@
 - **Breaking:** `GpkgError` is now `#[non_exhaustive]`, so that adding a variant is no longer a breaking change. A `match` on it needs a wildcard arm (#114).
 - **Breaking:** `GpkgError::GeoArrow` now wraps `geoarrow_schema::error::GeoArrowError` instead of the message as a `String`, and returns it from `source()`. It is no longer used for errors that don't come from GeoArrow, which have new variants (#114):
   - `UnsupportedArrowType`: a column passed to an Arrow writer is of a data type that is not supported.
-  - `UnsupportedGeometryEncoding`: the geometry column passed to `ArrowGpkgWriter` is not `geoarrow.wkb` stored as `Binary` or `LargeBinary`.
+  - `UnsupportedGeometryEncoding`: the geometry column passed to `ArrowGpkgWriter` is in an encoding that it does not support, such as `geoarrow.wkt`.
   - `UnsupportedCrs`: the `srs_id` cannot be determined from the CRS of the geometry column.
   - A schema without a geometry column is reported as the existing `MissingGeometryColumn`, and extension metadata that cannot be parsed as `Arrow`.
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
@@ -91,7 +94,7 @@
   - On `wasm32-unknown-unknown`, an existing database (e.g. on OPFS) can now be opened again. Previously, this failed with `table gpkg_spatial_ref_sys already exists`, because `Path::exists()` is always false there. This also applies to `HybridVfsHandle::open_gpkg()`, which returns `GpkgError::Vfs` while another database is open on the same VFS, because the VFS does not lock files.
   - `HybridVfsHandle::replace_writer()` now drops the files that the VFS holds in memory, so that opening the same filename again writes a complete file to the new writer. A `Gpkg` that is still alive can no longer be used after it.
   - Several connections can now open the same new file at once. Previously, all but one could fail.
-- `ArrowGpkgWriter` now takes only a WKB column (the extension type `geoarrow.wkb`) as the geometry column. Previously, it took the first column with any extension type, so a batch with, for example, an `arrow.json` column before the geometry column could not be written. The encodings that are not supported (the native GeoArrow types, `geoarrow.wkt`, and WKB in a `BinaryView`) are now reported from the schema, before the layer is created; previously, a batch without rows created an empty layer (#92).
+- `ArrowGpkgWriter` now takes only a column with a GeoArrow extension type as the geometry column. Previously, it took the first column with any extension type, so a batch with, for example, an `arrow.json` column before the geometry column could not be written. The encodings that are not supported (`geoarrow.wkt` and `geoarrow.box`) are now reported from the schema, before the layer is created; previously, a batch without rows created an empty layer (#92).
 
 ## [v0.0.8] (2026-05-02)
 
