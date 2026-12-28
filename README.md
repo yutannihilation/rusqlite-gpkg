@@ -161,7 +161,17 @@ for batch in layer.features_batch(100)? {
 ```
 
 If you already have WKB, use `insert_wkb()` and `update_wkb()`, which store the
-bytes without encoding the geometry again:
+bytes without encoding the geometry again. For example, this copies the features
+of a layer to another one with the same columns and spatial reference system:
+
+```rs
+for feature in source.features()? {
+    target.insert_wkb(&feature.geometry()?, feature.properties())?;
+}
+```
+
+For WKB bytes from elsewhere, such as `ST_AsBinary()` of PostGIS, create a `Wkb`
+first:
 
 ```rs
 use rusqlite_gpkg::Wkb;
@@ -169,6 +179,9 @@ use rusqlite_gpkg::Wkb;
 let wkb = Wkb::try_new(&wkb_bytes)?;
 layer.insert_wkb(&wkb, params!["alpha", 7_i64])?;
 ```
+
+If you have coordinates or `geo_types` geometries, use `insert()` and `update()`.
+There is no need to create WKB from them.
 
 You might notice the `params!` macro in the example above. It is useful when
 you want to pass a fixed list of values.
