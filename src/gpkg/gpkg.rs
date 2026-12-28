@@ -96,6 +96,11 @@ impl Gpkg {
     /// with other content, this returns [`GpkgError::NotAGeoPackage`] and leaves
     /// the file unchanged.
     ///
+    /// On `wasm32-unknown-unknown`, don't open a file that is already open. The
+    /// `opfs-sahpool` VFS does not lock files, so two connections can overwrite
+    /// each other's changes. Note that a layer or a table keeps the connection
+    /// open after the `Gpkg` is dropped.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -1662,15 +1667,32 @@ mod tests {
     }
 
     #[test]
+    fn initialize_gpkg_rejects_other_databases() -> Result<(), GpkgError> {
+        // This happens when another program creates its tables in an empty file
+        // while open() waits for the write lock.
+        let conn = rusqlite::Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE t (a)")?;
+
+        let err = initialize_gpkg(&conn).expect_err("not a GeoPackage");
+
+        assert!(matches!(err, GpkgError::NotAGeoPackage), "{err:?}");
+        assert!(conn.is_autocommit());
+        assert_eq!(schema_names(&conn)?, vec!["t".to_string()]);
+        Ok(())
+    }
+
+    #[test]
     fn initialize_gpkg_is_rolled_back_on_error() -> Result<(), GpkgError> {
         let conn = rusqlite::Connection::open_in_memory()?;
-        // This is the last table that initialize_gpkg() creates.
-        conn.execute_batch("CREATE TABLE gpkg_extensions (a)")?;
+        // initialize_gpkg() creates the table of this name in the main database,
+        // but then inserts into this one, because temporary tables come first.
+        conn.execute_batch("CREATE TEMP TABLE gpkg_spatial_ref_sys (a)")?;
 
-        initialize_gpkg(&conn).expect_err("the table already exists");
+        let err = initialize_gpkg(&conn).expect_err("the insertion fails");
 
+        assert!(matches!(err, GpkgError::Sql(_)), "{err:?}");
         assert!(conn.is_autocommit());
-        assert_eq!(schema_names(&conn)?, vec!["gpkg_extensions".to_string()]);
+        assert!(schema_names(&conn)?.is_empty());
         for pragma in ["application_id", "user_version"] {
             let value: i64 = conn.pragma_query_value(None, pragma, |row| row.get(0))?;
             assert_eq!(value, 0, "{pragma}");

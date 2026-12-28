@@ -81,7 +81,8 @@
 - `Gpkg::open()` now creates the GeoPackage tables when the database is empty, instead of when the path does not exist (#97).
   - An existing empty file is now initialized. Previously, it was opened as it was, and every call failed with `no such table: gpkg_contents`.
   - An SQLite database that has tables but is not a GeoPackage is now rejected with the new `GpkgError::NotAGeoPackage`, and a file that is not an SQLite database with `GpkgError::Sql`. Previously, `open()` succeeded, and the calls after it failed.
-  - On `wasm32-unknown-unknown`, an existing database (e.g. on OPFS) can now be opened again. Previously, this failed with `table gpkg_spatial_ref_sys already exists`, because `Path::exists()` is always false there. This also applies to `HybridVfsHandle::open_gpkg()`.
+  - On `wasm32-unknown-unknown`, an existing database (e.g. on OPFS) can now be opened again. Previously, this failed with `table gpkg_spatial_ref_sys already exists`, because `Path::exists()` is always false there. This also applies to `HybridVfsHandle::open_gpkg()`, which returns `GpkgError::Vfs` while another database is open on the same VFS, because the VFS does not lock files.
+  - `HybridVfsHandle::replace_writer()` now drops the files that the VFS holds in memory, so that opening the same filename again writes a complete file to the new writer. A `Gpkg` that is still alive can no longer be used after it.
   - Several connections can now open the same new file at once. Previously, all but one could fail.
 
 ## [v0.0.8] (2026-05-02)

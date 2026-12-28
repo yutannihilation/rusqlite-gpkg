@@ -1,3 +1,5 @@
+use crate::error::{GpkgError, Result};
+
 // cf. https://www.geopackage.org/spec140/index.html#table_definition_sql
 
 // gpkg_contents: lists all geospatial contents in the package with identifying
@@ -395,30 +397,39 @@ SELECT
   )
 ";
 
-/// Create the GeoPackage tables if the database is empty, and check that it is
-/// a GeoPackage otherwise.
+/// Return true if the database is empty, false if it is a GeoPackage, and an
+/// error if it is anything else.
 ///
 /// This looks at the database, not at the file: an existing file can be empty,
 /// and on `wasm32-unknown-unknown` `Path::exists()` is always false.
-pub(crate) fn initialize_gpkg_if_empty(conn: &rusqlite::Connection) -> crate::error::Result<()> {
+fn needs_initialization(conn: &rusqlite::Connection) -> Result<bool> {
     let (has_schema, has_contents): (bool, bool) =
         conn.query_row(SQL_SCHEMA_STATE, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
     match (has_schema, has_contents) {
-        (false, _) => Ok(initialize_gpkg(conn)?),
-        (true, true) => Ok(()),
-        (true, false) => Err(crate::error::GpkgError::NotAGeoPackage),
+        (false, _) => Ok(true),
+        (true, true) => Ok(false),
+        (true, false) => Err(GpkgError::NotAGeoPackage),
     }
 }
 
-pub(crate) fn initialize_gpkg(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+/// Create the GeoPackage tables if the database is empty, and check that it is
+/// a GeoPackage otherwise. This takes the write lock only if it is empty.
+pub(crate) fn initialize_gpkg_if_empty(conn: &rusqlite::Connection) -> Result<()> {
+    if needs_initialization(conn)? {
+        initialize_gpkg(conn)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn initialize_gpkg(conn: &rusqlite::Connection) -> Result<()> {
     // Rolled back on drop unless committed, so a failure in any step doesn't
     // leave a half-initialized GeoPackage. This runs only on a connection that
     // was just opened, so no transaction is active yet.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
 
-    // Another connection may have initialized the same file before this one got
-    // the write lock.
-    if table_exists(&tx, "gpkg_contents")? {
+    // Another connection may have written to the same file before this one got
+    // the write lock: a GeoPackage, or something else.
+    if !needs_initialization(&tx)? {
         return Ok(());
     }
 
@@ -433,7 +444,7 @@ pub(crate) fn initialize_gpkg(conn: &rusqlite::Connection) -> rusqlite::Result<(
     tx.execute_batch(SQL_GPKG_TILE_MATRIX_SET)?;
     tx.execute_batch(SQL_GPKG_TILE_MATRIX)?;
     tx.execute_batch(SQL_GPKG_EXTENSIONS)?;
-    tx.commit()
+    Ok(tx.commit()?)
 }
 
 // gpkg_geometry_columns: identifies geometry columns and geometry types for
