@@ -18,13 +18,10 @@ use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec};
 /// `ArrowGpkgWriter` creates a new GeoPackage layer from the Arrow schema of
 /// the first batch and then inserts rows from each batch written via [`write`][Self::write].
 ///
-/// The geometry column is the first one with the extension type `geoarrow.wkb` (or
-/// `ogc.wkb`, which GDAL uses by default), stored as `Binary` or `LargeBinary`. The
-/// other GeoArrow encodings, such as `geoarrow.point`, are not supported. Columns with
-/// other extension types, such as `arrow.json`, are property columns.
-///
-/// GDAL doesn't include the CRS with `ogc.wkb`. To keep it, set the option
-/// `GEOMETRY_METADATA_ENCODING=GEOARROW` of the Arrow stream (GDAL >= 3.8).
+/// The geometry column is the first one with the extension type `geoarrow.wkb`, stored
+/// as `Binary` or `LargeBinary`. The other GeoArrow encodings, such as `geoarrow.point`,
+/// are not supported. Columns with other extension types, such as `arrow.json`, are
+/// property columns.
 ///
 /// The EPSG code (srs_id) is derived from the CRS embedded in the extension metadata:
 ///
@@ -261,11 +258,8 @@ fn check_batch_schema(state: &WriterState, schema: &SchemaRef) -> Result<()> {
 const UNDEFINED_GEOGRAPHIC_SRS_ID: i32 = 0;
 
 /// Check whether the extension type of a field is WKB, whatever the storage type is.
-///
-/// `ogc.wkb` is not a GeoArrow name, but GDAL uses it by default for the WKB in its Arrow streams
-/// (`GEOMETRY_METADATA_ENCODING=OGC`).
 fn is_wkb_field(field: &Field) -> bool {
-    matches!(field.extension_type_name(), Some(WkbType::NAME | "ogc.wkb"))
+    field.extension_type_name() == Some(WkbType::NAME)
 }
 
 /// Identify the geometry column from the extension types, and extract its EPSG srs_id.
@@ -759,13 +753,9 @@ mod tests {
     #[test]
     fn write_ignores_other_extension_types_before_geometry_column() -> Result<()> {
         let text = || Field::new("props", arrow_schema::DataType::Utf8, true);
-        for (extension, geom) in [
-            ("arrow.json", wkb_field_4326()),
-            ("geoarrow.wkt", wkb_field_4326()),
-            ("arrow.json", with_extension(wkb_field_4326(), "ogc.wkb")),
-        ] {
+        for extension in ["arrow.json", "geoarrow.wkt"] {
             let gpkg = Gpkg::open_in_memory()?;
-            let batch = make_props_geom_batch(with_extension(text(), extension), geom);
+            let batch = make_props_geom_batch(with_extension(text(), extension), wkb_field_4326());
             ArrowGpkgWriter::new(&gpkg, "layer")?.write(&batch)?;
 
             let layer = gpkg.get_layer("layer")?;
