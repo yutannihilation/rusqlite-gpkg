@@ -14,10 +14,12 @@ use crate::ogc_sql::{
     SQL_SELECT_GEOMETRY_COLUMN_META, SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE,
     SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_REGISTERED_TABLE,
     SQL_TABLE_COLUMNS, ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql,
-    initialize_gpkg, initialize_gpkg_if_empty, is_view, register_tile_extension, rtree_name,
+    initialize_gpkg, initialize_gpkg_if_empty, is_view, register_extension, rtree_name,
     sql_create_table, sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers,
     sql_drop_table, sql_drop_tile_pyramid_table, table_exists,
 };
+#[cfg(feature = "arrow")]
+use crate::ogc_sql::{SQL_INSERT_EPSG_SRS_WITH_WKT2, ensure_crs_wkt_extension};
 use crate::sql_functions::register_spatial_functions;
 use crate::types::{
     ColumnSpec, DimensionSpec, GeometryTypeSpec, GpkgLayerMetadata, TileMatrix, TileMatrixSet,
@@ -174,7 +176,8 @@ impl Gpkg {
     /// data is often sourced from an external authority like EPSG, but this crate
     /// does not bundle or generate that catalog. As a result, callers must insert
     /// SRS entries themselves before creating layers, which is why this low-level
-    /// helper exists.
+    /// helper exists. The exception is `ArrowGpkgWriter`, which registers known EPSG
+    /// codes by itself, with WKT2 only.
     ///
     /// This method performs a direct insert with all required columns and does
     /// no validation of the WKT or authority fields. Use only if you understand
@@ -219,6 +222,21 @@ impl Gpkg {
                 definition,
                 description
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Register an EPSG code with its WKT2, but without WKT1.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn register_epsg_srs(&self, code: i32, wkt2: &str) -> Result<()> {
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
+
+        ensure_crs_wkt_extension(&self.conn)?;
+        self.conn.execute(
+            SQL_INSERT_EPSG_SRS_WITH_WKT2,
+            rusqlite::params![format!("EPSG:{code}"), code, wkt2],
         )?;
         Ok(())
     }
@@ -1041,7 +1059,7 @@ impl Gpkg {
         tx.execute_batch(&sql_create_tile_pyramid_triggers(table_name))?;
         if has_other_zoom_intervals(&tile_matrix_set.matrices) {
             let (extension_name, definition) = EXTENSION_ZOOM_OTHER;
-            register_tile_extension(&tx, table_name, extension_name, definition)?;
+            register_extension(&tx, table_name, "tile_data", extension_name, definition)?;
         }
 
         tx.commit()?;

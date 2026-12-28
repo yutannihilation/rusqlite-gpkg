@@ -15,9 +15,7 @@ use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::{geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
-use crate::ogc_sql::{
-    SQL_INSERT_EPSG_SRS_WITH_WKT2, SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL, ensure_crs_wkt_extension,
-};
+use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{DimensionSpec, GeometryTypeSpec};
 
 /// Writes Arrow `RecordBatch`es into a GeoPackage layer.
@@ -193,16 +191,7 @@ impl<'a> ArrowGpkgWriter<'a> {
                 "unknown EPSG code {srs_id}; register it with Gpkg::register_srs() to use it"
             ))
         })?;
-
-        if self.gpkg.read_only {
-            return Err(GpkgError::ReadOnly);
-        }
-        ensure_crs_wkt_extension(&self.gpkg.conn)?;
-        self.gpkg.conn.execute(
-            SQL_INSERT_EPSG_SRS_WITH_WKT2,
-            rusqlite::params![format!("EPSG:{srs_id}"), srs_id, wkt2],
-        )?;
-        Ok(())
+        self.gpkg.register_epsg_srs(srs_id, wkt2)
     }
 
     /// Insert the rows. This must be called in a transaction, so that a failure
@@ -1413,8 +1402,8 @@ mod tests {
         Ok(())
     }
 
-    fn make_epsg_batch(code: i32) -> RecordBatch {
-        let field = wkb_field_with_crs(Crs::from_authority_code(format!("EPSG:{code}")));
+    fn make_epsg_batch(code: u32) -> RecordBatch {
+        let field = super::super::wkb_geometry_field("geom", code);
         let schema = Arc::new(Schema::new(vec![field]));
         RecordBatch::try_new(schema, vec![make_wkb_array(&[(1.0, 2.0)])]).unwrap()
     }
@@ -1448,18 +1437,13 @@ mod tests {
         ArrowGpkgWriter::new(&gpkg, "c")?.write(&make_epsg_batch(3857))?;
         assert_eq!(count_crs_wkt_extension(&gpkg)?, 1);
 
-        for code in [6678, 3857] {
+        // 4326 existed before the column was added, and keeps its WKT1.
+        for (code, has_wkt1) in [(6678, false), (3857, false), (4326, true)] {
             let (definition, wkt2) = definitions(&gpkg, code)?;
-            assert_eq!(definition, "undefined");
+            assert_eq!(definition != "undefined", has_wkt1);
             let crs = epsg_utils::parse_wkt2(&wkt2).expect("valid WKT2");
             assert_eq!(crs.to_epsg(), Some(code));
         }
-
-        // The rows that existed before the column was added
-        let (wkt1, wkt2) = definitions(&gpkg, 4326)?;
-        assert!(wkt1.starts_with("GEOGCS["));
-        let crs = epsg_utils::parse_wkt2(&wkt2).expect("valid WKT2");
-        assert_eq!(crs.to_epsg(), Some(4326));
         for srs_id in [0, -1] {
             assert_eq!(definitions(&gpkg, srs_id)?.1, "undefined");
         }
@@ -1474,8 +1458,7 @@ mod tests {
         let gpkg = Gpkg::open_in_memory()?;
         // The table of a file by another tool, whose column has no default value.
         gpkg.conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             DROP TABLE gpkg_spatial_ref_sys;
+            "DROP TABLE gpkg_spatial_ref_sys;
              CREATE TABLE gpkg_spatial_ref_sys (
                srs_name TEXT NOT NULL,
                srs_id INTEGER NOT NULL PRIMARY KEY,

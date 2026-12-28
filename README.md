@@ -534,10 +534,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 > [!WARNING]
 > When the writer auto-registers a non-default SRS (anything other
-> than the built-in EPSG:4326), the `definition` column in
-> `gpkg_spatial_ref_sys` is set to `"undefined"` because we don't have a WKT1
+> than the built-in EPSG:4326), it stores WKT2 in the `definition_12_063`
+> column of `gpkg_spatial_ref_sys` (the `gpkg_crs_wkt` extension). The
+> `definition` column is set to `"undefined"` because we don't have a WKT1
 > source for arbitrary EPSG codes. Some GeoPackage consumers may expect a
-> proper WKT1 definition there.
+> proper WKT1 definition there. An unknown EPSG code is an error, unless it is
+> registered with `Gpkg::register_srs()` first.
 
 ```rs
 use arrow_array::{Int64Array, RecordBatch, StringArray};
