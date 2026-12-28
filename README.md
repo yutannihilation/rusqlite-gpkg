@@ -554,6 +554,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The record batches don't contain the primary key by default. To get it as the
+first column, call `with_primary_key()`:
+
+```rs
+let reader = ArrowGpkgReader::new(&gpkg, "points", 1024)?.with_primary_key();
+```
+
 ### Arrow writer
 
 > [!WARNING]

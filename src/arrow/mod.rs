@@ -22,6 +22,12 @@
 //! The reader borrows the `Gpkg` because it holds a prepared `rusqlite::Statement`,
 //! so the `Gpkg` must outlive the reader.
 //!
+//! ## Primary key
+//!
+//! The record batches don't contain the primary key by default. To get it as the first column,
+//! call [`ArrowGpkgReader::with_primary_key`] or
+//! [`ArrowGpkgAttributeReader::with_primary_key`][attribute_reader::ArrowGpkgAttributeReader::with_primary_key].
+//!
 //! ## Geometry handling
 //!
 //! Geometry columns are stored as WKB in the record batch. You can access the raw
@@ -120,6 +126,21 @@ pub(crate) fn wkb_builder(wkb_type: &WkbType, batch_size: usize) -> WkbBuilder<i
     )
 }
 
+/// Add the field of the primary key before the others.
+fn prepend_primary_key(
+    schema: &arrow_schema::Schema,
+    primary_key_column: &str,
+) -> arrow_schema::SchemaRef {
+    let primary_key = arrow_schema::Field::new(
+        primary_key_column,
+        arrow_schema::DataType::Int64,
+        // A NULL is an error, as for the ID of a feature.
+        false,
+    );
+    let fields = std::iter::once(Arc::new(primary_key)).chain(schema.fields().iter().cloned());
+    Arc::new(arrow_schema::Schema::new(fields.collect::<Vec<_>>()))
+}
+
 /// The GeoPackage type to store an Arrow type as, or `None` if the Arrow type is not supported.
 fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Option<ColumnType> {
     use arrow_schema::DataType;
@@ -191,7 +212,7 @@ fn check_same_columns(
 
 /// Get the primary key of a row, to read the next batch from there.
 ///
-/// It can be of any type, because the batches don't contain it. SQLite allows
+/// It can be of any type, unless the batches contain it. SQLite allows
 /// NULL in a primary key other than `INTEGER PRIMARY KEY`, but nothing comes
 /// after NULL in a comparison, so the remaining rows would be lost silently.
 fn non_null_primary_key(

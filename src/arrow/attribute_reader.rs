@@ -4,16 +4,21 @@ use arrow_array::{ArrayRef, RecordBatchReader};
 use arrow_schema::{FieldRef, SchemaRef};
 
 use crate::{
-    ColumnSpec, Gpkg, GpkgAttributeTable, GpkgError, gpkg::PagedQuery,
+    ColumnSpec, Gpkg, GpkgAttributeTable, GpkgError,
+    gpkg::{PagedQuery, read_id},
     ogc_sql::sql_select_attribute_rows,
 };
 
 /// Iterator that yields Arrow `RecordBatch`es from a GeoPackage attribute table.
 ///
 /// This is the attribute-table counterpart of [`ArrowGpkgReader`][crate::ArrowGpkgReader].
-/// The schema contains only property columns (no geometry).
+/// The schema contains only property columns (no geometry). Call
+/// [`with_primary_key`][Self::with_primary_key] to get the primary key as well.
 pub struct ArrowGpkgAttributeReader<'a> {
     query: PagedQuery<'a>,
+    primary_key_column: String,
+    /// Whether the record batches contain the primary key.
+    reads_primary_key: bool,
     property_columns: Vec<ColumnSpec>,
     batch_size: usize,
     end_or_invalid_state: bool,
@@ -43,12 +48,47 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
         Ok(Self::new_inner(query, &table, batch_size))
     }
 
+    /// Add the primary key to the record batches, as the first column.
+    ///
+    /// The column has the name of the primary key column of the table (usually `fid`), and is a
+    /// non-nullable `Int64`. The other columns stay as they are, in the same order. Call this
+    /// before reading the first batch, because it changes the schema.
+    ///
+    /// If a primary key is not an integer (e.g., text), reading the batch returns
+    /// [`GpkgError::NonIntegerPrimaryKey`]. Without this method, such a table can be read.
+    ///
+    /// The Arrow writers don't take the column for the primary key: they create a `fid` column of
+    /// their own, so writing a batch that already has a `fid` column fails. Drop or rename the
+    /// column first.
+    ///
+    /// ```no_run
+    /// use rusqlite_gpkg::{ArrowGpkgAttributeReader, Gpkg};
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let reader = ArrowGpkgAttributeReader::new(&gpkg, "observations", 1024)?.with_primary_key();
+    /// for batch in reader {
+    ///     let batch = batch?;
+    ///     let _ids = batch.column(0);
+    /// }
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn with_primary_key(mut self) -> Self {
+        if !self.reads_primary_key {
+            self.reads_primary_key = true;
+            self.schema_ref =
+                super::prepend_primary_key(&self.schema_ref, &self.primary_key_column);
+        }
+        self
+    }
+
     fn new_inner(query: PagedQuery<'a>, table: &GpkgAttributeTable, batch_size: u32) -> Self {
         let schema_ref = Self::construct_arrow_schema(table.property_columns());
 
         Self {
             query,
             batch_size: batch_size as usize,
+            primary_key_column: table.primary_key_column().to_string(),
+            reads_primary_key: false,
             property_columns: table.property_columns().to_vec(),
             end_or_invalid_state: false,
             schema_ref,
@@ -122,6 +162,9 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
 
         AttributeRecordBatchBuilder {
             schema_ref: self.schema_ref.clone(),
+            primary_key_builder: self
+                .reads_primary_key
+                .then(|| arrow_array::builder::Int64Builder::with_capacity(self.batch_size)),
             builders,
         }
     }
@@ -270,12 +313,17 @@ impl AttributeArrayBuilder {
 
 struct AttributeRecordBatchBuilder {
     schema_ref: SchemaRef,
+    /// `None` if the primary key is not read.
+    primary_key_builder: Option<arrow_array::builder::Int64Builder>,
     builders: Vec<AttributeArrayBuilder>,
 }
 
 impl AttributeRecordBatchBuilder {
     fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
-        // Column 0 is the primary key (skipped), properties start at column 1.
+        // Column 0 is the primary key, properties start at column 1.
+        if let Some(builder) = &mut self.primary_key_builder {
+            builder.append_value(read_id(row, 0)?);
+        }
         for (i, builder) in self.builders.iter_mut().enumerate() {
             let column_index = i + 1;
             match row.get::<usize, rusqlite::types::Value>(column_index) {
@@ -287,28 +335,28 @@ impl AttributeRecordBatchBuilder {
     }
 
     fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let columns: Vec<ArrayRef> = self
-            .builders
-            .into_iter()
-            .map(|b| match b {
-                AttributeArrayBuilder::Boolean(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Varchar(mut builder)
-                | AttributeArrayBuilder::Other(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Double(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Integer(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                AttributeArrayBuilder::Blob(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-            })
-            .collect();
+        let primary_key = self
+            .primary_key_builder
+            .map(|mut builder| arrow_array::builder::ArrayBuilder::finish(&mut builder));
+        let properties = self.builders.into_iter().map(|b| match b {
+            AttributeArrayBuilder::Boolean(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            AttributeArrayBuilder::Varchar(mut builder)
+            | AttributeArrayBuilder::Other(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            AttributeArrayBuilder::Double(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            AttributeArrayBuilder::Integer(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            AttributeArrayBuilder::Blob(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+        });
+        let columns: Vec<ArrayRef> = primary_key.into_iter().chain(properties).collect();
 
         Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
     }
@@ -322,8 +370,8 @@ mod tests {
     use crate::gpkg::Gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType};
-    use arrow_array::{Float64Array, Int64Array, StringArray};
-    use arrow_schema::DataType;
+    use arrow_array::{Float64Array, Int64Array, RecordBatchReader, StringArray};
+    use arrow_schema::{DataType, Field};
 
     #[test]
     fn rejects_zero_batch_size() -> Result<()> {
@@ -441,6 +489,68 @@ mod tests {
         assert_eq!(
             size.unwrap().iter().collect::<Vec<_>>(),
             [Some(1.0), Some(2.5), None, Some(4.0)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn with_primary_key_adds_it_as_the_first_column() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier)
+             VALUES ('attrs', 'attributes', 'attrs');
+             -- The key is not the first column of the table.
+             CREATE TABLE attrs (name TEXT, code INTEGER PRIMARY KEY);
+             INSERT INTO attrs VALUES ('a', -5), ('b', 10), ('c', 20);",
+        )?;
+
+        for batch_size in 1..=4 {
+            let reader =
+                ArrowGpkgAttributeReader::new(&gpkg, "attrs", batch_size)?.with_primary_key();
+            let schema = reader.schema();
+            assert_eq!(schema.field(0), &Field::new("code", DataType::Int64, false));
+            assert_eq!(schema.field(1), &Field::new("name", DataType::Utf8, true));
+
+            let mut ids: Vec<i64> = Vec::new();
+            let mut names = Vec::new();
+            for batch in reader {
+                let batch = batch?;
+                assert_eq!(batch.schema(), schema);
+                let id = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                ids.extend(id.unwrap().values());
+                let name = batch.column(1).as_any().downcast_ref::<StringArray>();
+                names.extend(name.unwrap().iter().flatten().map(str::to_string));
+            }
+            assert_eq!(ids, [-5, 10, 20]);
+            assert_eq!(names, ["a", "b", "c"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn with_primary_key_rejects_non_integer_keys() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier)
+             VALUES ('attrs', 'attributes', 'attrs');
+             CREATE TABLE attrs (code TEXT PRIMARY KEY, name TEXT);
+             INSERT INTO attrs VALUES ('x', 'a');",
+        )?;
+
+        let mut reader = ArrowGpkgAttributeReader::new(&gpkg, "attrs", 10)?;
+        assert_eq!(reader.next().unwrap()?.num_columns(), 1);
+
+        let mut reader = ArrowGpkgAttributeReader::new(&gpkg, "attrs", 10)?.with_primary_key();
+        let err = reader.next().unwrap().expect_err("not an integer");
+        let arrow_schema::ArrowError::ExternalError(err) = err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(GpkgError::NonIntegerPrimaryKey { column, .. }) if column == "code"
+            ),
+            "{err:?}"
         );
         Ok(())
     }

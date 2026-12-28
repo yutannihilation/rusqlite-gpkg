@@ -7,7 +7,7 @@ use geoarrow_schema::WkbType;
 
 use crate::{
     ColumnSpec, Gpkg, GpkgError, GpkgLayer,
-    gpkg::{PagedQuery, gpkg_geometry_to_wkb_bytes},
+    gpkg::{PagedQuery, gpkg_geometry_to_wkb_bytes, read_id},
     ogc_sql::sql_select_features,
 };
 
@@ -17,8 +17,14 @@ use crate::{
 /// [`ArrowGpkgReader::new`] and then iterate to receive batches of features.
 /// The reader holds a prepared `rusqlite::Statement`, so it borrows the `Gpkg`
 /// that created it and must not outlive that `Gpkg`.
+///
+/// The record batches contain the property columns, followed by the geometry column. Call
+/// [`with_primary_key`][Self::with_primary_key] to get the primary key as well.
 pub struct ArrowGpkgReader<'a> {
     query: PagedQuery<'a>,
+    primary_key_column: String,
+    /// Whether the record batches contain the primary key.
+    reads_primary_key: bool,
     property_columns: Vec<ColumnSpec>,
     /// The type of the geometry columns, with the CRS of the layer.
     wkb_type: WkbType,
@@ -58,6 +64,39 @@ impl<'a> ArrowGpkgReader<'a> {
         Ok(Self::new_inner(query, &layer, wkb_type, batch_size))
     }
 
+    /// Add the primary key to the record batches, as the first column.
+    ///
+    /// The column has the name of the primary key column of the layer (usually `fid`), and is a
+    /// non-nullable `Int64`. The other columns stay as they are, so the geometry is still the last
+    /// one. Call this before reading the first batch, because it changes the schema.
+    ///
+    /// If a primary key is not an integer (e.g., text), reading the batch returns
+    /// [`GpkgError::NonIntegerPrimaryKey`]. Without this method, such a layer can be read.
+    ///
+    /// The Arrow writers don't take the column for the primary key: they create a `fid` column of
+    /// their own, so writing a batch that already has a `fid` column fails. Drop or rename the
+    /// column first.
+    ///
+    /// ```no_run
+    /// use rusqlite_gpkg::{ArrowGpkgReader, Gpkg};
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let reader = ArrowGpkgReader::new(&gpkg, "points", 1024)?.with_primary_key();
+    /// for batch in reader {
+    ///     let batch = batch?;
+    ///     let _ids = batch.column(0);
+    /// }
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn with_primary_key(mut self) -> Self {
+        if !self.reads_primary_key {
+            self.reads_primary_key = true;
+            self.schema_ref =
+                super::prepend_primary_key(&self.schema_ref, &self.primary_key_column);
+        }
+        self
+    }
+
     pub(crate) fn new_inner(
         query: PagedQuery<'a>,
         layer: &GpkgLayer,
@@ -73,6 +112,8 @@ impl<'a> ArrowGpkgReader<'a> {
         Self {
             query,
             batch_size: batch_size as usize,
+            primary_key_column: layer.primary_key_column().to_string(),
+            reads_primary_key: false,
             property_columns: layer.property_columns().to_vec(),
             wkb_type,
             end_or_invalid_state: false,
@@ -154,6 +195,9 @@ impl<'a> ArrowGpkgReader<'a> {
 
         GpkgRecordBatchBuilder {
             schema_ref: self.schema_ref.clone(),
+            primary_key_builder: self
+                .reads_primary_key
+                .then(|| arrow_array::builder::Int64Builder::with_capacity(self.batch_size)),
             builders,
             geo_builder: super::wkb_builder(&self.wkb_type, self.batch_size),
         }
@@ -300,12 +344,18 @@ impl GpkgArrayBuilder {
 
 struct GpkgRecordBatchBuilder {
     pub(crate) schema_ref: SchemaRef,
+    /// `None` if the primary key is not read.
+    pub(crate) primary_key_builder: Option<arrow_array::builder::Int64Builder>,
     pub(crate) builders: Vec<GpkgArrayBuilder>,
     pub(crate) geo_builder: WkbBuilder<i32>,
 }
 
 impl GpkgRecordBatchBuilder {
     pub(crate) fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
+        if let Some(builder) = &mut self.primary_key_builder {
+            builder.append_value(read_id(row, 1)?);
+        }
+
         for (i, builder) in self.builders.iter_mut().enumerate() {
             let column_index = i + 2;
             match row.get::<usize, rusqlite::types::Value>(column_index) {
@@ -320,28 +370,28 @@ impl GpkgRecordBatchBuilder {
     }
 
     fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let mut columns: Vec<ArrayRef> = self
-            .builders
-            .into_iter()
-            .map(|b| match b {
-                GpkgArrayBuilder::Boolean(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Varchar(mut builder) | GpkgArrayBuilder::Other(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Double(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Integer(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Blob(mut builder) => {
-                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
-                }
-                GpkgArrayBuilder::Geometry(builder) => builder.finish().into_array_ref(),
-            })
-            .collect();
+        let primary_key = self
+            .primary_key_builder
+            .map(|mut builder| arrow_array::builder::ArrayBuilder::finish(&mut builder));
+        let properties = self.builders.into_iter().map(|b| match b {
+            GpkgArrayBuilder::Boolean(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            GpkgArrayBuilder::Varchar(mut builder) | GpkgArrayBuilder::Other(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            GpkgArrayBuilder::Double(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            GpkgArrayBuilder::Integer(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            GpkgArrayBuilder::Blob(mut builder) => {
+                arrow_array::builder::ArrayBuilder::finish(&mut builder)
+            }
+            GpkgArrayBuilder::Geometry(builder) => builder.finish().into_array_ref(),
+        });
+        let mut columns: Vec<ArrayRef> = primary_key.into_iter().chain(properties).collect();
         columns.push(self.geo_builder.finish().into_array_ref());
 
         Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
@@ -385,13 +435,16 @@ mod tests {
     use crate::gpkg::Gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
-    use arrow_array::{BooleanArray, Float64Array, Int64Array, StringArray};
-    use arrow_schema::DataType;
+    use arrow_array::{
+        BooleanArray, Float64Array, Int64Array, RecordBatch, RecordBatchReader, StringArray,
+    };
+    use arrow_schema::{DataType, Field, Schema};
     use geo_types::Point;
     use geoarrow_array::GeoArrowArrayAccessor;
     use geoarrow_array::array::WkbArray;
     use geoarrow_schema::error::GeoArrowError;
     use rusqlite::config::DbConfig;
+    use std::sync::Arc;
     use wkb::reader::GeometryType;
 
     #[test]
@@ -760,6 +813,95 @@ mod tests {
                 .properties()
                 .iter()
                 .eq(params![10.5, false, "2"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn with_primary_key_adds_it_as_the_first_column() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_test_layer(&gpkg)?;
+        for i in 0..5 {
+            layer.insert(Point::new(f64::from(i), 0.0), params![true, "a", 0.5, i])?;
+        }
+        // Make the ids differ from the positions of the rows.
+        gpkg.conn
+            .execute("DELETE FROM arrow_points WHERE fid = 2", [])?;
+
+        let default_schema = ArrowGpkgReader::new(&gpkg, "arrow_points", 2)?.schema();
+        for batch_size in 1..=5 {
+            // Calling it twice adds only one column.
+            let reader = ArrowGpkgReader::new(&gpkg, "arrow_points", batch_size)?
+                .with_primary_key()
+                .with_primary_key();
+            let schema = reader.schema();
+            assert_eq!(schema.field(0), &Field::new("fid", DataType::Int64, false));
+            assert_eq!(schema.fields()[1..], default_schema.fields()[..]);
+
+            let mut ids: Vec<i64> = Vec::new();
+            let mut counts: Vec<i64> = Vec::new();
+            for batch in reader {
+                let batch = batch?;
+                assert_eq!(batch.schema(), schema);
+                let int_column = |i: usize| batch.column(i).as_any().downcast_ref::<Int64Array>();
+                ids.extend(int_column(0).unwrap().values());
+                counts.extend(int_column(4).unwrap().values());
+                WkbArray::try_from((batch.column(5).as_ref(), schema.field(5)))?;
+            }
+            assert_eq!(ids, [1, 3, 4, 5]);
+            assert_eq!(counts, [0, 2, 3, 4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn with_primary_key_rejects_non_integer_keys() -> Result<()> {
+        for key in [Some("a"), None] {
+            let gpkg = Gpkg::open_in_memory()?;
+            create_layer_with_text_primary_key(&gpkg, &[key])?;
+            let mut reader = ArrowGpkgReader::new(&gpkg, "points", 10)?.with_primary_key();
+            let err = reader.next().expect("an item").expect_err("not an integer");
+            let arrow_schema::ArrowError::ExternalError(err) = err else {
+                panic!("{err:?}");
+            };
+            assert!(
+                matches!(
+                    err.downcast_ref(),
+                    Some(GpkgError::NonIntegerPrimaryKey { column, .. }) if column == "code"
+                ),
+                "{err:?}"
+            );
+            assert!(reader.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_with_primary_key_is_written_after_renaming_it() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_test_layer(&gpkg)?;
+        layer.insert(Point::new(1.0, 2.0), params![true, "a", 0.5, 7])?;
+        let mut reader = ArrowGpkgReader::new(&gpkg, "arrow_points", 10)?.with_primary_key();
+        let batch = reader.next().expect("one batch")?;
+
+        // The column conflicts with the primary key of the new layer.
+        let err = crate::ArrowGpkgWriter::new(&gpkg, "copy")?
+            .write(&batch)
+            .expect_err("duplicate column");
+        assert!(err.to_string().contains("duplicate column name"), "{err}");
+
+        let schema = batch.schema();
+        let mut fields = schema.fields().to_vec();
+        fields[0] = Arc::new(schema.field(0).clone().with_name("original_fid"));
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema, batch.columns().to_vec())?;
+        crate::ArrowGpkgWriter::new(&gpkg, "copy")?.write(&batch)?;
+        let features = gpkg.get_layer("copy")?.features()?;
+        assert!(
+            features[0]
+                .properties()
+                .iter()
+                .eq(params![1, true, "a", 0.5, 7])
         );
         Ok(())
     }

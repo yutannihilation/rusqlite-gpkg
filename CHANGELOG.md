@@ -5,6 +5,7 @@
 
 ### Added
 
+- `ArrowGpkgReader::with_primary_key()` and `ArrowGpkgAttributeReader::with_primary_key()` add the primary key to the record batches, as the first column. It is a non-nullable `Int64`. By default, the record batches still don't contain it (#105).
 - Spatial queries and layer statistics (#111).
   - `GpkgLayer::features_in_bbox()` returns the features whose bounding box intersects a box, `[min_x, min_y, max_x, max_y]`. It finds them through the R-tree spatial index. `for_each_feature_in_bbox()` and `try_for_each_feature_in_bbox()` visit them without collecting them.
   - `GpkgLayer::feature_count()` returns the number of features, and `GpkgLayer::extent()` the bounding box of all of them.
