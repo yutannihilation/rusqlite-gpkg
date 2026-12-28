@@ -154,9 +154,8 @@ impl GpkgLayer {
         G: GeometryTrait<T = f64>,
         P: IntoIterator<Item = &'p Value>,
     {
-        self.write_row(properties, None, || {
-            geometry_to_gpkg_geometry(&geometry, self.srs_id)
-        })
+        let geom = geometry_to_gpkg_geometry(&geometry, self.srs_id)?;
+        self.write_row(geom, properties, None)
     }
 
     /// Insert a feature with WKB geometry and ordered property values.
@@ -191,7 +190,8 @@ impl GpkgLayer {
     where
         P: IntoIterator<Item = &'p Value>,
     {
-        self.write_row(properties, None, || wkb_to_gpkg_geometry(wkb, self.srs_id))
+        let geom = wkb_to_gpkg_geometry(wkb, self.srs_id)?;
+        self.write_row(geom, properties, None)
     }
 
     /// Update the feature with geometry and ordered property values.
@@ -211,9 +211,8 @@ impl GpkgLayer {
         G: GeometryTrait<T = f64>,
         P: IntoIterator<Item = &'p Value>,
     {
-        self.write_row(properties, Some(id), || {
-            geometry_to_gpkg_geometry(&geometry, self.srs_id)
-        })
+        let geom = geometry_to_gpkg_geometry(&geometry, self.srs_id)?;
+        self.write_row(geom, properties, Some(id))
     }
 
     /// Update the feature with WKB geometry and ordered property values.
@@ -236,19 +235,13 @@ impl GpkgLayer {
     where
         P: IntoIterator<Item = &'p Value>,
     {
-        self.write_row(properties, Some(id), || {
-            wkb_to_gpkg_geometry(wkb, self.srs_id)
-        })
+        let geom = wkb_to_gpkg_geometry(wkb, self.srs_id)?;
+        self.write_row(geom, properties, Some(id))
     }
 
     /// Update the feature if `id` is given; otherwise, insert a new one.
-    /// `encode_geometry` is called only after the other arguments are checked.
-    fn write_row<'p, P>(
-        &self,
-        properties: P,
-        id: Option<i64>,
-        encode_geometry: impl FnOnce() -> Result<Vec<u8>>,
-    ) -> Result<()>
+    /// `geom` is a GeoPackage geometry.
+    fn write_row<'p, P>(&self, geom: Vec<u8>, properties: P, id: Option<i64>) -> Result<()>
     where
         P: IntoIterator<Item = &'p Value>,
     {
@@ -265,7 +258,7 @@ impl GpkgLayer {
             Some(_) => &self.update_sql,
             None => &self.insert_sql,
         };
-        let params = params_from_geom_and_properties(encode_geometry()?, properties, id);
+        let params = params_from_geom_and_properties(geom, properties, id);
         let mut stmt = self.conn.prepare_cached(sql)?;
         stmt.execute(params)?;
         Ok(())

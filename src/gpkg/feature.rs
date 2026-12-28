@@ -163,6 +163,7 @@ where
     wkb::writer::write_geometry(&mut geom, geometry, &Default::default())?;
     // The writer can produce WKB that can't be read back (e.g. for a rect with
     // Z, or for too deeply nested collections), so check it before storing it.
+    // Otherwise, it would make the rebuild of the spatial index fail later.
     Wkb::try_new(&geom[GPKG_HEADER_SIZE..])?;
     Ok(geom)
 }
