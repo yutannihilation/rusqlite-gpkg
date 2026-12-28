@@ -484,6 +484,58 @@ FROM gpkg_spatial_ref_sys
 WHERE srs_id = ?1
 ";
 
+/// Register an EPSG code with its WKT2. [`ensure_crs_wkt_extension`] must be called before this.
+#[cfg(feature = "arrow")]
+pub(crate) const SQL_INSERT_EPSG_SRS_WITH_WKT2: &str = "
+INSERT INTO gpkg_spatial_ref_sys
+  (srs_name, srs_id, organization, organization_coordsys_id, definition, description, definition_12_063)
+VALUES
+  (?1, ?2, 'EPSG', ?2, 'undefined', ?1, ?3)
+";
+
+/// Add the `definition_12_063` column, which holds WKT2, to `gpkg_spatial_ref_sys`, unless the
+/// table already has it.
+///
+/// cf. <https://www.geopackage.org/spec140/index.html#extension_crs_wkt>
+#[cfg(feature = "arrow")]
+pub(crate) fn ensure_crs_wkt_extension(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gpkg_spatial_ref_sys') \
+         WHERE name = 'definition_12_063' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+
+    // SQLite requires a default value to add a NOT NULL column.
+    conn.execute_batch(
+        "ALTER TABLE gpkg_spatial_ref_sys \
+         ADD COLUMN definition_12_063 TEXT NOT NULL DEFAULT 'undefined'",
+    )?;
+    // The extension requires a definition of EPSG:4326, which every GeoPackage has.
+    if let Ok(wkt2) = epsg_utils::epsg_to_wkt2(4326) {
+        conn.execute(
+            "UPDATE gpkg_spatial_ref_sys SET definition_12_063 = ?1 \
+             WHERE organization = 'EPSG' COLLATE NOCASE AND organization_coordsys_id = 4326",
+            [wkt2],
+        )?;
+    }
+
+    if !table_exists(conn, "gpkg_extensions")? {
+        conn.execute_batch(SQL_GPKG_EXTENSIONS)?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO gpkg_extensions \
+           (table_name, column_name, extension_name, definition, scope) \
+         VALUES ('gpkg_spatial_ref_sys', 'definition_12_063', 'gpkg_crs_wkt', \
+           'http://www.geopackage.org/spec/#extension_crs_wkt', 'read-write')",
+        [],
+    )?;
+    Ok(())
+}
+
 // This is a bit horrible part. gpkg_spatial_ref_sys requires the WKT of the SRS, but we don't have a good source for this.
 // Adding 4326 is easy, but what should I do to support other SRS?
 fn register_default_srs_ids(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
