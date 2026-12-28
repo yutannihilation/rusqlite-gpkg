@@ -71,7 +71,7 @@ impl<'a> ArrowGpkgReader<'a> {
     /// one. Call this before reading the first batch, because it changes the schema.
     ///
     /// If a primary key is not an integer (e.g., text), reading the batch returns
-    /// [`GpkgError::NonIntegerPrimaryKey`]. Without this method, such a layer can be read.
+    /// [`GpkgError::NonIntegerPrimaryKey`].
     ///
     /// The Arrow writers don't take the column for the primary key: they create a `fid` column of
     /// their own, so writing a batch that already has a `fid` column fails. Drop or rename the
@@ -370,29 +370,32 @@ impl GpkgRecordBatchBuilder {
     }
 
     fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let primary_key = self
-            .primary_key_builder
-            .map(|mut builder| arrow_array::builder::ArrayBuilder::finish(&mut builder));
-        let properties = self.builders.into_iter().map(|b| match b {
-            GpkgArrayBuilder::Boolean(mut builder) => {
-                arrow_array::builder::ArrayBuilder::finish(&mut builder)
-            }
-            GpkgArrayBuilder::Varchar(mut builder) | GpkgArrayBuilder::Other(mut builder) => {
-                arrow_array::builder::ArrayBuilder::finish(&mut builder)
-            }
-            GpkgArrayBuilder::Double(mut builder) => {
-                arrow_array::builder::ArrayBuilder::finish(&mut builder)
-            }
-            GpkgArrayBuilder::Integer(mut builder) => {
-                arrow_array::builder::ArrayBuilder::finish(&mut builder)
-            }
-            GpkgArrayBuilder::Blob(mut builder) => {
-                arrow_array::builder::ArrayBuilder::finish(&mut builder)
-            }
-            GpkgArrayBuilder::Geometry(builder) => builder.finish().into_array_ref(),
-        });
-        let mut columns: Vec<ArrayRef> = primary_key.into_iter().chain(properties).collect();
+        let mut columns: Vec<ArrayRef> = self
+            .builders
+            .into_iter()
+            .map(|b| match b {
+                GpkgArrayBuilder::Boolean(mut builder) => {
+                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
+                }
+                GpkgArrayBuilder::Varchar(mut builder) | GpkgArrayBuilder::Other(mut builder) => {
+                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
+                }
+                GpkgArrayBuilder::Double(mut builder) => {
+                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
+                }
+                GpkgArrayBuilder::Integer(mut builder) => {
+                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
+                }
+                GpkgArrayBuilder::Blob(mut builder) => {
+                    arrow_array::builder::ArrayBuilder::finish(&mut builder)
+                }
+                GpkgArrayBuilder::Geometry(builder) => builder.finish().into_array_ref(),
+            })
+            .collect();
         columns.push(self.geo_builder.finish().into_array_ref());
+        if let Some(mut builder) = self.primary_key_builder {
+            columns.insert(0, Arc::new(builder.finish()));
+        }
 
         Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
     }
@@ -444,6 +447,7 @@ mod tests {
     use geoarrow_array::array::WkbArray;
     use geoarrow_schema::error::GeoArrowError;
     use rusqlite::config::DbConfig;
+    use std::error::Error;
     use std::sync::Arc;
     use wkb::reader::GeometryType;
 
@@ -861,12 +865,9 @@ mod tests {
             create_layer_with_text_primary_key(&gpkg, &[key])?;
             let mut reader = ArrowGpkgReader::new(&gpkg, "points", 10)?.with_primary_key();
             let err = reader.next().expect("an item").expect_err("not an integer");
-            let arrow_schema::ArrowError::ExternalError(err) = err else {
-                panic!("{err:?}");
-            };
             assert!(
                 matches!(
-                    err.downcast_ref(),
+                    err.source().and_then(|e| e.downcast_ref()),
                     Some(GpkgError::NonIntegerPrimaryKey { column, .. }) if column == "code"
                 ),
                 "{err:?}"

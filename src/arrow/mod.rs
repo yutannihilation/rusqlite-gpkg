@@ -137,8 +137,9 @@ fn prepend_primary_key(
         // A NULL is an error, as for the ID of a feature.
         false,
     );
-    let fields = std::iter::once(Arc::new(primary_key)).chain(schema.fields().iter().cloned());
-    Arc::new(arrow_schema::Schema::new(fields.collect::<Vec<_>>()))
+    let mut fields = schema.fields().to_vec();
+    fields.insert(0, Arc::new(primary_key));
+    Arc::new(arrow_schema::Schema::new(fields))
 }
 
 /// The GeoPackage type to store an Arrow type as, or `None` if the Arrow type is not supported.
