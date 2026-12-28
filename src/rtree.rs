@@ -12,6 +12,8 @@
 //! The module is still needed to create the virtual table and to use the index
 //! afterwards.
 //!
+//! `docs/rtree.md` explains all of this at more length, with figures.
+//!
 //! # How SQLite stores an R-tree
 //!
 //! For the R-tree `rtree(id, minx, maxx, miny, maxy)` named `<r>`:
