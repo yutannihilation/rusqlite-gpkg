@@ -97,6 +97,7 @@
   - `HybridVfsHandle::replace_writer()` now drops the files that the VFS holds in memory, so that opening the same filename again writes a complete file to the new writer. A `Gpkg` that is still alive can no longer be used after it.
   - Several connections can now open the same new file at once. Previously, all but one could fail.
 - `ArrowGpkgWriter` now takes only a column with a GeoArrow extension type as the geometry column. Previously, it took the first column with any extension type, so a batch with, for example, an `arrow.json` column before the geometry column could not be written. The encodings that are not supported (`geoarrow.wkt` and `geoarrow.box`) are now reported from the schema, before the layer is created; previously, a batch without rows created an empty layer (#92).
+- `ArrowGpkgWriter` now returns `GpkgError::UnsupportedCrs` for an EPSG code that is neither known to `epsg-utils` nor registered in `gpkg_spatial_ref_sys`. Previously, any number was registered as an EPSG code. For a known code, it now stores the WKT2 in the `definition_12_063` column, which it adds if needed (the `gpkg_crs_wkt` extension). Previously, the only definition was `undefined` (#94).
 
 ## [v0.0.8] (2026-05-02)
 

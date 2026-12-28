@@ -484,8 +484,51 @@ FROM gpkg_spatial_ref_sys
 WHERE srs_id = ?1
 ";
 
-// This is a bit horrible part. gpkg_spatial_ref_sys requires the WKT of the SRS, but we don't have a good source for this.
-// Adding 4326 is easy, but what should I do to support other SRS?
+// Used by `Gpkg::register_epsg_srs()`, which adds the definition_12_063 column if needed.
+#[cfg(feature = "arrow")]
+pub(crate) const SQL_INSERT_EPSG_SRS_WITH_WKT2: &str = "
+INSERT INTO gpkg_spatial_ref_sys
+  (srs_name, srs_id, organization, organization_coordsys_id, definition, description, definition_12_063)
+VALUES
+  (?1, ?2, 'EPSG', ?2, 'undefined', ?1, ?3)
+";
+
+/// Add the `definition_12_063` column, which holds WKT2, to `gpkg_spatial_ref_sys`, unless the
+/// table already has it.
+///
+/// cf. <https://www.geopackage.org/spec140/index.html#extension_crs_wkt>
+#[cfg(feature = "arrow")]
+pub(crate) fn ensure_crs_wkt_extension(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    if conn.column_exists(None, "gpkg_spatial_ref_sys", "definition_12_063")? {
+        return Ok(());
+    }
+
+    // SQLite requires a default value to add a NOT NULL column.
+    conn.execute_batch(
+        "ALTER TABLE gpkg_spatial_ref_sys \
+         ADD COLUMN definition_12_063 TEXT NOT NULL DEFAULT 'undefined'",
+    )?;
+    // The extension requires a definition of EPSG:4326, which every GeoPackage has.
+    let wkt2 = epsg_utils::epsg_to_wkt2(4326).expect("epsg-utils must know EPSG:4326");
+    conn.execute(
+        "UPDATE gpkg_spatial_ref_sys SET definition_12_063 = ?1 \
+         WHERE organization = 'EPSG' COLLATE NOCASE AND organization_coordsys_id = 4326",
+        [wkt2],
+    )?;
+
+    let (extension_name, definition) = EXTENSION_CRS_WKT;
+    register_extension(
+        conn,
+        "gpkg_spatial_ref_sys",
+        "definition_12_063",
+        extension_name,
+        definition,
+    )
+}
+
+// The definition column requires WKT1, but we don't have a good source for this except for 4326.
+// Other SRSs are registered by the user with `Gpkg::register_srs()`, or by `ArrowGpkgWriter`,
+// which has only WKT2 (see `ensure_crs_wkt_extension()`).
 fn register_default_srs_ids(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     const EPSG4326_WKT: &str = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AXIS["Latitude",NORTH],AXIS["Longitude",EAST],AUTHORITY["EPSG","4326"]]"#;
 
@@ -939,12 +982,13 @@ pub(crate) fn ensure_tile_metadata_tables(conn: &rusqlite::Connection) -> rusqli
     Ok(())
 }
 
-// Declare an extension on the tile_data column of a tile pyramid table, unless
-// it is already declared. gpkg_extensions is required only when a GeoPackage
+// Declare a read-write extension on a column of a table, unless it is already
+// declared. gpkg_extensions is required only when a GeoPackage
 // uses an extension, so a file written by another tool may lack it.
-pub(crate) fn register_tile_extension(
+pub(crate) fn register_extension(
     conn: &rusqlite::Connection,
     table: &str,
+    column: &str,
     extension_name: &str,
     definition: &str,
 ) -> rusqlite::Result<()> {
@@ -953,14 +997,21 @@ pub(crate) fn register_tile_extension(
     }
     conn.execute(
         "INSERT INTO gpkg_extensions (table_name, column_name, extension_name, definition, scope) \
-         SELECT ?1, 'tile_data', ?2, ?3, 'read-write' \
+         SELECT ?1, ?2, ?3, ?4, 'read-write' \
          WHERE NOT EXISTS (\
            SELECT 1 FROM gpkg_extensions \
-           WHERE table_name = ?1 COLLATE NOCASE AND column_name = 'tile_data' AND extension_name = ?2)",
-        rusqlite::params![table, extension_name, definition],
+           WHERE table_name = ?1 COLLATE NOCASE AND column_name = ?2 AND extension_name = ?3)",
+        rusqlite::params![table, column, extension_name, definition],
     )?;
     Ok(())
 }
+
+// cf. https://www.geopackage.org/spec140/index.html#extension_crs_wkt
+#[cfg(feature = "arrow")]
+pub(crate) const EXTENSION_CRS_WKT: (&str, &str) = (
+    "gpkg_crs_wkt",
+    "http://www.geopackage.org/spec/#extension_crs_wkt",
+);
 
 // cf. https://www.geopackage.org/spec140/index.html#extension_zoom_other_intervals
 pub(crate) const EXTENSION_ZOOM_OTHER: (&str, &str) = (

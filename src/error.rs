@@ -150,7 +150,8 @@ pub enum GpkgError {
     #[cfg(feature = "arrow")]
     UnsupportedGeometryEncoding { column: String, encoding: String },
     /// The `srs_id` cannot be determined from the CRS of a GeoArrow geometry column, because the
-    /// CRS is malformed, or is identified by neither an EPSG code nor `OGC:CRS84`.
+    /// CRS is malformed, or is identified by neither an EPSG code nor `OGC:CRS84`. Or, the EPSG
+    /// code is unknown and not registered in `gpkg_spatial_ref_sys`.
     #[cfg(feature = "arrow")]
     UnsupportedCrs { reason: String },
     /// The called method writes to the GeoPackage, but the connection is read-only (e.g., it was

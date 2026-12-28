@@ -5,8 +5,8 @@ use super::transaction::Transaction;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     EXTENSION_WEBP, SQL_SELECT_GPKG_CONTENTS_EXTENT, SQL_UPDATE_GPKG_CONTENTS_EXTENT,
-    register_tile_extension, sql_delete_tile, sql_insert_tile, sql_select_tile,
-    sql_select_tile_indices, sql_update_tile,
+    register_extension, sql_delete_tile, sql_insert_tile, sql_select_tile, sql_select_tile_indices,
+    sql_update_tile,
 };
 use crate::types::{TileFormat, TileMatrix, TileMatrixSet};
 use rusqlite::OptionalExtension;
@@ -446,7 +446,13 @@ impl GpkgTilePyramid {
             // The extension row and the tile must be written together.
             let tx = Transaction::begin(&self.conn)?;
             let (extension_name, definition) = EXTENSION_WEBP;
-            register_tile_extension(&tx, &self.table_name, extension_name, definition)?;
+            register_extension(
+                &tx,
+                &self.table_name,
+                "tile_data",
+                extension_name,
+                definition,
+            )?;
             write(&tx)?;
             tx.commit()?;
         } else {

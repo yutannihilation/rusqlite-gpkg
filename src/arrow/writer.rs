@@ -42,12 +42,14 @@ use crate::types::{DimensionSpec, GeometryTypeSpec};
 /// If there is a CRS but its EPSG code cannot be resolved, layer creation will fail.
 /// A geometry column without a CRS gets the srs_id 0 (undefined geographic SRS).
 ///
-/// **Caveat:** When the writer auto-registers a new SRS entry in
-/// `gpkg_spatial_ref_sys`, the `definition` column is set to `"undefined"`.
-/// The GeoPackage spec requires WKT1 in this column, but this crate does not
-/// currently have a WKT1 source for arbitrary EPSG codes. The default
-/// EPSG:4326 entry (registered at GeoPackage creation) does include a proper
-/// WKT1 definition.
+/// If the srs_id is not in `gpkg_spatial_ref_sys`, the writer registers it as an EPSG
+/// code. Its WKT2 is stored in the `definition_12_063` column, which the writer adds
+/// if needed (the `gpkg_crs_wkt` extension of GeoPackage). The `definition` column is
+/// for WKT1, which this crate cannot generate, so it is set to `"undefined"`.
+///
+/// If [`epsg_utils`] does not know the code, [`write`][Self::write] returns
+/// [`GpkgError::UnsupportedCrs`]. To use such an SRS, register it with
+/// [`Gpkg::register_srs`] first.
 ///
 /// The layer is created with Z and M prohibited. When the first geometry with Z
 /// (or M) is written, Z (or M) of the layer becomes optional.
@@ -179,18 +181,17 @@ impl<'a> ArrowGpkgWriter<'a> {
             return Ok(());
         }
 
-        // A negative SRID, such as -1 (undefined Cartesian SRS), is not an EPSG code.
-        if srs_id < 0 {
+        // 0 and -1 are the undefined SRSs, and a negative SRID is not an EPSG code.
+        if srs_id <= 0 {
             return Err(GpkgError::MissingSpatialRefSysId { srs_id });
         }
 
-        // GeoPackage requires a definition but we don't have a WKT1 source;
-        // "undefined" is permitted by the spec for non-built-in SRS entries.
-        let definition = "undefined";
-        let name = format!("EPSG:{srs_id}");
-        self.gpkg
-            .register_srs(&name, srs_id, "EPSG", srs_id, definition, &name)?;
-        Ok(())
+        let wkt2 = epsg_utils::epsg_to_wkt2(srs_id).map_err(|_| {
+            unsupported_crs(format!(
+                "unknown EPSG code {srs_id}; register it with Gpkg::register_srs() to use it"
+            ))
+        })?;
+        self.gpkg.register_epsg_srs(srs_id, wkt2)
     }
 
     /// Insert the rows. This must be called in a transaction, so that a failure
@@ -1398,6 +1399,93 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()?;
             assert_eq!(indexed, [1]);
         }
+        Ok(())
+    }
+
+    fn make_epsg_batch(code: u32) -> RecordBatch {
+        let field = super::super::wkb_geometry_field("geom", code);
+        let schema = Arc::new(Schema::new(vec![field]));
+        RecordBatch::try_new(schema, vec![make_wkb_array(&[(1.0, 2.0)])]).unwrap()
+    }
+
+    fn definitions(gpkg: &Gpkg, srs_id: i32) -> Result<(String, String)> {
+        Ok(gpkg.conn.query_row(
+            "SELECT definition, definition_12_063 FROM gpkg_spatial_ref_sys WHERE srs_id = ?1",
+            [srs_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    fn count_crs_wkt_extension(gpkg: &Gpkg) -> Result<i64> {
+        Ok(gpkg.conn.query_row(
+            "SELECT count(*) FROM gpkg_extensions \
+             WHERE table_name = 'gpkg_spatial_ref_sys' AND column_name = 'definition_12_063' \
+             AND extension_name = 'gpkg_crs_wkt' AND scope = 'read-write'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    #[test]
+    fn write_registers_epsg_code_with_wkt2() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        // An SRS that is already registered doesn't need the extension.
+        ArrowGpkgWriter::new(&gpkg, "a")?.write(&make_epsg_batch(4326))?;
+        assert_eq!(count_crs_wkt_extension(&gpkg)?, 0);
+
+        ArrowGpkgWriter::new(&gpkg, "b")?.write(&make_epsg_batch(6678))?;
+        ArrowGpkgWriter::new(&gpkg, "c")?.write(&make_epsg_batch(3857))?;
+        assert_eq!(count_crs_wkt_extension(&gpkg)?, 1);
+
+        // 4326 existed before the column was added, and keeps its WKT1.
+        for (code, has_wkt1) in [(6678, false), (3857, false), (4326, true)] {
+            let (definition, wkt2) = definitions(&gpkg, code)?;
+            assert_eq!(definition != "undefined", has_wkt1);
+            let crs = epsg_utils::parse_wkt2(&wkt2).expect("valid WKT2");
+            assert_eq!(crs.to_epsg(), Some(code));
+        }
+        for srs_id in [0, -1] {
+            assert_eq!(definitions(&gpkg, srs_id)?.1, "undefined");
+        }
+
+        // register_srs() still works with the additional column.
+        gpkg.register_srs("custom", 100_000, "NONE", 100_000, "LOCAL_CS[]", "custom")?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_registers_epsg_code_in_existing_definition_column() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        // The table of a file by another tool, whose column has no default value.
+        gpkg.conn.execute_batch(
+            "DROP TABLE gpkg_spatial_ref_sys;
+             CREATE TABLE gpkg_spatial_ref_sys (
+               srs_name TEXT NOT NULL,
+               srs_id INTEGER NOT NULL PRIMARY KEY,
+               organization TEXT NOT NULL,
+               organization_coordsys_id INTEGER NOT NULL,
+               definition TEXT NOT NULL,
+               description TEXT,
+               definition_12_063 TEXT NOT NULL
+             );",
+        )?;
+        ArrowGpkgWriter::new(&gpkg, "a")?.write(&make_epsg_batch(6678))?;
+        assert!(definitions(&gpkg, 6678)?.1.starts_with("PROJCRS["));
+        Ok(())
+    }
+
+    #[test]
+    fn write_rejects_unknown_epsg_code_unless_registered() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let batch = make_epsg_batch(999_999);
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        let result = writer.write(&batch);
+        assert!(matches!(result, Err(GpkgError::UnsupportedCrs { .. })));
+        assert!(gpkg.list_layers()?.is_empty());
+
+        gpkg.register_srs("custom", 999_999, "EPSG", 999_999, "undefined", "custom")?;
+        writer.write(&batch)?;
+        assert_eq!(gpkg.get_layer("points")?.srs_id(), 999_999);
         Ok(())
     }
 
