@@ -191,6 +191,17 @@ pub enum GeometryTypeSpec {
     /// Geometries of this type. Note that `GeometryType::GeometryCollection`
     /// means geometry collections (`GEOMETRYCOLLECTION`), not any type.
     Only(GeometryType),
+    /// A type that this crate does not support, such as the curve types of
+    /// GeoPackage (`CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`,
+    /// `MULTICURVE`, `MULTISURFACE`, `CURVE`, and `SURFACE`).
+    ///
+    /// The properties of such a layer can be read as usual. Reading a geometry
+    /// returns [`GpkgError::UnsupportedGeometryType`] if it is actually a
+    /// curve. It does not have to be: a `MULTISURFACE` layer can also contain
+    /// multipolygons, for example.
+    ///
+    /// This is only for reading: a layer cannot be created with this type.
+    Other,
 }
 
 impl From<GeometryType> for GeometryTypeSpec {
@@ -1089,7 +1100,7 @@ impl<'a> TryFrom<&'a Value> for Wkb<'a> {
                 if bytes.len() >= 4 && bytes[0] == 0x47 && bytes[1] == 0x50 {
                     return crate::gpkg::gpkg_geometry_to_wkb(bytes);
                 }
-                Ok(Wkb::try_new(bytes)?)
+                crate::gpkg::parse_wkb(bytes)
             }
             _ => Err(invalid_type("Wkb", value)),
         }

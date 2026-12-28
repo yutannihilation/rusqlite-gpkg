@@ -23,7 +23,9 @@ pub enum GpkgError {
     #[cfg(feature = "image")]
     #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
     Image(image::ImageError),
-    /// A geometry type in metadata or WKB is not supported.
+    /// The type of a geometry is not supported (e.g., a curve), or a layer cannot be created
+    /// with the geometry type
+    /// ([`GeometryTypeSpec::Other`](crate::GeometryTypeSpec::Other)).
     UnsupportedGeometryType(String),
     /// A table cannot be created with a column of this type, because GeoPackage has no such
     /// type ([`ColumnType::Other`](crate::ColumnType::Other)).

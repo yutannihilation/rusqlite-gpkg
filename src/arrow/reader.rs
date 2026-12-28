@@ -7,7 +7,7 @@ use geoarrow_schema::WkbType;
 
 use crate::{
     ColumnSpec, Gpkg, GpkgError, ValueRef,
-    gpkg::{PagedQuery, gpkg_geometry_to_wkb_bytes, read_value},
+    gpkg::{PagedQuery, ensure_supported_wkb, gpkg_geometry_to_wkb_bytes, read_value},
 };
 
 /// Iterator that yields Arrow `RecordBatch`es of features from a GeoPackage layer.
@@ -20,6 +20,10 @@ use crate::{
 /// The columns of the record batches are the primary key (usually `fid`), the property columns, and
 /// the geometry column, in this order. The primary key is an `Int64`, unless the layer has one of
 /// another type, such as text.
+///
+/// Curves are not supported: a batch that contains one is reported as
+/// [`GpkgError::UnsupportedGeometryType`]. To read the properties of such a layer, use
+/// [`GpkgLayer::features()`](crate::GpkgLayer::features).
 pub struct ArrowGpkgReader<'a> {
     query: PagedQuery<'a>,
     /// The primary key, followed by the property columns.
@@ -375,7 +379,9 @@ fn push_geometry(builder: &mut WkbBuilder<i32>, value: ValueRef<'_>) -> crate::e
     match value {
         ValueRef::Null => builder.push_wkb(None)?,
         ValueRef::Blob(b) => {
-            builder.push_wkb(Some(gpkg_geometry_to_wkb_bytes(b)?))?;
+            let wkb = gpkg_geometry_to_wkb_bytes(b)?;
+            ensure_supported_wkb(wkb)?;
+            builder.push_wkb(Some(wkb))?;
         }
         other => {
             return Err(GpkgError::InvalidArrowValue {
@@ -393,6 +399,7 @@ mod tests {
     use crate::Result;
     use crate::error::GpkgError;
     use crate::gpkg::Gpkg;
+    use crate::gpkg::create_curve_layer;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
     use arrow_array::{BooleanArray, Float64Array, Int64Array, StringArray};
@@ -467,6 +474,33 @@ mod tests {
             "{err:?}"
         );
         assert!(std::error::Error::source(err).is_some_and(|e| e.is::<GeoArrowError>()));
+        Ok(())
+    }
+
+    #[test]
+    fn curve_is_an_error() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        create_curve_layer(&gpkg)?;
+
+        let err = ArrowGpkgReader::new(&gpkg, "surfaces", 10)?
+            .next()
+            .expect("an item")
+            .expect_err("a curve");
+        let arrow_schema::ArrowError::ExternalError(err) = err else {
+            panic!("{err:?}");
+        };
+        let err = err.downcast_ref::<GpkgError>().expect("GpkgError");
+        assert!(
+            matches!(err, GpkgError::UnsupportedGeometryType(_)),
+            "{err:?}"
+        );
+
+        // The layer can be read if it has no curve.
+        gpkg.conn.execute("UPDATE surfaces SET geom = NULL", [])?;
+        let batch = ArrowGpkgReader::new(&gpkg, "surfaces", 10)?
+            .next()
+            .expect("an item")?;
+        assert_eq!(batch.num_rows(), 1);
         Ok(())
     }
 

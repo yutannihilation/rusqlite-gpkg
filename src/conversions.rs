@@ -1,51 +1,44 @@
-use crate::error::GpkgError;
 use crate::types::{ColumnType, GeometryTypeSpec};
+use wkb::reader::GeometryType;
 
+/// The geometry type name for a new layer. `None` for `GeometryTypeSpec::Other`,
+/// which does not tell the name.
 #[inline]
-pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> &'static str {
+pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> Option<&'static str> {
     let geometry_type = match geometry_type {
-        GeometryTypeSpec::Any => return "GEOMETRY",
+        GeometryTypeSpec::Any => return Some("GEOMETRY"),
         GeometryTypeSpec::Only(geometry_type) => geometry_type,
+        GeometryTypeSpec::Other => return None,
     };
-    match geometry_type {
-        wkb::reader::GeometryType::GeometryCollection => "GEOMETRYCOLLECTION",
-        wkb::reader::GeometryType::Point => "POINT",
-        wkb::reader::GeometryType::LineString => "LINESTRING",
-        wkb::reader::GeometryType::Polygon => "POLYGON",
-        wkb::reader::GeometryType::MultiPoint => "MULTIPOINT",
-        wkb::reader::GeometryType::MultiLineString => "MULTILINESTRING",
-        wkb::reader::GeometryType::MultiPolygon => "MULTIPOLYGON",
+    let s = match geometry_type {
+        GeometryType::GeometryCollection => "GEOMETRYCOLLECTION",
+        GeometryType::Point => "POINT",
+        GeometryType::LineString => "LINESTRING",
+        GeometryType::Polygon => "POLYGON",
+        GeometryType::MultiPoint => "MULTIPOINT",
+        GeometryType::MultiLineString => "MULTILINESTRING",
+        GeometryType::MultiPolygon => "MULTIPOLYGON",
         _ => unreachable!(),
-    }
+    };
+    Some(s)
 }
 
+/// Map a geometry type name to a geometry type. An unknown one is not an error,
+/// because the properties of the layer can be read regardless.
 #[inline]
-pub(crate) fn geometry_type_from_str(
-    geometry_type_str: &str,
-) -> Result<GeometryTypeSpec, GpkgError> {
-    let s = geometry_type_str;
-    let geometry_type = if s.eq_ignore_ascii_case("GEOMETRY") {
-        return Ok(GeometryTypeSpec::Any);
-    } else if s.eq_ignore_ascii_case("GEOMETRYCOLLECTION") {
-        wkb::reader::GeometryType::GeometryCollection
-    } else if s.eq_ignore_ascii_case("POINT") {
-        wkb::reader::GeometryType::Point
-    } else if s.eq_ignore_ascii_case("LINESTRING") {
-        wkb::reader::GeometryType::LineString
-    } else if s.eq_ignore_ascii_case("POLYGON") {
-        wkb::reader::GeometryType::Polygon
-    } else if s.eq_ignore_ascii_case("MULTIPOINT") {
-        wkb::reader::GeometryType::MultiPoint
-    } else if s.eq_ignore_ascii_case("MULTILINESTRING") {
-        wkb::reader::GeometryType::MultiLineString
-    } else if s.eq_ignore_ascii_case("MULTIPOLYGON") {
-        wkb::reader::GeometryType::MultiPolygon
-    } else {
-        return Err(GpkgError::UnsupportedGeometryType(
-            geometry_type_str.to_string(),
-        ));
+pub(crate) fn geometry_type_from_str(geometry_type_str: &str) -> GeometryTypeSpec {
+    let geometry_type = match geometry_type_str.to_ascii_uppercase().as_str() {
+        "GEOMETRY" => return GeometryTypeSpec::Any,
+        "GEOMETRYCOLLECTION" => GeometryType::GeometryCollection,
+        "POINT" => GeometryType::Point,
+        "LINESTRING" => GeometryType::LineString,
+        "POLYGON" => GeometryType::Polygon,
+        "MULTIPOINT" => GeometryType::MultiPoint,
+        "MULTILINESTRING" => GeometryType::MultiLineString,
+        "MULTIPOLYGON" => GeometryType::MultiPolygon,
+        _ => return GeometryTypeSpec::Other,
     };
-    Ok(GeometryTypeSpec::Only(geometry_type))
+    GeometryTypeSpec::Only(geometry_type)
 }
 
 /// The declared type for a new column. `None` for `ColumnType::Other`, which has
@@ -112,8 +105,30 @@ pub(crate) fn column_type_from_str(column_type_str: &str) -> ColumnType {
 
 #[cfg(test)]
 mod tests {
-    use super::column_type_from_str;
-    use crate::types::ColumnType;
+    use super::{column_type_from_str, geometry_type_from_str, geometry_type_to_str};
+    use crate::types::{ColumnType, GeometryTypeSpec};
+
+    #[test]
+    fn geometry_type_names_roundtrip() {
+        for name in [
+            "GEOMETRY",
+            "GEOMETRYCOLLECTION",
+            "POINT",
+            "LINESTRING",
+            "POLYGON",
+            "MULTIPOINT",
+            "MULTILINESTRING",
+            "MULTIPOLYGON",
+        ] {
+            let geometry_type = geometry_type_from_str(&name.to_ascii_lowercase());
+            assert_eq!(geometry_type_to_str(geometry_type), Some(name));
+        }
+        for name in ["MULTISURFACE", "CURVE", "TIN", ""] {
+            let geometry_type = geometry_type_from_str(name);
+            assert_eq!(geometry_type, GeometryTypeSpec::Other, "{name:?}");
+            assert_eq!(geometry_type_to_str(geometry_type), None);
+        }
+    }
 
     #[test]
     fn column_type_from_str_ignores_type_arguments() {

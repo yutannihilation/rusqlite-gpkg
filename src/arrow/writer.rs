@@ -14,7 +14,9 @@ use super::{check_same_columns, extract_value, field_to_column_spec};
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
-use crate::gpkg::{geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
+use crate::gpkg::{
+    EWKB_FLAGS, geometry_to_gpkg_geometry, parse_wkb, wkb_to_gpkg_geometry, wkb_type_code,
+};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{DimensionSpec, GeometryTypeSpec};
 
@@ -470,9 +472,9 @@ fn encode_wkb_geometry(
     if array.is_null(row_idx) {
         return Ok(None);
     }
-    let wkb = Wkb::try_new(extract_wkb_bytes(array, row_idx))?;
+    let wkb = parse_wkb(extract_wkb_bytes(array, row_idx))?;
     let dimensions = wkb.dim();
-    let geom_blob = if contains_ewkb(&wkb)? {
+    let geom_blob = if contains_ewkb(&wkb) {
         // GeoPackage allows only ISO WKB, so encode the geometry again.
         geometry_to_gpkg_geometry(&wkb, srs_id)?
     } else {
@@ -527,47 +529,19 @@ fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> &[u8] {
     unreachable!("unsupported type of WKB: {}", array.data_type())
 }
 
-/// The flags in the geometry type of EWKB: Z, M, and SRID.
-const EWKB_FLAGS: u32 = 0xE000_0000;
-
-/// Return the EWKB flags of a geometry, not looking at its members. They are 0 if
-/// it is ISO WKB.
-///
-/// `Wkb::try_new()` looks only at the lowest 3 bits of the geometry type, so it
-/// accepts the types it doesn't support, and misreads them (e.g. a CurvePolygon,
-/// 10, as a LineString, 2). This rejects them.
-fn ewkb_flags(wkb: &Wkb<'_>) -> Result<u32> {
-    // `Wkb` has already checked the byte order and the length of the header.
-    let buf = wkb.buf();
-    let code = [buf[1], buf[2], buf[3], buf[4]];
-    let code = match buf[0] {
-        0 => u32::from_be_bytes(code),
-        _ => u32::from_le_bytes(code),
-    };
-    let iso_code = code & !EWKB_FLAGS;
-    // The thousands are the dimension: XY, XYZ, XYM, and XYZM.
-    if !matches!(iso_code % 1000, 1..=7) || iso_code / 1000 > 3 {
-        return Err(GpkgError::UnsupportedGeometryType(format!(
-            "WKB geometry type {iso_code}"
-        )));
-    }
-    Ok(code & EWKB_FLAGS)
-}
-
-/// Check whether a geometry is EWKB. This fails if it is, or contains, one of an
-/// unsupported type.
+/// Check whether a geometry is EWKB.
 ///
 /// Writers of EWKB set the flags on the outermost geometry whenever they set
-/// them on any member, so the members of Multi* geometries, whose types are
-/// fixed, are not checked. Those of a collection are, because they can be curves.
-fn contains_ewkb(wkb: &Wkb<'_>) -> Result<bool> {
-    let mut is_ewkb = ewkb_flags(wkb)? != 0;
-    if let GeometryType::GeometryCollection(collection) = wkb.as_type() {
-        for geometry in collection.geometries() {
-            is_ewkb |= contains_ewkb(geometry)?;
-        }
+/// them on any member, so the members of Multi* geometries are not checked.
+/// Those of a collection are.
+fn contains_ewkb(wkb: &Wkb<'_>) -> bool {
+    if wkb_type_code(wkb.buf()).is_some_and(|code| code & EWKB_FLAGS != 0) {
+        return true;
     }
-    Ok(is_ewkb)
+    match wkb.as_type() {
+        GeometryType::GeometryCollection(collection) => collection.geometries().any(contains_ewkb),
+        _ => false,
+    }
 }
 
 #[cfg(all(test, feature = "arrow"))]
