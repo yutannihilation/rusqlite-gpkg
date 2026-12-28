@@ -12,11 +12,11 @@ use crate::ogc_sql::{
     SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
     SQL_LIST_TILE_PYRAMIDS, SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_DATA_TYPE,
     SQL_SELECT_GEOMETRY_COLUMN_META, SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE,
-    SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_TABLE_COLUMNS,
-    SQL_TABLE_EXISTS, ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql,
-    initialize_gpkg, is_view, register_tile_extension, rtree_name, sql_create_table,
-    sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers, sql_drop_table,
-    sql_drop_tile_pyramid_table, table_exists,
+    SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_TABLE_NAME,
+    SQL_TABLE_COLUMNS, SQL_TABLE_EXISTS, ensure_tile_metadata_tables, execute_rtree_sqls,
+    gpkg_rtree_drop_sql, initialize_gpkg, is_view, register_tile_extension, rtree_name,
+    sql_create_table, sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers,
+    sql_drop_table, sql_drop_tile_pyramid_table, table_exists,
 };
 use crate::sql_functions::register_spatial_functions;
 use crate::types::{
@@ -259,6 +259,9 @@ impl Gpkg {
 
     /// Load a layer definition and metadata by name.
     ///
+    /// The name is matched ignoring ASCII case, as SQLite does for table
+    /// names. The returned layer has the name as registered in `gpkg_contents`.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -268,6 +271,9 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn get_layer(&self, layer_name: &str) -> Result<GpkgLayer> {
+        let layer_name = self.registered_table_name(layer_name)?;
+        let layer_name = layer_name.as_str();
+
         // Guard: if this table exists but is not a feature layer, give a clear error.
         if let Ok(data_type) = self.get_data_type(layer_name)
             && data_type != "features"
@@ -671,6 +677,9 @@ impl Gpkg {
 
     /// Load an attribute table definition by name.
     ///
+    /// The name is matched ignoring ASCII case, as SQLite does for table
+    /// names. The returned table has the name as registered in `gpkg_contents`.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -680,6 +689,9 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn get_attribute_table(&self, table_name: &str) -> Result<GpkgAttributeTable> {
+        let table_name = self.registered_table_name(table_name)?;
+        let table_name = table_name.as_str();
+
         let data_type = self.get_data_type(table_name)?;
         if data_type != "attributes" {
             if data_type == "features" {
@@ -845,6 +857,9 @@ impl Gpkg {
 
     /// Load a tile pyramid and its tile matrix set by name.
     ///
+    /// The name is matched ignoring ASCII case, as SQLite does for table
+    /// names. The returned tile pyramid has the name as registered in `gpkg_contents`.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -857,6 +872,9 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn get_tile_pyramid(&self, table_name: &str) -> Result<GpkgTilePyramid> {
+        let table_name = self.registered_table_name(table_name)?;
+        let table_name = table_name.as_str();
+
         self.ensure_tile_pyramid(table_name)?;
 
         let mut tile_matrix_set = self
@@ -1060,7 +1078,7 @@ impl Gpkg {
                 continue;
             }
             tx.execute(
-                &format!("DELETE FROM {metadata_table} WHERE table_name = ?1"),
+                &format!("DELETE FROM {metadata_table} WHERE table_name = ?1 COLLATE NOCASE"),
                 [table_name],
             )?;
         }
@@ -1084,10 +1102,20 @@ impl Gpkg {
         }
     }
 
+    /// The spelling of a table name in `gpkg_contents`, which can differ from
+    /// the given one in case. A name that is not registered is returned as is.
+    fn registered_table_name(&self, table_name: &str) -> Result<String> {
+        let registered = self
+            .conn
+            .query_row(SQL_SELECT_TABLE_NAME, [table_name], |row| row.get(0))
+            .optional()?;
+        Ok(registered.unwrap_or_else(|| table_name.to_string()))
+    }
+
     /// Check whether a table name already exists in `gpkg_contents` (any data_type).
     fn table_exists_in_contents(&self, table_name: &str) -> Result<bool> {
         let exists: i64 = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM gpkg_contents WHERE table_name = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM gpkg_contents WHERE table_name = ?1 COLLATE NOCASE)",
             rusqlite::params![table_name],
             |row| row.get(0),
         )?;
@@ -1676,6 +1704,155 @@ mod tests {
             matches!(&err, GpkgError::MissingPrimaryKeyColumn { layer_name } if layer_name == "attrs"),
             "{err:?}"
         );
+        Ok(())
+    }
+
+    /// The number of rows in the metadata tables that refer to the table,
+    /// however its name is spelled.
+    fn count_metadata_rows(gpkg: &Gpkg, table_name: &str) -> Result<i64, GpkgError> {
+        let mut total = 0;
+        for metadata_table in [
+            "gpkg_contents",
+            "gpkg_geometry_columns",
+            "gpkg_extensions",
+            "gpkg_tile_matrix_set",
+            "gpkg_tile_matrix",
+        ] {
+            total += gpkg.conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {metadata_table} WHERE lower(table_name) = lower(?1)"
+                ),
+                [table_name],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+        Ok(total)
+    }
+
+    #[test]
+    fn layer_name_is_case_insensitive() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let create = |name: &str| {
+            gpkg.create_layer(
+                name,
+                "geom",
+                GeometryType::Point,
+                DimensionSpec::xy(),
+                4326,
+                &[],
+            )
+        };
+        create("points")?;
+
+        let layer = gpkg.get_layer("POINTS")?;
+        assert_eq!(layer.layer_name, "points");
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        assert_eq!(gpkg.get_layer("points")?.features()?.len(), 1);
+
+        let err = create("POINTS").expect_err("the table exists");
+        assert!(
+            matches!(&err, GpkgError::LayerAlreadyExists { layer_name } if layer_name == "POINTS"),
+            "{err:?}"
+        );
+        // The other kinds of tables share the namespace.
+        let err = gpkg
+            .create_attribute_table("Points", &[])
+            .expect_err("the table exists");
+        assert!(
+            matches!(err, GpkgError::LayerAlreadyExists { .. }),
+            "{err:?}"
+        );
+        let err = gpkg
+            .get_attribute_table("POINTS")
+            .expect_err("it is a feature layer");
+        assert!(
+            matches!(err, GpkgError::NotAnAttributeTable { .. }),
+            "{err:?}"
+        );
+
+        // Nothing about the layer is left behind, including its R-tree.
+        gpkg.delete_layer("Points")?;
+        assert_eq!(count_metadata_rows(&gpkg, "points")?, 0);
+        create("POINTS")?;
+        assert_eq!(gpkg.list_layers()?, ["POINTS"]);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_name_can_differ_in_case_between_metadata_tables() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE Points (fid INTEGER PRIMARY KEY, geom POINT);
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('points', 'features', 'points', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('POINTS', 'geom', 'POINT', 4326, 0, 0);",
+        )?;
+
+        assert_eq!(gpkg.get_layer("points")?.layer_name, "points");
+        gpkg.delete_layer("points")?;
+        assert_eq!(count_metadata_rows(&gpkg, "points")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_table_name_is_case_insensitive() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_attribute_table("observations", &[])?;
+
+        let table = gpkg.get_attribute_table("Observations")?;
+        assert_eq!(table.table_name, "observations");
+        let err = gpkg
+            .create_attribute_table("OBSERVATIONS", &[])
+            .expect_err("the table exists");
+        assert!(
+            matches!(err, GpkgError::LayerAlreadyExists { .. }),
+            "{err:?}"
+        );
+
+        gpkg.delete_attribute_table("OBSERVATIONS")?;
+        assert_eq!(count_metadata_rows(&gpkg, "observations")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tile_pyramid_name_is_case_insensitive() -> Result<(), GpkgError> {
+        let tile_matrix_set =
+            TileMatrixSet::for_raster(4326, [139.0, 35.0, 140.0, 36.0], (512, 512), 256)?;
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_tile_pyramid("imagery", &tile_matrix_set)?;
+
+        let pyramid = gpkg.get_tile_pyramid("Imagery")?;
+        assert_eq!(pyramid.table_name(), "imagery");
+        assert_eq!(
+            pyramid.tile_matrix_set().matrices.len(),
+            tile_matrix_set.matrices.len()
+        );
+        let err = gpkg
+            .create_tile_pyramid("IMAGERY", &tile_matrix_set)
+            .expect_err("the table exists");
+        assert!(
+            matches!(err, GpkgError::LayerAlreadyExists { .. }),
+            "{err:?}"
+        );
+
+        gpkg.delete_tile_pyramid("IMAGERY")?;
+        assert_eq!(count_metadata_rows(&gpkg, "imagery")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn view_is_not_deleted_as_tile_pyramid_by_name_in_other_case() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "CREATE VIEW imagery AS SELECT 1 AS id;
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('imagery', 'tiles', 'imagery', 4326);",
+        )?;
+        let err = gpkg
+            .delete_tile_pyramid("IMAGERY")
+            .expect_err("a view must not be deleted");
+        assert!(matches!(err, GpkgError::NotATable { .. }), "{err:?}");
         Ok(())
     }
 }

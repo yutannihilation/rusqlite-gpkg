@@ -39,6 +39,7 @@
 
 ### Fixed
 
+- Layer, attribute table, and tile pyramid names are now matched ignoring ASCII case, as SQLite does for table names. For a layer created as `points`, `get_layer("POINTS")` now returns it (its `layer_name` is `points`, as registered in `gpkg_contents`), and `create_layer("POINTS", ...)` now returns `LayerAlreadyExists`. Previously, they failed with `QueryReturnedNoRows` and with a raw SQL error (#104).
 - Layers with a negative `srs_id`, such as `-1` (undefined Cartesian SRS, which every GeoPackage has), can now be created and opened. Previously, `create_layer()` could not take a negative `srs_id`, and `get_layer()` failed with `IntegralValueOutOfRange` (#86).
 - `ArrowGpkgWriter` now accepts a negative SRID, such as `-1`, if it is registered in `gpkg_spatial_ref_sys`, and returns an error for an EPSG code that does not fit in an `i32`. Previously, such a code could be stored as a different number.
 - Inserting or updating a feature with a `Rect` now returns `GpkgError::Wkb`. Previously, it succeeded but an empty polygon was stored, because the `wkb` crate (0.9.3) encodes `Rect` incorrectly. Convert it to a polygon first (e.g. `Rect::to_polygon()` of `geo-types`).
