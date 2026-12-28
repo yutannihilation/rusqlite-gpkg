@@ -7,7 +7,7 @@
 
 - `GpkgLayer::for_each_feature()` calls a function for each feature of a layer, without collecting them. The function gets a `GpkgFeatureRef`, a feature that borrows from the current row: nothing is allocated per feature, and a property is only read when it is asked for (#138).
   - `GpkgFeatureRef` gives the id, the geometry as `Wkb`, and the properties as `ValueRef`, by name (`property()`) or by position (`property_at()`, `properties()`). `to_owned()` copies it into a `GpkgFeature`.
-  - `ValueRef` is the borrowed counterpart of `Value`, with the same conversions and also `&[u8]`, `Option<&str>`, and `Option<String>`.
+  - `ValueRef` is the borrowed counterpart of `Value`, with the same conversions.
   - `GpkgLayer::try_for_each_feature()` does the same for a function that returns an error type of its own.
 - `GpkgFeature::property_ref()` returns a property by name as `&Value`, without the clone that `property()` makes. `GpkgLayer::property_index()` returns the position of a property in `GpkgFeature::properties()`, so that a loop over many features does not hash the name for each of them (#142).
 - Support tile pyramids, i.e. raster data stored as image tiles (`data_type = 'tiles'` in `gpkg_contents`, GeoPackage spec Section 2.2) (#23).
@@ -24,6 +24,10 @@
   - The index is built in Rust and written directly to the tables in which SQLite stores an R-tree, without going through SQLite's R\*Tree module, which can only insert one row at a time. The result is the same index content, packed into fewer nodes.
   - `GpkgLayer::rebuild_spatial_index()` rebuilds the index of a layer in the same way. It returns the new `GpkgError::MissingSpatialIndex` if the layer has none.
 - NULL geometries can now be written (#93). `GpkgLayer::insert()` and `GpkgLayer::update()` now also accept an `Option` of a geometry, and write `None` as NULL. `None` alone needs a type, e.g. `None::<Point>`. Existing calls do not need to change, unless they specify the type parameters explicitly (`insert::<Point, _>`): there is one more of them, for the new trait `MaybeGeometry`.
+- More conversions of `Value` (#112):
+  - `Option<String>` and `Option<&str>`, for nullable text columns, and `String` from `&Value`. `&str` and `Option<&str>` borrow, so they are converted from `&Value`.
+  - `Vec<u8>` and `&[u8]` from `Value::Blob`, and `Option` of them.
+  - `Value::from()` accepts `Vec<u8>` and `&[u8]`, so `params!` can take a blob.
 
 ### Changed
 
@@ -31,6 +35,7 @@
 - **Breaking:** The geometry type of a layer is now a `GeometryTypeSpec` instead of `wkb::reader::GeometryType`. This affects the `geometry_type` field of `GpkgLayer` and `GpkgLayerMetadata`. `GeometryTypeSpec::Any` is `GEOMETRY`, and `GeometryTypeSpec::Only(geometry_type)` is a specific type. Previously, `GEOMETRY` could not be told apart from `GEOMETRYCOLLECTION`. `Gpkg::create_layer()` accepts both `GeometryTypeSpec` and `GeometryType`, so it can now create a `GEOMETRY` layer, and existing calls do not need to change their `geometry_type` argument.
 - **Breaking:** The `srs_id` of a layer is now an `i32` instead of a `u32`, as in `register_srs()` and in the GeoPackage spec, where it can be negative. This affects the `srs_id` argument of `Gpkg::create_layer()` and the `srs_id` field of `GpkgLayer`, `GpkgLayerMetadata`, and `GpkgError::MissingSpatialRefSysId` (#86).
 - **Breaking:** `Value` now implements `rusqlite::types::FromSql` instead of `From<rusqlite::types::ValueRef>`, because the conversion can fail (#85). Replace `Value::from(value_ref)` with `Value::column_result(value_ref)?`, or read the column with `row.get::<_, Value>(idx)?`.
+- **Breaking:** `Option<T>` is now converted from an owned `Value` if `T` implements `TryFrom<Value>`, instead of `TryFrom<&Value>` (#112). This only affects types of your own that implement just the latter. Convert from `&Value` for them, or implement `TryFrom<Value>` as well.
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
 - `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now write each batch in a single transaction, which is much faster on a file. If a batch fails, none of its rows are written, and if it is the first batch, the table is not created. Previously, the rows before the failure were kept.
