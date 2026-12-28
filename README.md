@@ -145,7 +145,7 @@ let layer = gpkg.create_layer(
 )?;
 
 layer.insert(Point::new(1.0, 2.0), params!["alpha", 7_i64])?;
-let count = layer.features()?.count();
+let count = layer.feature_count()?;
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
@@ -192,6 +192,35 @@ for batch in layer.features_batch(100)? {
 }
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
+
+To read only the features in an area, use `features_in_bbox` (or
+`for_each_feature_in_bbox`). It finds them through the R-tree spatial index of
+the layer, so the features elsewhere are not read. It compares bounding boxes,
+not shapes, so use it to narrow down the candidates for an exact test.
+`feature_count` and `extent` return the number of features and the bounding
+box of all of them.
+
+```rs
+use rusqlite_gpkg::Gpkg;
+
+let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+let layer = gpkg.get_layer("points")?;
+
+// [min_x, min_y, max_x, max_y]
+for feature in layer.features_in_bbox([139.0, 35.0, 140.0, 36.0])? {
+    let _id = feature.id();
+    let _geom = feature.geometry()?;
+}
+
+let count = layer.feature_count()?;
+if let Some([min_x, min_y, max_x, max_y]) = layer.extent()? {
+    println!("{count} features in {min_x} {min_y} {max_x} {max_y}");
+}
+# Ok::<(), rusqlite_gpkg::GpkgError>(())
+```
+
+For any other query, `Gpkg::connection` returns the underlying
+`rusqlite::Connection`.
 
 You might notice the `params!` macro in the example above. It is useful when
 you want to pass a fixed list of values.

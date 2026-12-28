@@ -163,6 +163,42 @@ impl Gpkg {
         Self::new_from_conn(Rc::new(conn), false)
     }
 
+    /// Expert-only: return the underlying connection to the database, for
+    /// what this crate has no method for, e.g. a query with a `WHERE` clause
+    /// or a join.
+    ///
+    /// The spatial functions of
+    /// [`register_spatial_functions()`](crate::register_spatial_functions) are
+    /// registered in it.
+    ///
+    /// The connection is as writable as the `Gpkg` is, so it can make the
+    /// GeoPackage invalid; a shared reference does not make it read-only. If
+    /// you write with it, keep the tables that GeoPackage defines (`gpkg_*`
+    /// and `rtree_*`) consistent, and do not leave a transaction open, or
+    /// commit one that this crate has begun (e.g. in
+    /// [`GpkgLayer::bulk_write()`]). A [`GpkgLayer`] reads the columns of its
+    /// table when it is created by [`get_layer()`](Self::get_layer), so get it
+    /// again after changing the columns.
+    ///
+    /// `rusqlite` must be of the same version as the one this crate depends
+    /// on. A newer major version of it is a breaking change of this crate.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let max: Option<i64> = gpkg.connection().query_row(
+    ///     "SELECT MAX(population) FROM cities WHERE name LIKE ?1",
+    ///     ["A%"],
+    ///     |row| row.get(0),
+    /// )?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn connection(&self) -> &rusqlite::Connection {
+        &self.conn
+    }
+
     /// Expert-only: register a spatial reference system in gpkg_spatial_ref_sys.
     ///
     /// GeoPackage layers must reference a valid `srs_id` that already exists in
@@ -2268,6 +2304,35 @@ mod tests {
         gpkg.delete_layer("points")?;
         gpkg.delete_attribute_table("observations")?;
         gpkg.delete_tile_pyramid("imagery")?;
+        Ok(())
+    }
+
+    #[test]
+    fn connection_runs_queries_on_the_same_database() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[ColumnSpec {
+                name: "value".to_string(),
+                column_type: ColumnType::Integer,
+            }],
+        )?;
+        for i in 0..5_i64 {
+            layer.insert(Point::new(i as f64, 0.0), params![i])?;
+        }
+
+        // The spatial functions are available.
+        let ids: Vec<i64> = gpkg
+            .connection()
+            .prepare("SELECT fid FROM points WHERE value >= ?1 AND ST_MinX(geom) < 4 ORDER BY fid")?
+            .query_map([2], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(ids, [3, 4]);
+
         Ok(())
     }
 

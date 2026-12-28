@@ -1,7 +1,8 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    RowRange, sql_delete_all, sql_insert_row, sql_select_features, sql_update_row,
+    BboxSearch, RowRange, sql_count_rows, sql_delete_all, sql_insert_row, sql_select_features,
+    sql_select_features_in_bbox, sql_select_geometry, sql_update_row,
 };
 use crate::rtree::{drop_rtree_triggers, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
@@ -11,7 +12,7 @@ use std::rc::Rc;
 
 use super::paged_query::PagedQuery;
 use super::transaction::Transaction;
-use super::{GpkgFeature, MaybeGeometry, geometry_to_gpkg_geometry};
+use super::{GpkgFeature, MaybeGeometry, geometry_to_gpkg_geometry, gpkg_geometry_bounds};
 
 use crate::GpkgFeatureBatchIterator;
 use crate::GpkgFeatureRef;
@@ -66,24 +67,157 @@ impl GpkgLayer {
     /// To visit the features one at a time without collecting them, use
     /// [`for_each_feature()`](Self::for_each_feature).
     pub fn features(&self) -> Result<Vec<GpkgFeature>> {
-        let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
-        let sql = sql_select_features(
+        self.collect_features(&self.select_all_sql(), [])
+    }
+
+    /// Return the features whose bounding box intersects the given box,
+    /// `[min_x, min_y, max_x, max_y]`, in the coordinates of the layer.
+    ///
+    /// The candidates are looked up in the R-tree spatial index of the layer,
+    /// so the features far from the box are not read at all. If the layer has
+    /// no spatial index, the bounds of all the geometries are read instead,
+    /// which gives the same result more slowly.
+    ///
+    /// Note that it is the bounding box of a feature that is compared, not its
+    /// shape: a diagonal line is returned if the box is within its bounding
+    /// box, even when the line doesn't cross the box. Use this to narrow down
+    /// the candidates for an exact test. The edges count, i.e. a feature that
+    /// only touches the box is returned. The features without a geometry or
+    /// with an empty one are never returned, and no feature is if the box is
+    /// inverted (`min_x > max_x`) or contains NaN.
+    ///
+    /// The features are returned in the order of their ids, as by
+    /// [`features()`](Self::features). To visit them without collecting them,
+    /// use [`for_each_feature_in_bbox()`](Self::for_each_feature_in_bbox).
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// for feature in layer.features_in_bbox([139.0, 35.0, 140.0, 36.0])? {
+    ///     let _id = feature.id();
+    ///     let _geom = feature.geometry()?;
+    /// }
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn features_in_bbox(&self, bbox: [f64; 4]) -> Result<Vec<GpkgFeature>> {
+        self.collect_features(&self.select_in_bbox_sql()?, bbox)
+    }
+
+    fn collect_features<P: rusqlite::Params>(
+        &self,
+        sql: &str,
+        params: P,
+    ) -> Result<Vec<GpkgFeature>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        stmt.query_and_then(params, |row| {
+            row_to_feature(row, &self.property_columns, &self.property_index_by_name)
+        })?
+        .collect()
+    }
+
+    fn select_all_sql(&self) -> String {
+        sql_select_features(
             &self.layer_name,
             &self.geometry_column,
             &self.primary_key_column,
-            columns,
+            self.property_columns.iter().map(|spec| spec.name.as_str()),
             RowRange::All,
-        );
+        )
+    }
 
-        let sql: &str = &sql;
-        let mut stmt = self.conn.prepare(sql)?;
-        let features = stmt
-            .query_and_then([], |row| {
-                row_to_feature(row, &self.property_columns, &self.property_index_by_name)
-            })?
-            .collect::<Result<Vec<GpkgFeature>>>()?;
+    fn select_in_bbox_sql(&self) -> Result<String> {
+        // During `bulk_write()`, the R-tree is out of date. It has no triggers
+        // then, so it is not used.
+        let search = if has_rtree(&self.conn, &self.layer_name, &self.geometry_column)? {
+            BboxSearch::Rtree
+        } else {
+            BboxSearch::Scan
+        };
+        Ok(sql_select_features_in_bbox(
+            &self.layer_name,
+            &self.geometry_column,
+            &self.primary_key_column,
+            self.property_columns.iter().map(|spec| spec.name.as_str()),
+            search,
+        ))
+    }
 
-        Ok(features)
+    /// Return the number of features in the layer, including the ones without
+    /// a geometry.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// println!("{} features", layer.feature_count()?);
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn feature_count(&self) -> Result<u64> {
+        let count: i64 = self
+            .conn
+            .query_row(&sql_count_rows(&self.layer_name), [], |row| row.get(0))?;
+        // COUNT(*) is never negative.
+        Ok(count as u64)
+    }
+
+    /// Return the bounding box of all the features in the layer,
+    /// `[min_x, min_y, max_x, max_y]`, or `None` if no feature has a geometry
+    /// that is not empty.
+    ///
+    /// This is computed from the features, so it is exact and up to date. It
+    /// is not the extent recorded in `gpkg_contents`, which is informative
+    /// only and which this crate doesn't maintain. Computing it reads every
+    /// geometry of the layer (only its header, if it has an envelope there).
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// if let Some([min_x, min_y, max_x, max_y]) = layer.extent()? {
+    ///     println!("{min_x} {min_y} {max_x} {max_y}");
+    /// }
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn extent(&self) -> Result<Option<[f64; 4]>> {
+        let sql = sql_select_geometry(&self.layer_name, &self.geometry_column);
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+
+        // `f64::min()` and `f64::max()` ignore NaN.
+        let mut extent = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        while let Some(row) = rows.next()? {
+            let geometry = row.get_ref(0)?;
+            let blob = geometry.as_blob().map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    0,
+                    self.geometry_column.clone(),
+                    geometry.data_type(),
+                )
+            })?;
+            if let Some(bounds) = gpkg_geometry_bounds(blob)? {
+                extent = [
+                    extent[0].min(bounds.minx),
+                    extent[1].min(bounds.miny),
+                    extent[2].max(bounds.maxx),
+                    extent[3].max(bounds.maxy),
+                ];
+            }
+        }
+
+        let [min_x, min_y, max_x, max_y] = extent;
+        Ok((min_x <= max_x && min_y <= max_y).then_some(extent))
     }
 
     /// Return an iterator that yields features in batches.
@@ -214,22 +348,67 @@ impl GpkgLayer {
     /// })?;
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn try_for_each_feature<F, E>(&self, mut f: F) -> std::result::Result<(), E>
+    pub fn try_for_each_feature<F, E>(&self, f: F) -> std::result::Result<(), E>
     where
         F: FnMut(GpkgFeatureRef<'_>) -> std::result::Result<(), E>,
         E: From<GpkgError>,
     {
-        let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
-        let sql = sql_select_features(
-            &self.layer_name,
-            &self.geometry_column,
-            &self.primary_key_column,
-            columns,
-            RowRange::All,
-        );
+        self.visit_features(&self.select_all_sql(), [], f)
+    }
 
-        let mut stmt = self.conn.prepare(&sql).map_err(GpkgError::from)?;
-        let mut rows = stmt.query([]).map_err(GpkgError::from)?;
+    /// Call a function for each feature whose bounding box intersects the
+    /// given box, `[min_x, min_y, max_x, max_y]`, without collecting them.
+    ///
+    /// The features are chosen as by
+    /// [`features_in_bbox()`](Self::features_in_bbox), and passed to the
+    /// function as by [`for_each_feature()`](Self::for_each_feature). As
+    /// there, the function must not modify the layer.
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open_read_only("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// let mut ids = Vec::new();
+    /// layer.for_each_feature_in_bbox([139.0, 35.0, 140.0, 36.0], |feature| {
+    ///     ids.push(feature.id());
+    ///     Ok(())
+    /// })?;
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn for_each_feature_in_bbox<F>(&self, bbox: [f64; 4], f: F) -> Result<()>
+    where
+        F: FnMut(GpkgFeatureRef<'_>) -> Result<()>,
+    {
+        self.try_for_each_feature_in_bbox(bbox, f)
+    }
+
+    /// Call a function for each feature whose bounding box intersects the
+    /// given box, like
+    /// [`for_each_feature_in_bbox()`](Self::for_each_feature_in_bbox), but let
+    /// the function return an error of its own type, as
+    /// [`try_for_each_feature()`](Self::try_for_each_feature) does.
+    pub fn try_for_each_feature_in_bbox<F, E>(
+        &self,
+        bbox: [f64; 4],
+        f: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(GpkgFeatureRef<'_>) -> std::result::Result<(), E>,
+        E: From<GpkgError>,
+    {
+        self.visit_features(&self.select_in_bbox_sql()?, bbox, f)
+    }
+
+    fn visit_features<P, F, E>(&self, sql: &str, params: P, mut f: F) -> std::result::Result<(), E>
+    where
+        P: rusqlite::Params,
+        F: FnMut(GpkgFeatureRef<'_>) -> std::result::Result<(), E>,
+        E: From<GpkgError>,
+    {
+        let mut stmt = self.conn.prepare(sql).map_err(GpkgError::from)?;
+        let mut rows = stmt.query(params).map_err(GpkgError::from)?;
         while let Some(row) = rows.next().map_err(GpkgError::from)? {
             let feature =
                 GpkgFeatureRef::new(row, &self.property_columns, &self.property_index_by_name)?;
@@ -1875,6 +2054,258 @@ pub(super) mod tests {
         assert!(result.is_err());
         assert_eq!(feature_ids(&layer)?.len(), 10);
         assert!(triggers(&layer)?.is_empty());
+
+        Ok(())
+    }
+
+    /// The ids of the samples whose bounding box intersects the box, computed
+    /// without SQLite.
+    fn expected_ids_in_bbox(indices: std::ops::Range<usize>, bbox: [f64; 4]) -> Vec<i64> {
+        indices
+            .filter(|i| {
+                crate::bounds::Bounds::from_geometry(&sample_geometry(*i)).is_some_and(|b| {
+                    b.maxx >= bbox[0] && b.maxy >= bbox[1] && b.minx <= bbox[2] && b.miny <= bbox[3]
+                })
+            })
+            // The ids are assigned from 1.
+            .map(|i| i as i64 + 1)
+            .collect()
+    }
+
+    fn ids_in_bbox(layer: &GpkgLayer, bbox: [f64; 4]) -> Result<Vec<i64>> {
+        let ids: Vec<i64> = layer
+            .features_in_bbox(bbox)?
+            .iter()
+            .map(|f| f.id())
+            .collect();
+
+        // for_each_feature_in_bbox() visits the same features.
+        let mut visited = Vec::new();
+        layer.for_each_feature_in_bbox(bbox, |feature| {
+            visited.push(feature.id());
+            Ok(())
+        })?;
+        assert_eq!(visited, ids);
+
+        Ok(ids)
+    }
+
+    const SAMPLE_BBOXES: [[f64; 4]; 6] = [
+        [10.0, -20.0, 30.0, 0.0],
+        [0.0, -35.0, 100.0, 35.0],
+        [-1000.0, -1000.0, 1000.0, 1000.0],
+        // The corner of the first sample, which only touches the box.
+        [0.05, -35.0, 0.05, -35.0],
+        [500.0, 500.0, 600.0, 600.0],
+        // Inverted.
+        [30.0, 0.0, 10.0, -20.0],
+    ];
+
+    fn drop_spatial_index(layer: &GpkgLayer) -> Result<()> {
+        crate::rtree::drop_rtree_triggers(&layer.conn, &layer.layer_name, &layer.geometry_column)?;
+        layer.conn.execute_batch(&format!(
+            r#"DROP TABLE "{}""#,
+            rtree_table(layer).replace('"', "\"\"")
+        ))?;
+        Ok(())
+    }
+
+    #[test]
+    fn features_in_bbox_returns_the_features_that_intersect() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        insert_samples(&layer, 0..500)?;
+        layer.insert(None::<Point>, params![])?;
+
+        let mut found_some = false;
+        for bbox in SAMPLE_BBOXES {
+            let expected = expected_ids_in_bbox(0..500, bbox);
+            found_some |= !expected.is_empty() && expected.len() < 400;
+            assert_eq!(ids_in_bbox(&layer, bbox)?, expected, "{bbox:?}");
+        }
+        assert!(found_some);
+        assert_eq!(ids_in_bbox(&layer, SAMPLE_BBOXES[3])?, [1]);
+        assert!(ids_in_bbox(&layer, [f64::NAN, -35.0, 100.0, 35.0])?.is_empty());
+
+        // The same without the spatial index.
+        drop_spatial_index(&layer)?;
+        for bbox in SAMPLE_BBOXES {
+            let expected = expected_ids_in_bbox(0..500, bbox);
+            assert_eq!(ids_in_bbox(&layer, bbox)?, expected, "{bbox:?}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn features_in_bbox_is_exact() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        // 0.1 is rounded down to about 0.09999999 in the R-tree.
+        layer.insert(Point::new(0.1, 0.1), params![])?;
+
+        let just_below = [0.0, 0.0, 0.099999999, 1.0];
+        assert_eq!(rtree_window(&layer, [0.0, 0.099999999, 0.0, 1.0])?, [1]);
+        assert!(ids_in_bbox(&layer, just_below)?.is_empty());
+        assert_eq!(ids_in_bbox(&layer, [0.0, 0.0, 0.1, 1.0])?, [1]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn features_in_bbox_returns_properties() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "weird \"name\"",
+            "the geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[ColumnSpec {
+                name: "name".to_string(),
+                column_type: ColumnType::Varchar,
+            }],
+        )?;
+        layer.insert(Point::new(1.0, 1.0), params!["a"])?;
+        layer.insert(Point::new(5.0, 5.0), params!["b"])?;
+        layer.insert(Point::new(2.0, 2.0), params!["c"])?;
+
+        let features = layer.features_in_bbox([0.0, 0.0, 3.0, 3.0])?;
+        let names: Vec<String> = features
+            .iter()
+            .map(|f| f.property("name").expect("name").try_into())
+            .collect::<Result<_>>()?;
+        assert_eq!(names, ["a", "c"]);
+        assert_eq!(features[1].id(), 3);
+        let mut expected = Vec::new();
+        wkb::writer::write_geometry(&mut expected, &Point::new(2.0, 2.0), &Default::default())?;
+        assert_eq!(features[1].geometry()?.buf(), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn features_in_bbox_uses_the_spatial_index() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        let plan = |layer: &GpkgLayer| -> Result<Vec<String>> {
+            let sql = layer.select_in_bbox_sql()?;
+            Ok(layer
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map([0.0; 4], |row| row.get("detail"))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+
+        let with_index = plan(&layer)?;
+        assert!(
+            with_index
+                .iter()
+                .any(|d| d.contains("rtree_points_geom VIRTUAL TABLE INDEX"))
+                && with_index
+                    .iter()
+                    .any(|d| d == "SEARCH points USING INTEGER PRIMARY KEY (rowid=?)")
+                && !with_index.iter().any(|d| d.starts_with("SCAN points")),
+            "{with_index:?}"
+        );
+
+        drop_spatial_index(&layer)?;
+        assert_eq!(plan(&layer)?, ["SCAN points"]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn features_in_bbox_does_not_use_stale_index_in_bulk_write() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        let bbox = SAMPLE_BBOXES[0];
+        layer.bulk_write(|| {
+            insert_samples(&layer, 0..200)?;
+            assert_eq!(
+                ids_in_bbox(&layer, bbox)?,
+                expected_ids_in_bbox(0..200, bbox)
+            );
+            Ok(())
+        })?;
+        assert_eq!(
+            ids_in_bbox(&layer, bbox)?,
+            expected_ids_in_bbox(0..200, bbox)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn features_in_bbox_on_geopackage_written_by_gdal() -> Result<()> {
+        let gpkg = Gpkg::open_read_only(generated_gpkg_path())?;
+        for layer_name in gpkg.list_layers()? {
+            let layer = gpkg.get_layer(&layer_name)?;
+            let all = layer.features()?.len();
+            assert_eq!(layer.feature_count()?, all as u64, "{layer_name}");
+
+            let Some(extent) = layer.extent()? else {
+                assert!(layer.features_in_bbox([-1e9, -1e9, 1e9, 1e9])?.is_empty());
+                continue;
+            };
+            // Every feature that has a geometry is within the extent.
+            let mut with_geometry = 0;
+            layer.for_each_feature(|feature| {
+                match feature.geometry() {
+                    Ok(geometry) => {
+                        if crate::bounds::Bounds::from_geometry(&geometry).is_some() {
+                            with_geometry += 1;
+                        }
+                    }
+                    Err(GpkgError::NullGeometryValue) => {}
+                    Err(e) => return Err(e),
+                }
+                Ok(())
+            })?;
+            assert_eq!(
+                layer.features_in_bbox(extent)?.len(),
+                with_geometry,
+                "{layer_name}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn counts_features_and_computes_extent() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "points")?;
+        assert_eq!(layer.feature_count()?, 0);
+        assert_eq!(layer.extent()?, None);
+
+        // Neither of these has bounds.
+        layer.insert(None::<Point>, params![])?;
+        layer.insert(LineString::<f64>::new(Vec::new()), params![])?;
+        assert_eq!(layer.feature_count()?, 2);
+        assert_eq!(layer.extent()?, None);
+
+        layer.insert(Point::new(0.1, -2.5), params![])?;
+        assert_eq!(layer.extent()?, Some([0.1, -2.5, 0.1, -2.5]));
+
+        layer.insert(
+            LineString::from(vec![(-7.3, 4.0), (3.0, 1.0), (1.0, 8.9)]),
+            params![],
+        )?;
+        assert_eq!(layer.feature_count()?, 4);
+        assert_eq!(layer.extent()?, Some([-7.3, -2.5, 3.0, 8.9]));
+
+        // Within bulk_write(), too.
+        layer.bulk_write(|| {
+            layer.insert(Point::new(100.0, 0.0), params![])?;
+            assert_eq!(layer.feature_count()?, 5);
+            assert_eq!(layer.extent()?, Some([-7.3, -2.5, 100.0, 8.9]));
+            Ok(())
+        })?;
+
+        layer.truncate()?;
+        assert_eq!(layer.feature_count()?, 0);
+        assert_eq!(layer.extent()?, None);
 
         Ok(())
     }

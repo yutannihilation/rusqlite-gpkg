@@ -306,6 +306,71 @@ where
     format!("SELECT {columns} FROM {layer_name} {range_clause}")
 }
 
+/// How the features in a bounding box are found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BboxSearch {
+    /// Look the candidates up in the R-tree of the geometry column.
+    Rtree,
+    /// Read the bounds of every geometry of the layer.
+    Scan,
+}
+
+/// Select the features whose bounding box intersects the box that is bound to
+/// `?1` (min x), `?2` (min y), `?3` (max x), and `?4` (max y), in the order of
+/// the primary key.
+pub(crate) fn sql_select_features_in_bbox<'a, I>(
+    layer_name: &'a str,
+    geometry_column: &'a str,
+    primary_key_column: &'a str,
+    other_columns: I,
+    search: BboxSearch,
+) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let columns = [geometry_column, primary_key_column]
+        .into_iter()
+        .chain(other_columns)
+        .map(quote_identifier)
+        .collect::<Vec<String>>()
+        .join(", ");
+
+    // An R-tree holds the bounds as `f32`, rounded outwards, so it can return a
+    // feature that is slightly outside of the box. Checking the bounds of the
+    // geometry itself as well makes the result the same with and without it.
+    let candidates = match search {
+        BboxSearch::Rtree => format!(
+            "{i} IN (SELECT id FROM {rtree} WHERE maxx >= ?1 AND maxy >= ?2 AND minx <= ?3 AND miny <= ?4) AND ",
+            rtree = rtree_identifier(layer_name, geometry_column, ""),
+            i = quote_identifier(primary_key_column),
+        ),
+        BboxSearch::Scan => String::new(),
+    };
+
+    format!(
+        "SELECT {columns} FROM {t} WHERE {candidates}\
+         ST_MaxX({c}) >= ?1 AND ST_MaxY({c}) >= ?2 AND ST_MinX({c}) <= ?3 AND ST_MinY({c}) <= ?4 \
+         ORDER BY {i}",
+        t = quote_identifier(layer_name),
+        c = quote_identifier(geometry_column),
+        i = quote_identifier(primary_key_column),
+    )
+}
+
+/// Count the rows of a table.
+pub(crate) fn sql_count_rows(table_name: &str) -> String {
+    format!("SELECT COUNT(*) FROM {}", quote_identifier(table_name))
+}
+
+/// Select the geometries of a feature table, except the NULL ones.
+pub(crate) fn sql_select_geometry(table: &str, geom_column: &str) -> String {
+    format!(
+        "SELECT {c} FROM {t} WHERE {c} NOT NULL",
+        t = quote_identifier(table),
+        c = quote_identifier(geom_column),
+    )
+}
+
 pub(crate) fn sql_select_attribute_rows<'a, I>(
     table_name: &'a str,
     primary_key_column: &'a str,
