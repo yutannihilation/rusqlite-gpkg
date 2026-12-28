@@ -66,6 +66,8 @@ GROUPS = [
     ]),
     Group("Write, feature by feature", "write-features", False, [
         Case("rusqlite-gpkg", "write-insert", "`GpkgLayer::insert()`", OURS, slow=True),
+        Case("rusqlite-gpkg", "write-insert-bulk", "`GpkgLayer::insert()` in `bulk_write()`", OURS),
+        Case("rusqlite-gpkg", "write-insert-wkb-bulk", "`GpkgLayer::insert_wkb()` in `bulk_write()`", OURS),
         Case("gdal", "write-features", "`OGR_L_CreateFeature()`", GDAL),
         Case("gdal", "write-features-no-spatial-index", "`OGR_L_CreateFeature()`, `SPATIAL_INDEX=NO`", GDAL),
         Case("geopackage", "write-all", "`Layer::write_all()`", GEOPACKAGE),
@@ -74,7 +76,8 @@ GROUPS = [
              "plain `rusqlite`, one transaction, no R-tree (floor)", FLOOR),
     ]),
     Group("Write, from Arrow record batches", "write-arrow", False, [
-        Case("rusqlite-gpkg", "write-arrow", "`ArrowGpkgWriter`", OURS, slow=True),
+        Case("rusqlite-gpkg", "write-arrow", "`ArrowGpkgWriter`", OURS),
+        Case("rusqlite-gpkg", "write-arrow-bulk", "`ArrowGpkgWriter` in `bulk_write()`", OURS),
         Case("gdal", "write-arrow", "`OGR_L_WriteArrowBatch()`", GDAL),
         Case("geopackage", "write-arrow", "`Layer::write_arrow()`", GEOPACKAGE),
     ]),

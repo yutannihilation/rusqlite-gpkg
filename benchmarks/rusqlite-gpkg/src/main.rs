@@ -6,7 +6,7 @@ use bench_common::{
 };
 use rusqlite_gpkg::{
     ArrowGpkgReader, ArrowGpkgWriter, ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg,
-    GpkgFeature, GpkgLayer, Value,
+    GpkgFeature, GpkgLayer, Value, Wkb,
 };
 
 fn main() {
@@ -24,10 +24,25 @@ fn main() {
             || native_rows(args.kind, args.n),
             |rows| write_insert(&args.path, args.kind, rows),
         ),
+        "write-insert-bulk" => measure_write(
+            &args,
+            || native_rows(args.kind, args.n),
+            |rows| write_insert_bulk(&args.path, args.kind, rows),
+        ),
+        "write-insert-wkb-bulk" => measure_write(
+            &args,
+            || wkb_rows(args.kind, args.n),
+            |rows| write_insert_wkb_bulk(&args.path, args.kind, rows),
+        ),
         "write-arrow" => measure_write(
             &args,
             || record_batches(args.kind, args.n),
             |batches| write_arrow(&args.path, batches),
+        ),
+        "write-arrow-bulk" => measure_write(
+            &args,
+            || record_batches(args.kind, args.n),
+            |batches| write_arrow_bulk(&args.path, batches),
         ),
         "write-raw-rusqlite" | "write-raw-rusqlite-no-spatial-index" => {
             let spatial_index = args.case == "write-raw-rusqlite";
@@ -158,17 +173,28 @@ fn create_layer(gpkg: &Gpkg, kind: Kind) -> GpkgLayer {
     .expect("create_layer")
 }
 
+fn properties(row: bench_common::Row) -> [Value; 3] {
+    [
+        Value::Integer(row.num),
+        Value::Real(row.value),
+        Value::Text(row.name),
+    ]
+}
+
 /// The dataset as the values `GpkgLayer::insert()` takes.
 fn native_rows(kind: Kind, n: usize) -> Vec<(geo_types::Geometry, [Value; 3])> {
     rows(kind, n)
+        .map(|row| (geo_geometry(kind, &row.coords), properties(row)))
+        .collect()
+}
+
+/// The dataset with the geometries as WKB, for `GpkgLayer::insert_wkb()`.
+fn wkb_rows(kind: Kind, n: usize) -> Vec<(Vec<u8>, [Value; 3])> {
+    rows(kind, n)
         .map(|row| {
-            let geometry = geo_geometry(kind, &row.coords);
-            let properties = [
-                Value::Integer(row.num),
-                Value::Real(row.value),
-                Value::Text(row.name),
-            ];
-            (geometry, properties)
+            let mut wkb = Vec::new();
+            write_wkb(kind, &row.coords, &mut wkb);
+            (wkb, properties(row))
         })
         .collect()
 }
@@ -179,6 +205,38 @@ fn write_insert(path: &str, kind: Kind, rows: &[(geo_types::Geometry, [Value; 3]
     for (geometry, properties) in rows {
         layer.insert(geometry, properties.iter()).expect("insert");
     }
+    written(rows.len())
+}
+
+fn write_insert_bulk(
+    path: &str,
+    kind: Kind,
+    rows: &[(geo_types::Geometry, [Value; 3])],
+) -> Checksum {
+    let gpkg = Gpkg::open(path).expect("open");
+    let layer = create_layer(&gpkg, kind);
+    layer
+        .bulk_write(|| {
+            for (geometry, properties) in rows {
+                layer.insert(geometry, properties.iter())?;
+            }
+            Ok(())
+        })
+        .expect("bulk_write");
+    written(rows.len())
+}
+
+fn write_insert_wkb_bulk(path: &str, kind: Kind, rows: &[(Vec<u8>, [Value; 3])]) -> Checksum {
+    let gpkg = Gpkg::open(path).expect("open");
+    let layer = create_layer(&gpkg, kind);
+    layer
+        .bulk_write(|| {
+            for (wkb, properties) in rows {
+                layer.insert_wkb(&Wkb::try_new(wkb)?, properties.iter())?;
+            }
+            Ok(())
+        })
+        .expect("bulk_write");
     written(rows.len())
 }
 
@@ -193,7 +251,28 @@ fn write_arrow(path: &str, batches: &[arrow_array::RecordBatch]) -> Checksum {
     written(n)
 }
 
-/// What a transaction would buy: the layer `rusqlite-gpkg` creates, filled
+/// Write the batches in `GpkgLayer::bulk_write()`. The layer must exist for
+/// that, and it is the writer that creates it, so an empty batch goes first.
+/// (With the first real batch instead, its rows would go through the triggers.)
+fn write_arrow_bulk(path: &str, batches: &[arrow_array::RecordBatch]) -> Checksum {
+    let gpkg = Gpkg::open(path).expect("open");
+    let mut writer = ArrowGpkgWriter::new(&gpkg, LAYER_NAME).expect("writer");
+    writer.write(&batches[0].slice(0, 0)).expect("create layer");
+    let layer = gpkg.get_layer(LAYER_NAME).expect("layer");
+    let mut n = 0;
+    layer
+        .bulk_write(|| {
+            for batch in batches {
+                writer.write(batch)?;
+                n += batch.num_rows();
+            }
+            Ok(())
+        })
+        .expect("bulk_write");
+    written(n)
+}
+
+/// What the spatial index costs: the layer `rusqlite-gpkg` creates, filled
 /// with plain `rusqlite` in a single transaction.
 ///
 /// With `spatial_index`, the R-tree triggers `rusqlite-gpkg` installs update

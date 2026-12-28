@@ -53,7 +53,7 @@ closing it.
   WKB. The WKB is not decoded.
 - **Write, feature by feature**: create a file and a layer, then write every
   feature. The features are built in each API's own types (`geo_types`
-  geometries, `OGRGeometry`) before the clock starts.
+  geometries, `OGRGeometry`, WKB for `insert_wkb()`) before the clock starts.
 - **Write, from Arrow record batches**: the same, from record batches of 65,536
   rows built before the clock starts.
 
@@ -74,12 +74,17 @@ data.
   threads by default; `rusqlite-gpkg` is single-threaded.
 - **Transactions.** GDAL writes inside `GDALDatasetStartTransaction()`, and
   `geopackage` in one transaction (`batch_size = 0`), as their documentation
-  recommends for bulk loads. `rusqlite-gpkg` has no transaction API, so every
-  row is a transaction of its own. These cases are run once and with fewer
-  rows, as noted in the tables; their rate does not depend on the number of rows.
-- **Spatial index.** All three create an R-tree by default. GDAL and
-  `geopackage` build it in bulk after the rows are in; `rusqlite-gpkg` updates
-  it by triggers, row by row.
+  recommends for bulk loads. The counterpart in `rusqlite-gpkg` is
+  `GpkgLayer::bulk_write()`. Without it, `insert()` commits every row, and
+  `ArrowGpkgWriter` every record batch. The case that commits every row is run
+  once and with fewer rows, as noted in the tables; its rate does not depend on
+  the number of rows.
+- **Spatial index.** All three create an R-tree by default. GDAL,
+  `geopackage`, and `bulk_write()` build it in bulk after the rows are in;
+  without `bulk_write()`, `rusqlite-gpkg` updates it by triggers, row by row.
+- **`ArrowGpkgWriter` in `bulk_write()`.** The writer creates the layer from
+  the first batch, and `bulk_write()` needs the layer, so this case first
+  writes an empty batch and then all the batches in `bulk_write()`.
 
 ## Results
 
