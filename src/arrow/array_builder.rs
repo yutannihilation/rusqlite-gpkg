@@ -44,6 +44,7 @@ impl ArrayBuilder {
         }
     }
 
+    #[inline]
     pub(super) fn push(&mut self, value: ValueRef<'_>) -> Result<()> {
         match self {
             Self::Boolean(builder) => match value {
