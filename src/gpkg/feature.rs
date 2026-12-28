@@ -155,7 +155,9 @@ pub(crate) fn gpkg_geometry_to_wkb<'a>(b: &'a [u8]) -> Result<Wkb<'a>> {
 /// Get the XY bounds from the envelope in the header if available. Otherwise, compute
 /// them from the coordinates.
 ///
-/// Returns `None` if the geometry is empty.
+/// Returns `None` if the geometry is empty. Both `ST_MinX()` etc., which the triggers
+/// that maintain the R-tree call, and the bulk build of the R-tree are based on this,
+/// so they agree with each other.
 pub(crate) fn gpkg_geometry_bounds(b: &[u8]) -> Result<Option<Bounds>> {
     if let Some(envelope) = gpkg_geometry_envelope(b)? {
         return Ok(Some(envelope));

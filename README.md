@@ -188,6 +188,28 @@ let values: Vec<Value> = raw.iter().map(|v| convert_to_value(v)).collect();
 layer.insert(Point::new(1.0, 2.0), values.iter())?;
 ```
 
+To write many features to one layer, wrap the writes in
+`GpkgLayer::bulk_write`. Normally, every `insert` is committed on its own and
+updates the R-tree spatial index of the layer. Within `bulk_write`, all the
+writes are one transaction, and the index is rebuilt once at the end, which is
+several times faster and makes a more compact index. If the closure returns an
+error, everything it wrote is rolled back.
+
+```rs
+layer.bulk_write(|| {
+    for (i, point) in points.iter().enumerate() {
+        layer.insert(*point, params![format!("point {i}"), i as i64])?;
+    }
+    Ok(())
+})?;
+```
+
+The rebuild reads every geometry of the layer and holds about 40 bytes of
+memory per feature, so `bulk_write` is for many writes, not for a few changes
+to a large layer. `GpkgLayer::rebuild_spatial_index` does the rebuild alone.
+[`docs/rtree.md`](./docs/rtree.md) explains, with figures, how the spatial
+index works and how `bulk_write` builds it.
+
 ### GpkgFeature
 
 `GpkgFeature` represents one row in a layer. You usually obtain it by iterating
@@ -326,6 +348,11 @@ every zoom level (`matrix_width * tile_width * pixel_x_size` wide; a relative
 difference of up to 1e-3 is accepted, as in GDAL's validator), so it is often
 larger than the raster itself. `GpkgTilePyramid::set_extent()`
 records the true extent, which is what GDAL and QGIS use to clip the tiles.
+
+## Benchmarks
+
+[`benchmarks/`](./benchmarks) compares the vector read and write speed with GDAL
+and other GeoPackage implementations.
 
 ## Disclaimer
 

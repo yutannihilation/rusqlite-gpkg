@@ -18,7 +18,7 @@ pub enum GpkgError {
     #[cfg(feature = "image")]
     #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
     Image(image::ImageError),
-    /// A geometry type in metadata could not be mapped to a supported WKB geometry type.
+    /// A geometry type in metadata or WKB is not supported.
     UnsupportedGeometryType(String),
     /// A column type declared in SQLite metadata is not supported by this crate.
     UnsupportedColumnType {
@@ -39,6 +39,8 @@ pub enum GpkgError {
         expected: usize,
         got: usize,
     },
+    /// The batch size of a batched reader (e.g., `features_batch()`) is zero.
+    InvalidBatchSize,
     /// Invalid GeoPackage geometry flags byte.
     InvalidGpkgGeometryFlags(u8),
     /// GeoPackage geometry blob is too short for the fixed header.
@@ -91,6 +93,11 @@ pub enum GpkgError {
     },
     /// Layer schema has no geometry column.
     MissingGeometryColumn {
+        layer_name: String,
+    },
+    /// The layer has no R-tree spatial index (e.g., `rebuild_spatial_index()` on a layer that
+    /// was created without one).
+    MissingSpatialIndex {
         layer_name: String,
     },
     /// Attempted to use `get_layer()` on an attribute table (use `get_attribute_table()` instead).
@@ -157,6 +164,10 @@ pub enum GpkgError {
         actual: &'static str,
     },
     ReadOnly,
+    /// SQLite rolled back the whole transaction by itself because of an earlier error (e.g. a
+    /// full disk), and the closure of [`GpkgLayer::bulk_write`][crate::GpkgLayer::bulk_write]
+    /// ignored that error.
+    TransactionRolledBack,
 }
 
 impl fmt::Display for GpkgError {
@@ -190,6 +201,7 @@ impl fmt::Display for GpkgError {
             Self::InvalidPropertyCount { expected, got } => {
                 write!(f, "invalid property count: expected {expected}, got {got}")
             }
+            Self::InvalidBatchSize => write!(f, "batch_size must be greater than zero"),
             Self::InvalidGpkgGeometryFlags(flags) => {
                 write!(f, "invalid gpkg geometry flags: {flags:#04x}")
             }
@@ -237,6 +249,9 @@ impl fmt::Display for GpkgError {
             }
             Self::MissingGeometryColumn { layer_name } => {
                 write!(f, "no geometry column found for layer: {layer_name}")
+            }
+            Self::MissingSpatialIndex { layer_name } => {
+                write!(f, "no R-tree spatial index found for layer: {layer_name}")
             }
             Self::NotAFeatureLayer { layer_name } => {
                 write!(
@@ -322,6 +337,10 @@ impl fmt::Display for GpkgError {
                 )
             }
             Self::ReadOnly => write!(f, "operation not allowed on read-only connection"),
+            Self::TransactionRolledBack => write!(
+                f,
+                "the transaction was already rolled back because of an earlier error"
+            ),
         }
     }
 }

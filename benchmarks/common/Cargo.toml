@@ -1,0 +1,11 @@
+[package]
+name = "bench-common"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arrow-array = "60.1.0"
+arrow-schema = "60.1.0"
+geo-traits = { version = "0.3.0", default-features = false }
+geo-types = "0.7"
