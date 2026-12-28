@@ -27,7 +27,7 @@ type SharedFile = Rc<RefCell<Option<Box<dyn FileData>>>>;
 type SharedFiles = Rc<RefCell<HashMap<String, SharedFile>>>;
 
 struct WriterState {
-    /// `None` after `release()`.
+    /// `None` after `take()`.
     writer: Option<Box<dyn HybridWriter>>,
     /// Last known cursor position. `None` means unknown — initial state,
     /// after a writer replacement, or after a failed seek/write that may
@@ -81,14 +81,21 @@ impl WriterState {
         self.pos = None;
     }
 
-    /// Flush the writer and drop it, even if the flush fails. This does nothing
-    /// if the writer was already released.
-    fn release(&mut self) -> std::io::Result<()> {
+    fn take(&mut self) -> Option<Box<dyn HybridWriter>> {
         self.pos = None;
-        match self.writer.take() {
-            Some(mut writer) => writer.flush(),
-            None => Ok(()),
-        }
+        self.writer.take()
+    }
+}
+
+/// Flush the writer and drop it, even if the flush fails. This does nothing if
+/// the writer was already released.
+fn release_writer(state: &RefCell<WriterState>) -> std::io::Result<()> {
+    // End the borrow first: `flush()` and `drop()` are the user's code, which may
+    // open another GeoPackage on the same VFS.
+    let writer = state.borrow_mut().take();
+    match writer {
+        Some(mut writer) => writer.flush(),
+        None => Ok(()),
     }
 }
 
@@ -175,25 +182,25 @@ impl HybridVfsBuilder {
     /// `Gpkg` and all its layers and tables are dropped, or when this returns an error.
     /// An error of this last flush is not reported.
     pub fn open_gpkg<P: AsRef<Path>>(self, sqlite_filename: P) -> CrateResult<Gpkg> {
-        let writer = self.writer;
-        let handle = DEFAULT_HYBRID_VFS.with(|slot| -> CrateResult<HybridVfsHandle> {
-            let mut slot = slot.borrow_mut();
-            if let Some(handle) = slot.as_ref() {
-                handle.replace_boxed_writer(writer);
-                return Ok(handle.clone());
+        let registered = DEFAULT_HYBRID_VFS.with(|slot| slot.borrow().clone());
+        let handle = match registered {
+            Some(handle) => {
+                handle.replace_boxed_writer(self.writer);
+                handle
             }
-
-            let vfs = HybridVfsBuilder { writer }
-                .register_with_handle("hybrid-opfs-default", false, true)
-                .map_err(|e| GpkgError::Vfs(format!("{e}")))?;
-            *slot = Some(vfs.clone());
-            Ok(vfs)
-        })?;
+            None => {
+                let handle = self
+                    .register_with_handle("hybrid-opfs-default", false, true)
+                    .map_err(|e| GpkgError::Vfs(format!("{e}")))?;
+                DEFAULT_HYBRID_VFS.with(|slot| *slot.borrow_mut() = Some(handle.clone()));
+                handle
+            }
+        };
 
         handle.open_gpkg(sqlite_filename).inspect_err(|_| {
             // Closing the file releases the writer, but SQLite may have failed
             // before it opened the file.
-            let _ = handle.writer.borrow_mut().release();
+            let _ = release_writer(&handle.writer);
         })
     }
 }
@@ -230,6 +237,10 @@ impl HybridVfsHandle {
     }
 
     fn replace_boxed_writer(&self, writer: Box<dyn HybridWriter>) {
+        // Like in `release_writer()`, drop the previous writer outside the borrow.
+        // Do this first, so that a GeoPackage it opens does not get `writer`.
+        let previous = self.writer.borrow_mut().take();
+        drop(previous);
         self.clear_files();
         self.writer.borrow_mut().replace(writer);
     }
@@ -516,10 +527,7 @@ impl VfsStore for HybridStore {
         // the one of the `Gpkg`.
         if state.release_on_close && !has_open_database(&state.files.borrow()) {
             state.files.borrow_mut().clear();
-            state
-                .writer
-                .borrow_mut()
-                .release()
+            release_writer(&state.writer)
                 .map_err(|e| VfsError::new(VfsErrorCode::Io, e.to_string().into()))?;
         }
         Ok(())
@@ -843,5 +851,80 @@ mod tests {
 
         handle.replace_writer(io::empty());
         assert!(tracked.is_dropped());
+    }
+
+    /// A writer that writes another GeoPackage when it is dropped.
+    struct ChainedSink {
+        inner: Cursor<Vec<u8>>,
+        next: TrackedWriter,
+    }
+
+    impl ChainedSink {
+        fn new(next: &TrackedWriter) -> Self {
+            Self {
+                inner: Cursor::default(),
+                next: next.clone(),
+            }
+        }
+    }
+
+    impl Write for ChainedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for ChainedSink {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    impl Drop for ChainedSink {
+        fn drop(&mut self) {
+            let gpkg = Gpkg::open_with_writer("next.gpkg", self.next.sink()).expect("open next");
+            create_points(&gpkg);
+        }
+    }
+
+    fn assert_has_points(tracked: &TrackedWriter) {
+        assert!(tracked.is_dropped());
+        let bytes = tracked.0.borrow().data.get_ref().clone();
+        let restored = Gpkg::from_bytes(&bytes).expect("from_bytes");
+        assert_eq!(restored.list_layers().expect("list_layers"), ["points"]);
+    }
+
+    #[wasm_bindgen_test]
+    fn writer_can_open_another_gpkg_when_connection_is_closed() {
+        let next = TrackedWriter::default();
+        let gpkg = Gpkg::open_with_writer("first.gpkg", ChainedSink::new(&next)).expect("open");
+        drop(gpkg);
+        assert_has_points(&next);
+    }
+
+    #[wasm_bindgen_test]
+    fn writer_can_open_another_gpkg_when_opening_fails() {
+        let next = TrackedWriter::default();
+        assert!(Gpkg::open_with_writer("nul\0.gpkg", ChainedSink::new(&next)).is_err());
+        assert_has_points(&next);
+    }
+
+    #[wasm_bindgen_test]
+    fn writer_can_open_another_gpkg_when_it_is_replaced() {
+        let next = TrackedWriter::default();
+        let first = Gpkg::open_with_writer("first.gpkg", ChainedSink::new(&next)).expect("open");
+
+        // `first` is still open, so this call drops its writer.
+        let tracked = TrackedWriter::default();
+        let gpkg = Gpkg::open_with_writer("second.gpkg", tracked.sink()).expect("open second");
+        assert_has_points(&next);
+
+        create_points(&gpkg);
+        drop(first);
+        drop(gpkg);
+        assert_has_points(&tracked);
     }
 }
