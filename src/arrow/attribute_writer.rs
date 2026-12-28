@@ -1,6 +1,7 @@
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 
+use super::extract_value;
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgAttributeTable;
@@ -133,85 +134,6 @@ fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Result<ColumnType> 
             "Unsupported Arrow data type for GeoPackage column: {other:?}"
         ))),
     }
-}
-
-fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusqlite::types::Value> {
-    if array.is_null(row_idx) {
-        return Ok(rusqlite::types::Value::Null);
-    }
-
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::BooleanArray>() {
-        return Ok(rusqlite::types::Value::Integer(if a.value(row_idx) {
-            1
-        } else {
-            0
-        }));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int8Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int16Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int32Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Int64Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx)));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt8Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt16Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt32Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::UInt64Array>() {
-        return Ok(rusqlite::types::Value::Integer(a.value(row_idx) as i64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float32Array>() {
-        return Ok(rusqlite::types::Value::Real(a.value(row_idx) as f64));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::Float64Array>() {
-        return Ok(rusqlite::types::Value::Real(a.value(row_idx)));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::StringArray>() {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::LargeStringArray>()
-    {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::StringViewArray>()
-    {
-        return Ok(rusqlite::types::Value::Text(a.value(row_idx).to_string()));
-    }
-    if let Some(a) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::LargeBinaryArray>()
-    {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
-    if let Some(a) = array
-        .as_any()
-        .downcast_ref::<arrow_array::BinaryViewArray>()
-    {
-        return Ok(rusqlite::types::Value::Blob(a.value(row_idx).to_vec()));
-    }
-
-    Err(GpkgError::GeoArrow(format!(
-        "Unsupported Arrow array type: {:?}",
-        array.data_type()
-    )))
 }
 
 #[cfg(all(test, feature = "arrow"))]
