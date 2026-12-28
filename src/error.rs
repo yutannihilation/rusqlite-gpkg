@@ -2,7 +2,10 @@ use std::error::Error;
 use std::fmt;
 
 /// Crate error type for GeoPackage operations.
+///
+/// New variants can be added in any release, so a `match` on this needs a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum GpkgError {
     /// Wraps errors returned by `rusqlite`.
     Sql(rusqlite::Error),
@@ -13,9 +16,9 @@ pub enum GpkgError {
     /// Wraps errors returned by Arrow APIs.
     #[cfg(feature = "arrow")]
     Arrow(arrow_schema::ArrowError),
-    /// Wraps errors returned by GeoArrow APIs as strings.
+    /// Wraps errors returned by GeoArrow APIs.
     #[cfg(feature = "arrow")]
-    GeoArrow(String),
+    GeoArrow(geoarrow_schema::error::GeoArrowError),
     /// Wraps errors returned by the `image` crate when decoding or encoding tiles.
     #[cfg(feature = "image")]
     #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
@@ -29,71 +32,41 @@ pub enum GpkgError {
         declared_type: String,
     },
     /// Invalid `z` / `m` dimension flag in GeoPackage metadata.
-    InvalidAxisRequirement {
-        value: i8,
-    },
+    InvalidAxisRequirement { value: i8 },
     /// A `DimensionSpec` with optional Z or M cannot be converted to a single `Dimension`.
-    InvalidDimension {
-        z: i8,
-        m: i8,
-    },
+    InvalidDimension { z: i8, m: i8 },
     /// Property count did not match the layer schema.
-    InvalidPropertyCount {
-        expected: usize,
-        got: usize,
-    },
+    InvalidPropertyCount { expected: usize, got: usize },
     /// The batch size of a batched reader (e.g., `features_batch()`) is zero.
     InvalidBatchSize,
     /// Invalid GeoPackage geometry flags byte.
     InvalidGpkgGeometryFlags(u8),
     /// GeoPackage geometry blob is too short for the fixed header.
-    InvalidGpkgGeometryLength {
-        len: usize,
-        minimum: usize,
-    },
+    InvalidGpkgGeometryLength { len: usize, minimum: usize },
     /// GeoPackage geometry blob is too short for the declared envelope payload.
-    InvalidGpkgGeometryEnvelope {
-        len: usize,
-        required: usize,
-    },
+    InvalidGpkgGeometryEnvelope { len: usize, required: usize },
     /// Dynamic `Value` type did not match the expected conversion target.
     ValueTypeMismatch {
         expected: &'static str,
         actual: &'static str,
     },
     /// Numeric conversion failed because the value is out of range.
-    ValueOutOfRange {
-        target: &'static str,
-    },
+    ValueOutOfRange { target: &'static str },
     /// Requested feature property does not exist in the feature.
-    MissingProperty {
-        property: String,
-    },
+    MissingProperty { property: String },
     /// A layer with the same name already exists.
-    LayerAlreadyExists {
-        layer_name: String,
-    },
+    LayerAlreadyExists { layer_name: String },
     /// Attribute table must not contain geometry-typed columns.
-    GeometryColumnInAttributeTable {
-        column: String,
-    },
+    GeometryColumnInAttributeTable { column: String },
     /// Referenced `srs_id` does not exist in `gpkg_spatial_ref_sys`.
-    MissingSpatialRefSysId {
-        srs_id: i32,
-    },
+    MissingSpatialRefSysId { srs_id: i32 },
     /// The table is registered in the GeoPackage metadata (e.g., `gpkg_contents`) but does not
     /// exist in the database.
-    MissingTable {
-        table_name: String,
-    },
+    MissingTable { table_name: String },
     /// Layer schema has multiple primary key columns, which is unsupported.
-    CompositePrimaryKeyUnsupported {
-        layer_name: String,
-    },
+    CompositePrimaryKeyUnsupported { layer_name: String },
     /// Layer schema has no primary key column.
-    MissingPrimaryKeyColumn {
-        layer_name: String,
-    },
+    MissingPrimaryKeyColumn { layer_name: String },
     /// A row has no usable ID, because its primary key is not an integer (e.g., text or NULL).
     /// Of the readers of this crate, only the Arrow ones, which don't return the ID, support
     /// such keys.
@@ -104,37 +77,23 @@ pub enum GpkgError {
     /// Rows cannot be inserted into the table, because SQLite would not assign a value to its
     /// primary key. It does so only for a column declared as `INTEGER PRIMARY KEY`; one of
     /// another type (e.g., `BIGINT`) would be NULL.
-    PrimaryKeyNotAssigned {
-        table_name: String,
-        column: String,
-    },
-    /// Layer schema has no geometry column.
-    MissingGeometryColumn {
-        layer_name: String,
-    },
+    PrimaryKeyNotAssigned { table_name: String, column: String },
+    /// Layer schema has no geometry column. For an Arrow schema, that is a column with a
+    /// GeoArrow extension type.
+    MissingGeometryColumn { layer_name: String },
     /// The layer has no R-tree spatial index (e.g., `rebuild_spatial_index()` on a layer that
     /// was created without one).
-    MissingSpatialIndex {
-        layer_name: String,
-    },
+    MissingSpatialIndex { layer_name: String },
     /// Attempted to use `get_layer()` on an attribute table (use `get_attribute_table()` instead).
-    NotAFeatureLayer {
-        layer_name: String,
-    },
+    NotAFeatureLayer { layer_name: String },
     /// Attempted to use `get_attribute_table()` on a feature layer (use `get_layer()` instead).
-    NotAnAttributeTable {
-        layer_name: String,
-    },
+    NotAnAttributeTable { layer_name: String },
     /// Attempted to use a tile pyramid method (e.g., `get_tile_pyramid()`) on a table that is
     /// not a tile pyramid (use `get_layer()` or `get_attribute_table()` instead).
-    NotATilePyramid {
-        table_name: String,
-    },
+    NotATilePyramid { table_name: String },
     /// The content is an SQL view, but the called method changes tables only (e.g.,
     /// `delete_tile_pyramid()` on a tile pyramid defined as a view).
-    NotATable {
-        table_name: String,
-    },
+    NotATable { table_name: String },
     /// Table has a `data_type` in `gpkg_contents` that the called method does not support
     /// (e.g., `get_layer()` on a table of `"tiles"`), or that this crate does not support at all.
     UnsupportedDataType {
@@ -143,9 +102,7 @@ pub enum GpkgError {
     },
     /// A tile matrix set does not satisfy the constraints of the GeoPackage spec, or a tile
     /// pyramid has no tile matrix set.
-    InvalidTileMatrixSet {
-        reason: String,
-    },
+    InvalidTileMatrixSet { reason: String },
     /// Tile data is in a format that the tile pyramid does not support. `format` is `None` when
     /// the data is not in any image format this crate recognizes.
     UnsupportedTileFormat {
@@ -167,9 +124,7 @@ pub enum GpkgError {
         actual: Option<(u32, u32)>,
     },
     /// An extent whose values are not finite, or whose minimum is not less than its maximum.
-    InvalidExtent {
-        extent: [f64; 4],
-    },
+    InvalidExtent { extent: [f64; 4] },
     /// A feature row has a `NULL` geometry value.
     NullGeometryValue,
     /// Hybrid/custom VFS registration or usage failed.
@@ -182,9 +137,24 @@ pub enum GpkgError {
     },
     /// A batch passed to an Arrow writer does not have the same columns as the first batch.
     #[cfg(feature = "arrow")]
-    ArrowSchemaMismatch {
-        reason: String,
+    ArrowSchemaMismatch { reason: String },
+    /// A column passed to an Arrow writer is of a data type that has no corresponding GeoPackage
+    /// column type (e.g., `Date32` or `Struct`).
+    #[cfg(feature = "arrow")]
+    UnsupportedArrowType {
+        column: String,
+        data_type: arrow_schema::DataType,
     },
+    /// The geometry column passed to [`ArrowGpkgWriter`](crate::ArrowGpkgWriter) is in an encoding
+    /// that it doesn't support (e.g., `geoarrow.wkt` or `geoarrow.box`).
+    #[cfg(feature = "arrow")]
+    UnsupportedGeometryEncoding { column: String, encoding: String },
+    /// The `srs_id` cannot be determined from the CRS of a GeoArrow geometry column, because the
+    /// CRS is malformed, or is identified by neither an EPSG code nor `OGC:CRS84`.
+    #[cfg(feature = "arrow")]
+    UnsupportedCrs { reason: String },
+    /// The called method writes to the GeoPackage, but the connection is read-only (e.g., it was
+    /// opened with [`Gpkg::open_read_only()`](crate::Gpkg::open_read_only)).
     ReadOnly,
     /// SQLite rolled back the whole transaction by itself because of an earlier error (e.g. a
     /// full disk), and the closure of [`GpkgLayer::bulk_write`][crate::GpkgLayer::bulk_write]
@@ -377,6 +347,20 @@ impl fmt::Display for GpkgError {
                     "batch does not match the schema of the first batch: {reason}"
                 )
             }
+            #[cfg(feature = "arrow")]
+            Self::UnsupportedArrowType { column, data_type } => {
+                write!(
+                    f,
+                    "unsupported Arrow data type for column '{column}': {data_type}"
+                )
+            }
+            #[cfg(feature = "arrow")]
+            Self::UnsupportedGeometryEncoding { column, encoding } => write!(
+                f,
+                "unsupported encoding of geometry column '{column}': {encoding}"
+            ),
+            #[cfg(feature = "arrow")]
+            Self::UnsupportedCrs { reason } => write!(f, "unsupported CRS: {reason}"),
             Self::ReadOnly => write!(f, "operation not allowed on read-only connection"),
             Self::TransactionRolledBack => write!(
                 f,
@@ -393,6 +377,8 @@ impl Error for GpkgError {
             Self::Wkb(err) => Some(err),
             #[cfg(feature = "arrow")]
             Self::Arrow(err) => Some(err),
+            #[cfg(feature = "arrow")]
+            Self::GeoArrow(err) => Some(err),
             #[cfg(feature = "image")]
             Self::Image(err) => Some(err),
             _ => None,
@@ -425,6 +411,13 @@ impl From<GpkgError> for arrow_schema::ArrowError {
 impl From<arrow_schema::ArrowError> for GpkgError {
     fn from(value: arrow_schema::ArrowError) -> Self {
         GpkgError::Arrow(value)
+    }
+}
+
+#[cfg(feature = "arrow")]
+impl From<geoarrow_schema::error::GeoArrowError> for GpkgError {
+    fn from(value: geoarrow_schema::error::GeoArrowError) -> Self {
+        GpkgError::GeoArrow(value)
     }
 }
 
