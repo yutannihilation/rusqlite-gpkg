@@ -7,7 +7,7 @@ use wkb::reader::{Dimension, Wkb};
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
-use crate::gpkg::wkb_to_gpkg_geometry;
+use crate::gpkg::{geometry_to_gpkg_geometry, wkb_to_gpkg_geometry};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
 
@@ -185,9 +185,7 @@ impl<'a> ArrowGpkgWriter<'a> {
             has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
             let geom_blob = if contains_ewkb(&wkb)? {
                 // GeoPackage allows only ISO WKB, so encode the geometry again.
-                let mut iso_wkb = Vec::with_capacity(wkb_bytes.len());
-                wkb::writer::write_geometry(&mut iso_wkb, &wkb, &Default::default())?;
-                wkb_to_gpkg_geometry(Wkb::try_new(&iso_wkb)?, state.srs_id)?
+                geometry_to_gpkg_geometry(&wkb, state.srs_id)?
             } else {
                 wkb_to_gpkg_geometry(wkb, state.srs_id)?
             };

@@ -67,13 +67,13 @@
 //!   mode (`SQLITE_DBCONFIG_DEFENSIVE`); the rebuild fails with that error.
 
 use crate::error::Result;
+use crate::gpkg::gpkg_geometry_bounds;
 use crate::ogc_sql::{
     SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_RTREE_TRIGGERS, gpkg_rtree_create_sql,
     gpkg_rtree_drop_sql, rtree_name, sql_drop_trigger, sql_rtree_clear_shadow_tables,
     sql_rtree_insert_node, sql_rtree_insert_parent, sql_rtree_insert_rowid, sql_rtree_node_size,
     sql_select_id_and_geometry,
 };
-use crate::sql_functions::gpkg_geometry_bounds;
 use rusqlite::Connection;
 use std::cmp::Ordering;
 
