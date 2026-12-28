@@ -428,7 +428,7 @@ mod tests {
             writer.write(&batch?)?;
         }
         let copy = gpkg.get_layer("copy")?;
-        assert_eq!(copy.srs_id, 0);
+        assert_eq!(copy.srs_id(), 0);
         assert_eq!(copy.features()?.len(), 1);
         Ok(())
     }
@@ -476,7 +476,7 @@ mod tests {
         // -1 is registered
         let target = Gpkg::open_in_memory()?;
         ArrowGpkgWriter::new(&target, "copy")?.write(&batch)?;
-        assert_eq!(target.get_layer("copy")?.srs_id, -1);
+        assert_eq!(target.get_layer("copy")?.srs_id(), -1);
         Ok(())
     }
 }

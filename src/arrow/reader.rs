@@ -44,14 +44,17 @@ impl<'a> ArrowGpkgReader<'a> {
         let layer = gpkg.get_layer(layer_name)?;
         let query = PagedQuery::new(&gpkg.conn, batch_size, |range| {
             sql_select_features(
-                &layer.layer_name,
-                &layer.geometry_column,
-                &layer.primary_key_column,
-                layer.property_columns.iter().map(|spec| spec.name.as_str()),
+                layer.layer_name(),
+                layer.geometry_column(),
+                layer.primary_key_column(),
+                layer
+                    .property_columns()
+                    .iter()
+                    .map(|spec| spec.name.as_str()),
                 range,
             )
         })?;
-        let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id)?;
+        let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id())?;
         Ok(Self::new_inner(query, &layer, wkb_type, batch_size))
     }
 
@@ -62,15 +65,15 @@ impl<'a> ArrowGpkgReader<'a> {
         batch_size: u32,
     ) -> Self {
         let schema_ref = Self::construct_arrow_schema(
-            &layer.property_columns,
-            &layer.geometry_column,
+            layer.property_columns(),
+            layer.geometry_column(),
             &wkb_type,
         );
 
         Self {
             query,
             batch_size: batch_size as usize,
-            property_columns: layer.property_columns.clone(),
+            property_columns: layer.property_columns().to_vec(),
             wkb_type,
             end_or_invalid_state: false,
             schema_ref,
@@ -472,7 +475,7 @@ mod tests {
         layer.insert(first_geom, params![true, "alpha", 1.25, 7])?;
         layer.insert(second_geom, params![false, "beta", 2.5, 9])?;
 
-        let mut iter = ArrowGpkgReader::new(&gpkg, &layer.layer_name, 10)?;
+        let mut iter = ArrowGpkgReader::new(&gpkg, layer.layer_name(), 10)?;
         let batch = iter.next().transpose()?.expect("first batch");
 
         let schema = batch.schema();
@@ -556,7 +559,7 @@ mod tests {
             params!["2024-01-15", "2024-01-15T10:30:00.000Z"],
         )?;
 
-        let mut iter = ArrowGpkgReader::new(&gpkg, &layer.layer_name, 10)?;
+        let mut iter = ArrowGpkgReader::new(&gpkg, layer.layer_name(), 10)?;
         let batch = iter.next().transpose()?.expect("first batch");
 
         let schema = batch.schema();
@@ -604,7 +607,7 @@ mod tests {
 
         let mut values = Vec::new();
         let mut batch_sizes = Vec::new();
-        let iter = ArrowGpkgReader::new(&gpkg, &layer.layer_name, 2)?;
+        let iter = ArrowGpkgReader::new(&gpkg, layer.layer_name(), 2)?;
         for batch in iter {
             let batch = batch?;
             batch_sizes.push(batch.num_rows());
@@ -737,7 +740,7 @@ mod tests {
 
         let copy = gpkg.get_layer("copy")?;
         let types: Vec<_> = copy
-            .property_columns
+            .property_columns()
             .iter()
             .map(|c| c.column_type)
             .collect();

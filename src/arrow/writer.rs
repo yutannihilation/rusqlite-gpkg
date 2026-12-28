@@ -945,8 +945,8 @@ mod tests {
             ArrowGpkgWriter::new(&gpkg, "layer")?.write(&batch)?;
 
             let layer = gpkg.get_layer("layer")?;
-            assert_eq!(layer.geometry_column, "geom");
-            assert_eq!(layer.srs_id, 4326);
+            assert_eq!(layer.geometry_column(), "geom");
+            assert_eq!(layer.srs_id(), 4326);
             let features = layer.features()?;
             assert_eq!(features.len(), 1);
             assert_eq!(features[0].property("props"), Some("{}".into()));
@@ -977,8 +977,8 @@ mod tests {
         let gpkg = Gpkg::open_in_memory()?;
         ArrowGpkgWriter::new(&gpkg, "layer")?.write(batch)?;
         let layer = gpkg.get_layer("layer")?;
-        assert_eq!(layer.geometry_dimension.to_zm(), expected_zm);
-        assert_eq!(layer.srs_id, 4326);
+        assert_eq!(layer.geometry_dimension().to_zm(), expected_zm);
+        assert_eq!(layer.srs_id(), 4326);
         Ok(gpkg
             .conn
             .prepare("SELECT geom FROM layer ORDER BY fid")?
@@ -1093,7 +1093,7 @@ mod tests {
         let batch = batch_from_columns([wkt, native.clone()]);
         ArrowGpkgWriter::new(&gpkg, "layer")?.write(&batch)?;
         let layer = gpkg.get_layer("layer")?;
-        assert_eq!(layer.geometry_column, "native");
+        assert_eq!(layer.geometry_column(), "native");
         let features = layer.features()?;
         assert_eq!(features[0].property("wkt"), Some("POINT (3 4)".into()));
 
@@ -1295,7 +1295,7 @@ mod tests {
         expected_dimensions: &[Dimension],
     ) -> Result<()> {
         let layer = gpkg.get_layer(layer_name)?;
-        assert_eq!(layer.geometry_dimension.to_zm(), expected_zm);
+        assert_eq!(layer.geometry_dimension().to_zm(), expected_zm);
 
         let dimensions = layer
             .features()?
@@ -1426,13 +1426,13 @@ mod tests {
         assert!(result.is_err());
         let layer = gpkg.get_layer("points")?;
         assert_eq!(layer.features()?.len(), 1);
-        assert_eq!(layer.geometry_dimension, crate::DimensionSpec::xy());
+        assert_eq!(layer.geometry_dimension(), crate::DimensionSpec::xy());
 
         // Z must become optional although the failed batch already did it once.
         writer.write(&make_wkt_batch(&["POINT Z (1 2 3)"]))?;
         let layer = gpkg.get_layer("points")?;
         assert_eq!(layer.features()?.len(), 2);
-        assert_eq!(layer.geometry_dimension.to_zm(), (2, 0));
+        assert_eq!(layer.geometry_dimension().to_zm(), (2, 0));
         Ok(())
     }
 

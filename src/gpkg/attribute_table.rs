@@ -15,9 +15,10 @@ use super::layer::read_id;
 pub struct GpkgAttributeTable {
     pub(super) conn: Rc<rusqlite::Connection>,
     pub(super) is_read_only: bool,
-    pub table_name: String,
-    pub primary_key_column: String,
-    pub property_columns: Vec<ColumnSpec>,
+    // Read-only outside the crate: the cached SQL and index below depend on these.
+    pub(super) table_name: String,
+    pub(super) primary_key_column: String,
+    pub(super) property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
     /// Whether an inserted row gets a primary key by itself.
     pub(super) is_primary_key_assigned: bool,
@@ -26,6 +27,24 @@ pub struct GpkgAttributeTable {
 }
 
 impl GpkgAttributeTable {
+    /// The name of the table.
+    pub fn table_name(&self) -> &str {
+        &self.table_name
+    }
+
+    /// The name of the primary key column.
+    pub fn primary_key_column(&self) -> &str {
+        &self.primary_key_column
+    }
+
+    /// The property columns, in the order of
+    /// [`GpkgAttributeRow::properties()`].
+    ///
+    /// The primary key column is not included.
+    pub fn property_columns(&self) -> &[ColumnSpec] {
+        &self.property_columns
+    }
+
     /// Return all rows in the table.
     pub fn rows(&self) -> Result<Vec<GpkgAttributeRow>> {
         let columns = self.property_columns.iter().map(|spec| spec.name.as_str());
@@ -498,10 +517,11 @@ mod tests {
 
         // Re-open the table via get_attribute_table
         let table = gpkg.get_attribute_table("observations")?;
-        assert_eq!(table.table_name, "observations");
-        assert_eq!(table.property_columns.len(), 2);
-        assert_eq!(table.property_columns[0].name, "name");
-        assert_eq!(table.property_columns[1].name, "value");
+        assert_eq!(table.table_name(), "observations");
+        assert_eq!(table.primary_key_column(), "fid");
+        assert_eq!(table.property_columns().len(), 2);
+        assert_eq!(table.property_columns()[0].name, "name");
+        assert_eq!(table.property_columns()[1].name, "value");
 
         let rows = table.rows()?;
         assert_eq!(rows.len(), 1);

@@ -31,9 +31,12 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
         let table = gpkg.get_attribute_table(table_name)?;
         let query = PagedQuery::new(&gpkg.conn, batch_size, |range| {
             sql_select_attribute_rows(
-                &table.table_name,
-                &table.primary_key_column,
-                table.property_columns.iter().map(|spec| spec.name.as_str()),
+                table.table_name(),
+                table.primary_key_column(),
+                table
+                    .property_columns()
+                    .iter()
+                    .map(|spec| spec.name.as_str()),
                 range,
             )
         })?;
@@ -41,12 +44,12 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
     }
 
     fn new_inner(query: PagedQuery<'a>, table: &GpkgAttributeTable, batch_size: u32) -> Self {
-        let schema_ref = Self::construct_arrow_schema(&table.property_columns);
+        let schema_ref = Self::construct_arrow_schema(table.property_columns());
 
         Self {
             query,
             batch_size: batch_size as usize,
-            property_columns: table.property_columns.clone(),
+            property_columns: table.property_columns().to_vec(),
             end_or_invalid_state: false,
             schema_ref,
         }
