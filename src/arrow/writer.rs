@@ -1,7 +1,8 @@
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use geo_traits::{GeometryCollectionTrait, GeometryTrait, GeometryType};
 use geoarrow_schema::{CrsType, Metadata};
-use wkb::reader::Dimension;
+use wkb::reader::{Dimension, Wkb};
 
 use crate::Gpkg;
 use crate::error::{GpkgError, Result};
@@ -178,11 +179,18 @@ impl<'a> ArrowGpkgWriter<'a> {
                 return Err(GpkgError::NullGeometryValue);
             }
             let wkb_bytes = extract_wkb_bytes(geom_array, row_idx)?;
-            let wkb = wkb::reader::Wkb::try_new(&wkb_bytes)?;
+            let wkb = Wkb::try_new(&wkb_bytes)?;
             let dimension = wkb.dimension();
             has_z |= matches!(dimension, Dimension::Xyz | Dimension::Xyzm);
             has_m |= matches!(dimension, Dimension::Xym | Dimension::Xyzm);
-            let geom_blob = wkb_to_gpkg_geometry(wkb, state.srs_id)?;
+            let geom_blob = if contains_ewkb(&wkb)? {
+                // GeoPackage allows only ISO WKB, so encode the geometry again.
+                let mut iso_wkb = Vec::with_capacity(wkb_bytes.len());
+                wkb::writer::write_geometry(&mut iso_wkb, &wkb, &Default::default())?;
+                wkb_to_gpkg_geometry(Wkb::try_new(&iso_wkb)?, state.srs_id)?
+            } else {
+                wkb_to_gpkg_geometry(wkb, state.srs_id)?
+            };
             params.push(rusqlite::types::Value::Blob(geom_blob));
 
             // Property columns in schema order (skipping the geometry column)
@@ -335,6 +343,52 @@ fn extract_wkb_bytes(array: &dyn arrow_array::Array, row_idx: usize) -> Result<V
     Err(GpkgError::GeoArrow(
         "Geometry column must be Binary or LargeBinary (WKB)".to_string(),
     ))
+}
+
+/// The flags in the geometry type of EWKB: Z, M, and SRID.
+const EWKB_FLAGS: u32 = 0xE000_0000;
+
+/// Return the EWKB flags of the WKB geometry that `buf` starts with. They are 0
+/// if it is ISO WKB.
+///
+/// `Wkb::try_new()` looks only at the lowest 3 bits of the geometry type, so it
+/// accepts the types it doesn't support, and misreads them (e.g. a CurvePolygon,
+/// 10, as a LineString, 2). This rejects them.
+fn ewkb_flags(buf: &[u8]) -> Result<u32> {
+    let code = match *buf {
+        [0, a, b, c, d, ..] => u32::from_be_bytes([a, b, c, d]),
+        [1, a, b, c, d, ..] => u32::from_le_bytes([a, b, c, d]),
+        // Not reachable, because the reader has already checked the header.
+        _ => {
+            return Err(GpkgError::UnsupportedGeometryType(
+                "WKB geometry with an invalid header".to_string(),
+            ));
+        }
+    };
+    let iso_code = code & !EWKB_FLAGS;
+    // The thousands are the dimension: XY, XYZ, XYM, and XYZM.
+    if !matches!(iso_code % 1000, 1..=7) || iso_code / 1000 > 3 {
+        return Err(GpkgError::UnsupportedGeometryType(format!(
+            "WKB geometry type {iso_code}"
+        )));
+    }
+    Ok(code & EWKB_FLAGS)
+}
+
+/// Check whether a geometry is EWKB. This fails if it is, or contains, one of an
+/// unsupported type.
+///
+/// Writers of EWKB set the flags on the outermost geometry whenever they set
+/// them on any member, so the members of Multi* geometries, whose types are
+/// fixed, are not checked. Those of a collection are, because they can be curves.
+fn contains_ewkb(wkb: &Wkb<'_>) -> Result<bool> {
+    let mut is_ewkb = ewkb_flags(wkb.buf())? != 0;
+    if let GeometryType::GeometryCollection(collection) = wkb.as_type() {
+        for geometry in collection.geometries() {
+            is_ewkb |= contains_ewkb(geometry)?;
+        }
+    }
+    Ok(is_ewkb)
 }
 
 /// Extract a rusqlite-compatible value from an Arrow array at the given row index.
@@ -762,5 +816,96 @@ mod tests {
         // Z must become optional although it already did once.
         writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
         assert_layer_dimensions(&gpkg, "points", (2, 0), &[Dimension::Xy, Dimension::Xyz])
+    }
+
+    /// Little endian WKB with the type code, and the body.
+    fn raw_wkb(code: u32, body: &[&[u8]]) -> Vec<u8> {
+        let mut buf = vec![1];
+        buf.extend_from_slice(&code.to_le_bytes());
+        buf.extend(body.concat());
+        buf
+    }
+
+    fn coords(values: &[f64]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// Write the WKB with `ArrowGpkgWriter`, and return the WKB that is stored.
+    fn write_raw_wkb(wkb: &[u8]) -> Result<Vec<u8>> {
+        let geoms = arrow_array::BinaryArray::from_vec(vec![wkb]);
+        let schema = Arc::new(Schema::new(vec![Arc::new(wkb_field_4326())]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(geoms)]).expect("valid batch");
+
+        let gpkg = Gpkg::open_in_memory()?;
+        ArrowGpkgWriter::new(&gpkg, "layer")?.write(&batch)?;
+        let features = gpkg.get_layer("layer")?.features()?;
+        Ok(features[0].geometry()?.buf().to_vec())
+    }
+
+    #[test]
+    fn write_converts_ewkb_to_iso_wkb() -> Result<()> {
+        let one = &1u32.to_le_bytes();
+        let srid = &4326u32.to_le_bytes();
+        let xy = &coords(&[1.0, 2.0]);
+        let xyz = &coords(&[1.0, 2.0, 3.0]);
+        let point = &raw_wkb(1, &[xy]);
+        let point_z = &raw_wkb(1001, &[xyz]);
+        let ewkb_point = &raw_wkb(0x2000_0001, &[srid, xy]);
+        let ewkb_point_z = &raw_wkb(0x8000_0001, &[xyz]);
+
+        for (ewkb, expected) in [
+            (ewkb_point.clone(), point.clone()),
+            (raw_wkb(0xA000_0001, &[srid, xyz]), point_z.clone()),
+            // MultiPoint: the SRID is only on the outermost geometry.
+            (
+                raw_wkb(0xA000_0004, &[srid, one, ewkb_point_z]),
+                raw_wkb(1004, &[one, point_z]),
+            ),
+            // GeometryCollection, with the flags outside or inside
+            (
+                raw_wkb(0x2000_0007, &[srid, one, point]),
+                raw_wkb(7, &[one, point]),
+            ),
+            (raw_wkb(7, &[one, ewkb_point]), raw_wkb(7, &[one, point])),
+        ] {
+            assert_eq!(write_raw_wkb(&ewkb)?, expected);
+            // ISO WKB is stored as it is.
+            assert_eq!(write_raw_wkb(&expected)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_keeps_big_endian_iso_wkb() -> Result<()> {
+        let mut wkb = vec![0];
+        wkb.extend_from_slice(&1u32.to_be_bytes());
+        wkb.extend([1.0f64, 2.0].iter().flat_map(|v| v.to_be_bytes()));
+        assert_eq!(write_raw_wkb(&wkb)?, wkb);
+        Ok(())
+    }
+
+    #[test]
+    fn write_rejects_unsupported_wkb_types() -> Result<()> {
+        let one = &1u32.to_le_bytes();
+        let ring_coords = coords(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        let ring = &raw_wkb(2, &[&4u32.to_le_bytes(), &ring_coords]);
+        for curve in [
+            raw_wkb(9, &[one, ring]),            // CompoundCurve
+            raw_wkb(10, &[one, ring]),           // CurvePolygon
+            raw_wkb(1010, &[one, ring]),         // CurvePolygon Z
+            raw_wkb(0x8000_000A, &[one, ring]),  // CurvePolygon Z in EWKB
+            raw_wkb(11, &[&0u32.to_le_bytes()]), // MultiCurve
+        ] {
+            for wkb in [raw_wkb(7, &[one, &curve]), curve] {
+                // `Wkb` accepts it.
+                Wkb::try_new(&wkb)?;
+                let result = write_raw_wkb(&wkb);
+                assert!(
+                    matches!(result, Err(GpkgError::UnsupportedGeometryType(_))),
+                    "{result:?}"
+                );
+            }
+        }
+        Ok(())
     }
 }
