@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Wkb;
 
-use super::transaction::{GpkgConnection, Transaction};
+use super::transaction::Transaction;
 use super::{GpkgFeature, wkb_to_gpkg_geometry};
 
 use crate::GpkgFeatureBatchIterator;
@@ -17,7 +17,7 @@ use crate::GpkgFeatureBatchIterator;
 #[derive(Debug)]
 /// A GeoPackage layer with geometry metadata and column specs.
 pub struct GpkgLayer {
-    pub(super) conn: Rc<GpkgConnection>,
+    pub(super) conn: Rc<rusqlite::Connection>,
     pub(super) is_read_only: bool,
     pub layer_name: String,
     pub geometry_column: String,
@@ -209,9 +209,10 @@ impl GpkgLayer {
     /// faster for many features, and makes an index that is more compact and
     /// faster to query. After that, changes update the index as usual.
     ///
-    /// All of this is in one transaction, as with
-    /// [`Gpkg::transaction()`][crate::Gpkg::transaction]: if `f` returns an
-    /// error (or panics), or if the rebuild fails, everything is rolled back.
+    /// All of this is in one transaction: if `f` returns an error (or panics),
+    /// or if the rebuild fails, everything is rolled back. This alone makes
+    /// writes to a file much faster than separate calls of
+    /// [`insert()`][Self::insert], each of which is committed on its own.
     ///
     /// Notes:
     ///
@@ -224,6 +225,13 @@ impl GpkgLayer {
     ///   changes to a large layer, the usual methods are faster.
     /// - On a layer without a spatial index (e.g. one created by another
     ///   tool without it), this is only the transaction.
+    /// - Return database errors from `f` instead of ignoring them. After some
+    ///   errors, such as a full disk, SQLite rolls back the whole transaction
+    ///   by itself, and the later writes in `f` are committed one by one.
+    ///   `bulk_write()` then returns [`GpkgError::TransactionRolledBack`].
+    /// - If `bulk_write()` is rolled back, don't reuse the layers or the tables
+    ///   that `f` created, or an Arrow writer whose first batch `f` wrote: the
+    ///   table no longer exists.
     ///
     /// Example:
     /// ```no_run
@@ -254,7 +262,9 @@ impl GpkgLayer {
 
         // If SQLite has rolled back the transaction by itself, the triggers are
         // already back, and the rebuild would be committed step by step.
-        self.ensure_writable()?;
+        if tx.is_autocommit() {
+            return Err(GpkgError::TransactionRolledBack);
+        }
         if !trigger_sqls.is_empty() {
             rebuild_rtree(
                 &tx,
@@ -309,7 +319,10 @@ impl GpkgLayer {
     }
 
     fn ensure_writable(&self) -> Result<()> {
-        self.conn.ensure_writable(self.is_read_only)
+        if self.is_read_only {
+            return Err(GpkgError::ReadOnly);
+        }
+        Ok(())
     }
 
     pub(crate) fn build_insert_sql(
@@ -1364,7 +1377,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn bulk_write_writes_nothing_after_sqlite_rolled_back() -> Result<()> {
+    fn bulk_write_fails_if_sqlite_rolled_back() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         let layer = create_points(&gpkg, "points")?;
         layer.insert(Point::new(0.0, 0.0), params![0])?;
@@ -1384,9 +1397,14 @@ pub(super) mod tests {
         });
         assert!(matches!(result, Err(GpkgError::TransactionRolledBack)));
 
-        assert_eq!(feature_ids(&layer)?, [1]);
-        assert_eq!(rtree_rows(&layer)?.len(), 1);
+        // The insert before the rollback is gone, and the one after it was
+        // committed on its own, with the triggers and the index intact.
+        let xs: Vec<f64> = rtree_rows(&layer)?.iter().map(|row| row.1).collect();
+        assert_eq!(xs, [0.0, 2.0]);
+        assert_eq!(feature_ids(&layer)?.len(), 2);
+        assert_eq!(rtreecheck(&layer)?, "ok");
         assert_eq!(triggers(&layer)?, triggers_before);
+        assert!(layer.conn.is_autocommit());
 
         Ok(())
     }

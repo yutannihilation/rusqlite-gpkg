@@ -83,8 +83,10 @@ impl<'a> ArrowGpkgWriter<'a> {
     ///
     /// Each batch is written in a single transaction. If it fails, nothing of
     /// the batch is written, and if it is the first one, the layer is not
-    /// created either. To write multiple batches in one transaction, use
-    /// [`Gpkg::transaction`].
+    /// created either.
+    ///
+    /// Once the first batch has created the layer, the following ones can be
+    /// written in [`GpkgLayer::bulk_write`], which is faster for many rows.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         match &self.state {
             Some(state) => self.gpkg.transaction(|| self.write_batch(state, batch)),
@@ -92,7 +94,7 @@ impl<'a> ArrowGpkgWriter<'a> {
                 let state = self.gpkg.transaction(|| {
                     let state = self.initialize(batch.schema())?;
                     self.write_batch(&state, batch)?;
-                    Ok::<_, GpkgError>(state)
+                    Ok(state)
                 })?;
                 // Keep the state only after the layer creation is committed.
                 self.state = Some(state);
@@ -418,6 +420,7 @@ fn extract_value(array: &dyn arrow_array::Array, row_idx: usize) -> Result<rusql
 #[cfg(all(test, feature = "arrow"))]
 mod tests {
     use super::ArrowGpkgWriter;
+    use crate::GpkgError;
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::Gpkg;
@@ -688,7 +691,7 @@ mod tests {
         let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
 
         let result = writer.write(&make_failing_batch(&["POINT (1 2)"]));
-        assert!(matches!(result, Err(crate::GpkgError::NullGeometryValue)));
+        assert!(matches!(result, Err(GpkgError::NullGeometryValue)));
         assert!(gpkg.list_layers()?.is_empty());
 
         // The writer can still be used.
@@ -718,14 +721,46 @@ mod tests {
     }
 
     #[test]
-    fn write_multiple_batches_in_one_transaction() -> Result<()> {
+    fn write_batches_in_bulk_write() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
-        gpkg.transaction(|| {
-            let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
-            writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
-            writer.write(&make_wkt_batch(&["POINT (3 4)"]))
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+
+        let layer = gpkg.get_layer("points")?;
+        layer.bulk_write(|| {
+            writer.write(&make_wkt_batch(&["POINT (3 4)"]))?;
+            // Only this batch is rolled back.
+            let result = writer.write(&make_failing_batch(&["POINT Z (5 6 7)"]));
+            assert!(matches!(result, Err(GpkgError::NullGeometryValue)));
+            writer.write(&make_wkt_batch(&["POINT (8 9)"]))
         })?;
-        assert_eq!(gpkg.get_layer("points")?.features()?.len(), 2);
+
+        assert!(gpkg.conn.is_autocommit());
+        assert_layer_dimensions(&gpkg, "points", (0, 0), &[Dimension::Xy; 3])?;
+        let indexed: Vec<f64> = gpkg
+            .conn
+            .prepare("SELECT minx FROM rtree_points_geom ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(indexed, [1.0, 3.0, 8.0]);
         Ok(())
+    }
+
+    #[test]
+    fn writer_can_be_used_after_bulk_write_is_rolled_back() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+
+        let result: Result<()> = gpkg.get_layer("points")?.bulk_write(|| {
+            writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+            Err(GpkgError::ReadOnly)
+        });
+        assert!(result.is_err());
+        assert_layer_dimensions(&gpkg, "points", (0, 0), &[Dimension::Xy])?;
+
+        // Z must become optional although it already did once.
+        writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+        assert_layer_dimensions(&gpkg, "points", (2, 0), &[Dimension::Xy, Dimension::Xyz])
     }
 }

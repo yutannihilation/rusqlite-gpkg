@@ -34,12 +34,12 @@ use std::rc::Rc;
 use super::attribute_table::GpkgAttributeTable;
 use super::layer::GpkgLayer;
 use super::tile_pyramid::{GpkgTilePyramid, has_other_zoom_intervals, validate_tile_matrix_set};
-use super::transaction::{GpkgConnection, Transaction};
+use super::transaction::Transaction;
 
 #[derive(Debug)]
 /// GeoPackage connection wrapper for reading (and later writing) layers.
 pub struct Gpkg {
-    pub(crate) conn: Rc<GpkgConnection>,
+    pub(crate) conn: Rc<rusqlite::Connection>,
     pub(crate) read_only: bool,
 }
 
@@ -70,16 +70,9 @@ fn rusqlite_open_path_with_vfs<P: AsRef<Path>>(
 }
 
 impl Gpkg {
-    pub(crate) fn new_from_conn(conn: rusqlite::Connection, read_only: bool) -> Result<Self> {
+    pub(crate) fn new_from_conn(conn: Rc<rusqlite::Connection>, read_only: bool) -> Result<Self> {
         register_spatial_functions(&conn)?;
-        Ok(Self {
-            conn: Rc::new(GpkgConnection::new(conn)),
-            read_only,
-        })
-    }
-
-    fn ensure_writable(&self) -> Result<()> {
-        self.conn.ensure_writable(self.read_only)
+        Ok(Self { conn, read_only })
     }
 
     /// Open a GeoPackage in read-only mode.
@@ -93,7 +86,7 @@ impl Gpkg {
     /// ```
     pub fn open_read_only<P: AsRef<Path>>(path: P) -> Result<Self> {
         let conn = rusqlite_open_path(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Self::new_from_conn(conn, true)
+        Self::new_from_conn(Rc::new(conn), true)
     }
 
     /// Open a new or existing GeoPackage in read-write mode.
@@ -116,7 +109,7 @@ impl Gpkg {
             initialize_gpkg(&conn)?;
         }
 
-        Self::new_from_conn(conn, false)
+        Self::new_from_conn(Rc::new(conn), false)
     }
 
     /// Open a new or existing GeoPackage in read-write mode with an explicit VFS.
@@ -134,7 +127,7 @@ impl Gpkg {
             initialize_gpkg(&conn)?;
         }
 
-        Self::new_from_conn(conn, false)
+        Self::new_from_conn(Rc::new(conn), false)
     }
 
     /// Open a new or existing GeoPackage in read-write mode with a custom writer.
@@ -168,7 +161,7 @@ impl Gpkg {
 
         initialize_gpkg(&conn)?;
 
-        Self::new_from_conn(conn, false)
+        Self::new_from_conn(Rc::new(conn), false)
     }
 
     /// Expert-only: register a spatial reference system in gpkg_spatial_ref_sys.
@@ -208,7 +201,9 @@ impl Gpkg {
         definition: &str,
         description: &str,
     ) -> Result<()> {
-        self.ensure_writable()?;
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
 
         self.conn.execute(
             "INSERT INTO gpkg_spatial_ref_sys \
@@ -361,7 +356,9 @@ impl Gpkg {
         srs_id: u32,
         other_column_specs: &[ColumnSpec],
     ) -> Result<GpkgLayer> {
-        self.ensure_writable()?;
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
 
         if self.table_exists_in_contents(layer_name)? {
             return Err(GpkgError::LayerAlreadyExists {
@@ -454,7 +451,9 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn delete_layer(&self, layer_name: &str) -> Result<()> {
-        self.ensure_writable()?;
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
 
         // Guard: don't try to delete non-feature tables via delete_layer.
         if let Ok(data_type) = self.get_data_type(layer_name)
@@ -537,65 +536,16 @@ impl Gpkg {
         Ok(())
     }
 
-    /// Run a function in a transaction.
+    /// Run a function in a transaction, which can be nested. The changes are
+    /// committed if the function returns `Ok`, and rolled back if it returns
+    /// `Err` or panics.
     ///
-    /// The changes are committed if the function returns `Ok`, and rolled back
-    /// if it returns `Err` or panics.
-    ///
-    /// Without a transaction, every insert or update is committed on its own.
-    /// On a file, that is much slower than writing many rows in one
-    /// transaction.
-    ///
-    /// Everything done through this `Gpkg`, and through the layers, attribute
-    /// tables, and tile pyramids obtained from it, is part of the transaction,
-    /// so they can be used in the function as usual.
-    ///
-    /// Example:
-    /// ```no_run
-    /// use geo_types::Point;
-    /// use rusqlite_gpkg::{Gpkg, GpkgError, params};
-    ///
-    /// let gpkg = Gpkg::open("data/example.gpkg")?;
-    /// let layer = gpkg.get_layer("points")?;
-    ///
-    /// gpkg.transaction(|| {
-    ///     for i in 0..10_000 {
-    ///         layer.insert(Point::new(i as f64, 0.0), params!["alpha", i])?;
-    ///     }
-    ///     Ok::<_, GpkgError>(())
-    /// })?;
-    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
-    /// ```
-    ///
-    /// The function can return any error type that implements
-    /// `From<GpkgError>`, such as `Box<dyn std::error::Error>`.
-    ///
-    /// The transaction takes the write lock at the beginning, even if the
-    /// function only reads, unless the GeoPackage is read-only.
-    ///
-    /// The function can ignore an error and continue. However, on some errors,
-    /// such as a full disk, SQLite rolls back the whole transaction by itself.
-    /// After that, every write in the function, and this method itself, fail with
-    /// [`GpkgError::TransactionRolledBack`].
-    ///
-    /// ## Nesting
-    ///
-    /// Transactions can be nested. If an inner transaction fails, only its own
-    /// changes are rolled back, and the outer one can continue. The changes of
-    /// an inner transaction are written only when the outermost one is
-    /// committed.
-    ///
-    /// ## Layers created in a transaction
-    ///
-    /// Creating a layer, an attribute table, or a tile pyramid is rolled back,
-    /// too. Don't use the returned object after that, because its table doesn't
-    /// exist. The same applies to an Arrow writer whose first batch was written
-    /// in the transaction.
-    pub fn transaction<T, E, F>(&self, f: F) -> std::result::Result<T, E>
-    where
-        F: FnOnce() -> std::result::Result<T, E>,
-        E: From<GpkgError>,
-    {
+    /// The function must not ignore a database error (see [`Transaction`]).
+    //
+    // This is not public, because it's `GpkgLayer::bulk_write()` or the Arrow
+    // writers that users need. Only the latter use this.
+    #[cfg(any(feature = "arrow", test))]
+    pub(crate) fn transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         // Rolled back on drop unless committed.
         let tx = Transaction::begin(&self.conn)?;
         let value = f()?;
@@ -716,7 +666,7 @@ impl Gpkg {
 
         // Go through `new_from_conn()` so that the spatial SQL functions used
         // by the R-tree triggers are registered; without them, writes fail.
-        Self::new_from_conn(conn, false)
+        Self::new_from_conn(Rc::new(conn), false)
     }
 
     /// Load an attribute table definition by name.
@@ -784,7 +734,9 @@ impl Gpkg {
         table_name: &str,
         column_specs: &[ColumnSpec],
     ) -> Result<GpkgAttributeTable> {
-        self.ensure_writable()?;
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
 
         if self.table_exists_in_contents(table_name)? {
             return Err(GpkgError::LayerAlreadyExists {
@@ -842,7 +794,9 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn delete_attribute_table(&self, table_name: &str) -> Result<()> {
-        self.ensure_writable()?;
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
 
         let data_type = self.get_data_type(table_name)?;
         if data_type != "attributes" {
@@ -983,7 +937,9 @@ impl Gpkg {
         table_name: &str,
         tile_matrix_set: &TileMatrixSet,
     ) -> Result<GpkgTilePyramid> {
-        self.ensure_writable()?;
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
 
         if self.table_exists_in_contents(table_name)? {
             return Err(GpkgError::LayerAlreadyExists {
@@ -1085,7 +1041,9 @@ impl Gpkg {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn delete_tile_pyramid(&self, table_name: &str) -> Result<()> {
-        self.ensure_writable()?;
+        if self.read_only {
+            return Err(GpkgError::ReadOnly);
+        }
 
         self.ensure_tile_pyramid(table_name)?;
         if is_view(&self.conn, table_name)? {
