@@ -4,8 +4,10 @@
 //! - Writes to sidecar files (`-wal`, `-shm`, `-journal`) stay in memory.
 //! - This VFS intentionally does not validate filename intent.
 //! - A full copy of the main database also stays in memory, because SQLite reads
-//!   it back and the writer cannot be read. If the memory runs out, the write
-//!   fails with `SQLITE_NOMEM`.
+//!   it back and the writer cannot be read. So, the memory use grows with the size
+//!   of the database, even if the writer stores it in a file (e.g. on OPFS). If the
+//!   memory runs out, the write fails with `SQLITE_NOMEM`.
+//! - The copy is kept after the `Gpkg` is dropped, until the writer is replaced.
 
 use crate::{Gpkg, GpkgError, Result as CrateResult};
 use sqlite_wasm_rs::WasmOsCallback;
@@ -79,6 +81,9 @@ thread_local! {
 }
 
 /// Builder that holds the writer used for main database file writes.
+///
+/// The writer does not reduce the memory use: the VFS also keeps a full copy of
+/// the database in memory. See the [module documentation](self).
 pub struct HybridVfsBuilder {
     writer: Box<dyn HybridWriter>,
 }

@@ -151,8 +151,11 @@ impl Gpkg {
     /// offsets (page splits, journal replay, etc.) — a stream-only writer would
     /// receive pages in write-order and produce a corrupt file.
     ///
-    /// A full copy of the database is also kept in memory. When there is no memory left for
-    /// it, writes return [`GpkgError::Sql`] with the SQLite error code `SQLITE_NOMEM`.
+    /// A full copy of the database is also kept in memory, because SQLite reads it back and
+    /// the writer cannot be read. So, the memory use grows with the size of the database, even
+    /// if the writer stores it in a file (e.g. on OPFS). When there is no memory left for the
+    /// copy, writes return [`GpkgError::Sql`] with the SQLite error code `SQLITE_NOMEM`. The
+    /// copy is kept after the `Gpkg` is dropped, until the next call of this method.
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
     pub fn open_with_writer<P: AsRef<Path>, W: Write + Seek + 'static>(
