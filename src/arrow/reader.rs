@@ -1,14 +1,8 @@
-use std::sync::Arc;
-
 use arrow_array::RecordBatchReader;
-use arrow_schema::{FieldRef, SchemaRef};
-use geoarrow_schema::WkbType;
+use arrow_schema::SchemaRef;
 
-use super::array_builder::ArrayBuilder;
-use crate::{
-    ColumnSpec, Gpkg, GpkgError,
-    gpkg::{PagedQuery, read_value},
-};
+use super::batch_reader::BatchReader;
+use crate::{Gpkg, gpkg::PagedQuery};
 
 /// Iterator that yields Arrow `RecordBatch`es of features from a GeoPackage layer.
 ///
@@ -21,14 +15,7 @@ use crate::{
 /// the geometry column, in this order. The primary key is an `Int64`, unless the layer has one of
 /// another type, such as text.
 pub struct ArrowGpkgReader<'a> {
-    query: PagedQuery<'a>,
-    /// The primary key, followed by the property columns.
-    columns: Vec<ColumnSpec>,
-    /// The type of the geometry columns, with the CRS of the layer.
-    wkb_type: WkbType,
-    batch_size: usize,
-    end_or_invalid_state: bool,
-    schema_ref: SchemaRef,
+    inner: BatchReader<'a>,
 }
 
 impl<'a> ArrowGpkgReader<'a> {
@@ -50,7 +37,7 @@ impl<'a> ArrowGpkgReader<'a> {
     ///
     /// The schema has these columns in the given order, between the primary key
     /// and the geometry column. The other columns are not read from the database. This
-    /// returns [`GpkgError::MissingProperty`] if there is no property column of
+    /// returns [`GpkgError::MissingProperty`](crate::GpkgError::MissingProperty) if there is no property column of
     /// a given name.
     ///
     /// Example:
@@ -79,9 +66,6 @@ impl<'a> ArrowGpkgReader<'a> {
         columns: Option<&[&str]>,
         batch_size: u32,
     ) -> crate::error::Result<Self> {
-        if batch_size == 0 {
-            return Err(GpkgError::InvalidBatchSize);
-        }
         let layer = gpkg.get_layer(layer_name)?;
         let reader = match columns {
             Some(columns) => layer.select_columns(columns)?,
@@ -89,101 +73,15 @@ impl<'a> ArrowGpkgReader<'a> {
         };
         let query = PagedQuery::new(&gpkg.conn, batch_size, |range| reader.select_sql(range))?;
         let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id())?;
-        let columns: Vec<_> = std::iter::once(super::primary_key_to_read(layer.primary_key()))
-            .chain(reader.property_columns().iter().cloned())
-            .collect();
-        let schema_ref = Self::construct_arrow_schema(&columns, layer.geometry_column(), &wkb_type);
 
         Ok(Self {
-            query,
-            batch_size: batch_size as usize,
-            columns,
-            wkb_type,
-            end_or_invalid_state: false,
-            schema_ref,
+            inner: BatchReader::new(
+                query,
+                layer.primary_key(),
+                reader.property_columns(),
+                Some((layer.geometry_column(), wkb_type)),
+            ),
         })
-    }
-
-    fn construct_arrow_schema(
-        columns: &[ColumnSpec],
-        geometry_column: &str,
-        wkb_type: &WkbType,
-    ) -> SchemaRef {
-        let mut fields: Vec<FieldRef> = columns
-            .iter()
-            .map(|col| {
-                let field = match col.column_type {
-                    crate::ColumnType::Boolean => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Boolean, true)
-                    }
-                    crate::ColumnType::Double => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Float64, true)
-                    }
-                    crate::ColumnType::Integer => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Int64, true)
-                    }
-                    crate::ColumnType::Varchar
-                    | crate::ColumnType::Date
-                    | crate::ColumnType::Datetime
-                    | crate::ColumnType::Other => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
-                    }
-                    crate::ColumnType::Blob => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Binary, true)
-                    }
-                    crate::ColumnType::Geometry => super::wkb_field(&col.name, wkb_type),
-                };
-
-                Arc::new(field)
-            })
-            .collect();
-
-        super::mark_primary_key(Arc::make_mut(&mut fields[0]));
-        fields.push(Arc::new(super::wkb_field(geometry_column, wkb_type)));
-
-        Arc::new(arrow_schema::Schema::new(fields))
-    }
-
-    fn create_record_batch_builder(&self) -> GpkgRecordBatchBuilder {
-        let geometry_builder =
-            || ArrayBuilder::Geometry(super::wkb_builder(&self.wkb_type, self.batch_size));
-        let builders = self
-            .columns
-            .iter()
-            .map(|col| match col.column_type {
-                crate::ColumnType::Geometry => geometry_builder(),
-                column_type => ArrayBuilder::new(column_type, self.batch_size),
-            })
-            .collect();
-
-        GpkgRecordBatchBuilder {
-            schema_ref: self.schema_ref.clone(),
-            builders,
-            geo_builder: geometry_builder(),
-        }
-    }
-
-    /// Read the current batch, and move to the next one if the batch is full.
-    fn get_record_batch(&mut self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let mut builders = self.create_record_batch_builder();
-        let mut n_rows = 0;
-        let mut last_key = None;
-        let mut rows = self.query.query()?;
-        while let Some(row) = rows.next()? {
-            builders.push(row)?;
-            n_rows += 1;
-            // Only a full batch is followed by another one.
-            if n_rows == self.batch_size {
-                last_key = Some(super::non_null_primary_key(row, 1)?);
-            }
-        }
-        drop(rows);
-
-        if let Some(key) = last_key {
-            self.query.advance(key);
-        }
-
-        builders.finish()
     }
 }
 
@@ -191,65 +89,13 @@ impl<'a> Iterator for ArrowGpkgReader<'a> {
     type Item = Result<arrow_array::RecordBatch, arrow_schema::ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.end_or_invalid_state {
-            return None;
-        }
-
-        let result = self.get_record_batch();
-
-        let features = match result {
-            Ok(features) => features,
-            Err(e) => {
-                // I don't know in what case some error happens, but I bet it's unrecoverable.
-                self.end_or_invalid_state = true;
-                return Some(Err(e.into()));
-            }
-        };
-
-        // If the result is less than the batch size, it means it reached the end.
-        let result_size = features.num_rows();
-        if result_size < self.batch_size {
-            self.end_or_invalid_state = true;
-            if result_size == 0 {
-                return None;
-            }
-        }
-
-        Some(Ok(features))
+        self.inner.next()
     }
 }
 
 impl<'a> RecordBatchReader for ArrowGpkgReader<'a> {
     fn schema(&self) -> SchemaRef {
-        self.schema_ref.clone()
-    }
-}
-
-struct GpkgRecordBatchBuilder {
-    pub(crate) schema_ref: SchemaRef,
-    pub(crate) builders: Vec<ArrayBuilder>,
-    pub(crate) geo_builder: ArrayBuilder,
-}
-
-impl GpkgRecordBatchBuilder {
-    pub(crate) fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
-        for (i, builder) in self.builders.iter_mut().enumerate() {
-            // Column 0 is the geometry, the primary key and the properties start at column 1.
-            builder.push(read_value(row, i + 1)?)?;
-        }
-
-        self.geo_builder.push(read_value(row, 0)?)
-    }
-
-    fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let columns = self
-            .builders
-            .into_iter()
-            .chain([self.geo_builder])
-            .map(ArrayBuilder::finish)
-            .collect();
-
-        Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
+        self.inner.schema()
     }
 }
 
@@ -301,7 +147,7 @@ mod tests {
         let gpkg = Gpkg::open_in_memory()?;
         create_test_layer(&gpkg)?;
         assert!(matches!(
-            ArrowGpkgReader::new(&gpkg, "points", 0),
+            ArrowGpkgReader::new(&gpkg, "arrow_points", 0),
             Err(GpkgError::InvalidBatchSize)
         ));
         Ok(())

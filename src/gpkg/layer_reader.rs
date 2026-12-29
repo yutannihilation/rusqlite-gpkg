@@ -3,7 +3,7 @@ use crate::ogc_sql::{
     RowRange, rtree_name, sql_select_features, sql_select_features_in_bbox, table_exists,
 };
 use crate::rtree::has_rtree;
-use crate::types::{ColumnSpec, select_columns};
+use crate::types::{ColumnSpec, property_index_by_name, select_columns};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -40,11 +40,11 @@ impl<'a> GpkgLayerReader<'a> {
 
     pub(super) fn with_columns(layer: &'a GpkgLayer, columns: &[&str]) -> Result<Self> {
         let property_columns = select_columns(&layer.property_columns, columns)?;
-        let property_index_by_name = GpkgLayer::build_property_index_by_name(&property_columns);
+        let property_index_by_name = property_index_by_name(&property_columns);
         Ok(Self {
             layer,
             property_columns: Cow::Owned(property_columns),
-            property_index_by_name: Rc::new(property_index_by_name),
+            property_index_by_name,
         })
     }
 
@@ -75,16 +75,11 @@ impl<'a> GpkgLayerReader<'a> {
 
     /// See [`GpkgLayer::features_batch()`].
     pub fn features_batch(&self, batch_size: u32) -> Result<GpkgFeatureBatchIterator<'a>> {
-        if batch_size == 0 {
-            return Err(GpkgError::InvalidBatchSize);
-        }
-
         let query = PagedQuery::new(&self.layer.conn, batch_size, |range| self.select_sql(range))?;
         Ok(GpkgFeatureBatchIterator {
             query,
             property_columns: self.property_columns.to_vec(),
             property_index_by_name: self.property_index_by_name.clone(),
-            batch_size,
             end_or_invalid_state: false,
         })
     }

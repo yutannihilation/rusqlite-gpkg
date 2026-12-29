@@ -4,11 +4,13 @@ use arrow_array::ArrayRef;
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
 };
+use arrow_schema::{DataType, Field};
 use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
+use geoarrow_schema::WkbType;
 
 use crate::error::{GpkgError, Result};
 use crate::gpkg::gpkg_geometry_to_wkb_bytes;
-use crate::{ColumnType, ValueRef};
+use crate::{ColumnSpec, ColumnType, ValueRef};
 
 /// Builds the Arrow array of a column from the values that SQLite returns.
 pub(super) enum ArrayBuilder {
@@ -24,12 +26,17 @@ pub(super) enum ArrayBuilder {
 }
 
 impl ArrayBuilder {
-    /// Create a builder for a property column.
+    /// Create a builder for a column.
     ///
-    /// A geometry becomes a plain BLOB, because the CRS is not known here. Use
-    /// [`ArrayBuilder::Geometry`] to get WKB.
-    pub(super) fn new(column_type: ColumnType, capacity: usize) -> Self {
+    /// `wkb_type` is the type to build a geometry column as. If it is `None`, a geometry becomes a
+    /// plain BLOB.
+    pub(super) fn new(
+        column_type: ColumnType,
+        wkb_type: Option<&WkbType>,
+        capacity: usize,
+    ) -> Self {
         let string_builder = || StringBuilder::with_capacity(capacity, 8 * capacity);
+        let blob_builder = || BinaryBuilder::with_capacity(capacity, 8 * capacity);
         match column_type {
             ColumnType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
             ColumnType::Varchar | ColumnType::Date | ColumnType::Datetime => {
@@ -38,9 +45,11 @@ impl ArrayBuilder {
             ColumnType::Other => Self::Other(string_builder()),
             ColumnType::Double => Self::Double(Float64Builder::with_capacity(capacity)),
             ColumnType::Integer => Self::Integer(Int64Builder::with_capacity(capacity)),
-            ColumnType::Blob | ColumnType::Geometry => {
-                Self::Blob(BinaryBuilder::with_capacity(capacity, 8 * capacity))
-            }
+            ColumnType::Blob => Self::Blob(blob_builder()),
+            ColumnType::Geometry => match wkb_type {
+                Some(wkb_type) => Self::Geometry(super::wkb_builder(wkb_type, capacity)),
+                None => Self::Blob(blob_builder()),
+            },
         }
     }
 
@@ -99,6 +108,24 @@ impl ArrayBuilder {
             Self::Geometry(builder) => builder.finish().into_array_ref(),
         }
     }
+}
+
+/// The Arrow field of a column. The type must match the array that [`ArrayBuilder::new`] builds.
+pub(super) fn column_spec_to_field(spec: &ColumnSpec, wkb_type: Option<&WkbType>) -> Field {
+    let data_type = match spec.column_type {
+        ColumnType::Boolean => DataType::Boolean,
+        ColumnType::Varchar | ColumnType::Date | ColumnType::Datetime | ColumnType::Other => {
+            DataType::Utf8
+        }
+        ColumnType::Double => DataType::Float64,
+        ColumnType::Integer => DataType::Int64,
+        ColumnType::Blob => DataType::Binary,
+        ColumnType::Geometry => match wkb_type {
+            Some(wkb_type) => return super::wkb_field(&spec.name, wkb_type),
+            None => DataType::Binary,
+        },
+    };
+    Field::new(&spec.name, data_type, true)
 }
 
 fn invalid_value(expected: &'static str, value: ValueRef<'_>) -> GpkgError {

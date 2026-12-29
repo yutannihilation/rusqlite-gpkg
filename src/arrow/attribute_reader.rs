@@ -1,27 +1,15 @@
-use std::sync::Arc;
-
 use arrow_array::RecordBatchReader;
-use arrow_schema::{FieldRef, SchemaRef};
+use arrow_schema::SchemaRef;
 
-use super::array_builder::ArrayBuilder;
-use crate::{
-    ColumnSpec, Gpkg, GpkgError,
-    gpkg::{PagedQuery, read_value},
-    ogc_sql::sql_select_attribute_rows,
-    types::select_columns,
-};
+use super::batch_reader::BatchReader;
+use crate::{Gpkg, gpkg::PagedQuery, ogc_sql::sql_select_attribute_rows, types::select_columns};
 
 /// Iterator that yields Arrow `RecordBatch`es from a GeoPackage attribute table.
 ///
 /// This is the attribute-table counterpart of [`ArrowGpkgReader`][crate::ArrowGpkgReader].
 /// The schema contains only the primary key and the property columns (no geometry).
 pub struct ArrowGpkgAttributeReader<'a> {
-    query: PagedQuery<'a>,
-    /// The primary key, followed by the property columns.
-    columns: Vec<ColumnSpec>,
-    batch_size: usize,
-    end_or_invalid_state: bool,
-    schema_ref: SchemaRef,
+    inner: BatchReader<'a>,
 }
 
 impl<'a> ArrowGpkgAttributeReader<'a> {
@@ -37,7 +25,7 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
     ///
     /// The schema has the primary key, followed by these columns in the given
     /// order. The other columns are not read from the database. This returns
-    /// [`GpkgError::MissingProperty`] if there is no property column of a given
+    /// [`GpkgError::MissingProperty`](crate::GpkgError::MissingProperty) if there is no property column of a given
     /// name.
     ///
     /// Example:
@@ -67,9 +55,6 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
         columns: Option<&[&str]>,
         batch_size: u32,
     ) -> crate::error::Result<Self> {
-        if batch_size == 0 {
-            return Err(GpkgError::InvalidBatchSize);
-        }
         let table = gpkg.get_attribute_table(table_name)?;
         let property_columns = match columns {
             Some(columns) => select_columns(table.property_columns(), columns)?,
@@ -83,89 +68,10 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
                 range,
             )
         })?;
-        let columns: Vec<_> = std::iter::once(super::primary_key_to_read(table.primary_key()))
-            .chain(property_columns)
-            .collect();
-        let schema_ref = Self::construct_arrow_schema(&columns);
 
         Ok(Self {
-            query,
-            batch_size: batch_size as usize,
-            columns,
-            end_or_invalid_state: false,
-            schema_ref,
+            inner: BatchReader::new(query, table.primary_key(), &property_columns, None),
         })
-    }
-
-    fn construct_arrow_schema(columns: &[ColumnSpec]) -> SchemaRef {
-        let mut fields: Vec<FieldRef> = columns
-            .iter()
-            .map(|col| {
-                let field = match col.column_type {
-                    crate::ColumnType::Boolean => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Boolean, true)
-                    }
-                    crate::ColumnType::Double => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Float64, true)
-                    }
-                    crate::ColumnType::Integer => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Int64, true)
-                    }
-                    crate::ColumnType::Varchar
-                    | crate::ColumnType::Date
-                    | crate::ColumnType::Datetime
-                    | crate::ColumnType::Other => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Utf8, true)
-                    }
-                    crate::ColumnType::Blob => {
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Binary, true)
-                    }
-                    crate::ColumnType::Geometry => {
-                        // Should not appear in attribute tables, but handle gracefully.
-                        arrow_schema::Field::new(&col.name, arrow_schema::DataType::Binary, true)
-                    }
-                };
-                Arc::new(field)
-            })
-            .collect();
-
-        super::mark_primary_key(Arc::make_mut(&mut fields[0]));
-        Arc::new(arrow_schema::Schema::new(fields))
-    }
-
-    fn create_record_batch_builder(&self) -> AttributeRecordBatchBuilder {
-        let builders = self
-            .columns
-            .iter()
-            .map(|col| ArrayBuilder::new(col.column_type, self.batch_size))
-            .collect();
-
-        AttributeRecordBatchBuilder {
-            schema_ref: self.schema_ref.clone(),
-            builders,
-        }
-    }
-
-    /// Read the current batch, and move to the next one if the batch is full.
-    fn get_record_batch(&mut self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let mut builders = self.create_record_batch_builder();
-        let mut n_rows = 0;
-        let mut last_key = None;
-        let mut rows = self.query.query()?;
-        while let Some(row) = rows.next()? {
-            builders.push(row)?;
-            n_rows += 1;
-            // Only a full batch is followed by another one.
-            if n_rows == self.batch_size {
-                last_key = Some(super::non_null_primary_key(row, 0)?);
-            }
-        }
-        drop(rows);
-
-        if let Some(key) = last_key {
-            self.query.advance(key);
-        }
-        builders.finish()
     }
 }
 
@@ -173,59 +79,13 @@ impl<'a> Iterator for ArrowGpkgAttributeReader<'a> {
     type Item = Result<arrow_array::RecordBatch, arrow_schema::ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.end_or_invalid_state {
-            return None;
-        }
-
-        let result = self.get_record_batch();
-
-        let batch = match result {
-            Ok(batch) => batch,
-            Err(e) => {
-                self.end_or_invalid_state = true;
-                return Some(Err(e.into()));
-            }
-        };
-
-        let result_size = batch.num_rows();
-        if result_size < self.batch_size {
-            self.end_or_invalid_state = true;
-            if result_size == 0 {
-                return None;
-            }
-        }
-
-        Some(Ok(batch))
+        self.inner.next()
     }
 }
 
 impl<'a> RecordBatchReader for ArrowGpkgAttributeReader<'a> {
     fn schema(&self) -> SchemaRef {
-        self.schema_ref.clone()
-    }
-}
-
-struct AttributeRecordBatchBuilder {
-    schema_ref: SchemaRef,
-    builders: Vec<ArrayBuilder>,
-}
-
-impl AttributeRecordBatchBuilder {
-    fn push(&mut self, row: &rusqlite::Row<'_>) -> crate::error::Result<()> {
-        for (i, builder) in self.builders.iter_mut().enumerate() {
-            builder.push(read_value(row, i)?)?;
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> crate::error::Result<arrow_array::RecordBatch> {
-        let columns = self
-            .builders
-            .into_iter()
-            .map(ArrayBuilder::finish)
-            .collect();
-
-        Ok(arrow_array::RecordBatch::try_new(self.schema_ref, columns)?)
+        self.inner.schema()
     }
 }
 

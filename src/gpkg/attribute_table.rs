@@ -3,7 +3,7 @@ use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     RowRange, sql_delete_all, sql_insert_row, sql_select_attribute_rows, sql_update_row,
 };
-use crate::types::ColumnSpec;
+use crate::types::{ColumnSpec, params_from_row};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -101,7 +101,7 @@ impl GpkgAttributeTable {
             });
         }
 
-        let params = params_from_properties(properties, None);
+        let params = params_from_row(None, properties, None);
         let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
         stmt.execute(params)?;
         Ok(())
@@ -121,7 +121,7 @@ impl GpkgAttributeTable {
 
         self.ensure_writable()?;
 
-        let params = params_from_properties(properties, Some(id));
+        let params = params_from_row(None, properties, Some(id));
         let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
         stmt.execute(params)?;
         Ok(())
@@ -152,16 +152,6 @@ impl GpkgAttributeTable {
             primary_key_column,
         )
     }
-
-    pub(crate) fn build_property_index_by_name(
-        property_columns: &[ColumnSpec],
-    ) -> HashMap<String, usize> {
-        let mut map = HashMap::with_capacity(property_columns.len());
-        for (idx, column) in property_columns.iter().enumerate() {
-            map.insert(column.name.clone(), idx);
-        }
-        map
-    }
 }
 
 const PRIMARY_INDEX: usize = 0;
@@ -182,32 +172,6 @@ fn row_to_attribute_row(
         properties,
         property_index_by_name: property_index_by_name.clone(),
     })
-}
-
-fn params_from_properties<'p, P>(properties: P, id: Option<i64>) -> impl rusqlite::Params
-where
-    P: IntoIterator<Item = &'p Value>,
-{
-    let params = properties
-        .into_iter()
-        .map(SqlParam::Borrowed)
-        .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
-    rusqlite::params_from_iter(params)
-}
-
-enum SqlParam<'a> {
-    Owned(Value),
-    Borrowed(&'a Value),
-}
-
-impl<'a> rusqlite::ToSql for SqlParam<'a> {
-    #[inline]
-    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
-        match self {
-            SqlParam::Owned(value) => value.to_sql(a),
-            SqlParam::Borrowed(value) => value.to_sql(a),
-        }
-    }
 }
 
 #[cfg(test)]
