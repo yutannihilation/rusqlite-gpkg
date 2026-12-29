@@ -25,25 +25,20 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
             return None;
         }
 
-        let result = self.query.query().map_err(Into::into).and_then(|rows| {
-            rows.and_then(|row| {
-                super::layer_reader::row_to_feature(
-                    row,
-                    &self.property_columns,
-                    &self.property_index_by_name,
-                )
-            })
-            .collect::<Result<Vec<GpkgFeature>>>()
+        let mut features = Vec::with_capacity(self.query.rows_to_reserve());
+        let result = self.query.for_each_row(|row| {
+            features.push(super::layer_reader::row_to_feature(
+                row,
+                &self.property_columns,
+                &self.property_index_by_name,
+            )?);
+            Ok(())
         });
-
-        let features = match result {
-            Ok(features) => features,
-            Err(e) => {
-                // I don't know in what case some error happens, but I bet it's unrecoverable.
-                self.end_or_invalid_state = true;
-                return Some(Err(e));
-            }
-        };
+        if let Err(e) = result {
+            // I don't know in what case some error happens, but I bet it's unrecoverable.
+            self.end_or_invalid_state = true;
+            return Some(Err(e));
+        }
 
         // If the result is less than the batch size, it means it reached the end.
         let result_size = features.len();
@@ -59,13 +54,13 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::Result;
     use crate::Value;
     use crate::error::GpkgError;
-    use crate::gpkg::{Gpkg, GpkgFeature, GpkgLayer};
+    use crate::gpkg::{Gpkg, GpkgFeature, GpkgLayer, assert_corrupt, corrupt_to_loop};
     use crate::ogc_sql::{RowRange, sql_select_features};
-    use crate::types::{ColumnSpec, DimensionSpec};
+    use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
     use geo_types::Point;
     use wkb::reader::GeometryType;
 
@@ -144,6 +139,17 @@ mod tests {
     }
 
     #[test]
+    fn batch_iterator_handles_huge_batch_size() -> Result<()> {
+        // Reserving memory for this many features would abort the process.
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, &[1, 2, 3])?;
+        let mut batches = layer.features_batch(u32::MAX)?;
+        assert_eq!(ids(batches.next().unwrap()?), [1, 2, 3]);
+        assert!(batches.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn batch_iterator_rejects_zero_batch_size() {
         assert!(matches!(
             assert_batch_iteration(0, 0),
@@ -151,7 +157,7 @@ mod tests {
         ));
     }
 
-    fn create_points(gpkg: &Gpkg, ids: &[i64]) -> Result<GpkgLayer> {
+    pub(crate) fn create_points(gpkg: &Gpkg, ids: &[i64]) -> Result<GpkgLayer> {
         let layer = gpkg.create_layer(
             "points",
             "geom",
@@ -210,6 +216,61 @@ mod tests {
         )?;
         assert_eq!(ids(batches.next().unwrap()?), [50]);
         assert!(batches.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_iterator_ends_with_error_if_ids_are_out_of_order() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        create_points(&gpkg, &[1, 2, 3, 4, 5, 6])?;
+        let gpkg = corrupt_to_loop(&gpkg, "points")?;
+        let layer = gpkg.get_layer("points")?;
+        assert_eq!(ids(layer.features()?), [1, 1, 2, 1, 1, 1]);
+
+        for batch_size in 1..=3 {
+            let mut batches = layer.features_batch(batch_size)?;
+            assert_eq!(
+                ids(batches.next().unwrap()?),
+                [1, 1, 2][..batch_size as usize],
+                "batch_size = {batch_size}"
+            );
+            // Without the check, the iteration would never end.
+            assert_corrupt(&batches.next().unwrap().err().unwrap());
+            assert!(batches.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_iterator_reads_as_many_columns_as_sqlite_allows() -> Result<()> {
+        // SQLite allows 2000 columns, both in a table and in a result set.
+        let columns: Vec<ColumnSpec> = (0..2000 - 2)
+            .map(|i| ColumnSpec {
+                name: format!("c{i}"),
+                column_type: ColumnType::Integer,
+            })
+            .collect();
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "wide",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        for i in 0..3 {
+            layer.insert(
+                Point::new(0.0, 0.0),
+                &vec![Value::Integer(i); columns.len()],
+            )?;
+        }
+
+        let mut seen = Vec::new();
+        for batch in layer.features_batch(2)? {
+            seen.extend(ids(batch?));
+        }
+        assert_eq!(seen, [1, 2, 3]);
         Ok(())
     }
 

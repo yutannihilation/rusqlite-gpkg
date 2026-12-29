@@ -91,8 +91,7 @@ impl<'a> BatchReader<'a> {
             .collect();
         let mut n_rows = 0;
         let mut last_key = None;
-        let mut rows = self.query.query()?;
-        while let Some(row) = rows.next()? {
+        self.query.for_each_row(|row| {
             for (column, builder) in self.columns.iter().zip(&mut builders) {
                 builder.push(&column.spec.name, read_value(row, column.row_index)?)?;
             }
@@ -101,8 +100,8 @@ impl<'a> BatchReader<'a> {
             if n_rows == batch_size {
                 last_key = Some(super::non_null_primary_key(row, self.columns[0].row_index)?);
             }
-        }
-        drop(rows);
+            Ok(())
+        })?;
 
         if let Some(key) = last_key {
             self.query.advance(key);
@@ -140,5 +139,105 @@ impl Iterator for BatchReader<'_> {
         }
 
         Some(Ok(batch))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gpkg::{assert_corrupt, corrupt_to_loop, create_points};
+    use crate::{
+        ArrowGpkgAttributeReader, ArrowGpkgReader, ColumnSpec, ColumnType, Gpkg, GpkgError, Result,
+        Value,
+    };
+    use arrow_array::{RecordBatch, StringArray};
+    use arrow_schema::ArrowError;
+
+    const BATCH_SIZE: u32 = 2;
+
+    /// The reader must return a full batch, an error, and then nothing.
+    fn assert_ends_with_corrupt_error(
+        mut reader: impl Iterator<Item = std::result::Result<RecordBatch, ArrowError>>,
+    ) -> Result<()> {
+        assert_eq!(reader.next().unwrap()?.num_rows(), BATCH_SIZE as usize);
+        // Without the check, the iteration would never end.
+        let ArrowError::ExternalError(error) = reader.next().unwrap().unwrap_err() else {
+            panic!("unexpected error");
+        };
+        assert_corrupt(error.downcast_ref::<GpkgError>().unwrap());
+        assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn layer_reader_ends_with_error_if_keys_are_out_of_order() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        create_points(&gpkg, &[1, 2, 3, 4, 5, 6])?;
+        let gpkg = corrupt_to_loop(&gpkg, "points")?;
+
+        assert_ends_with_corrupt_error(ArrowGpkgReader::new(&gpkg, "points", BATCH_SIZE)?)
+    }
+
+    /// Create an attribute table `attrs` with a text primary key.
+    fn create_text_key_table(key_type: &str, keys: &[&str]) -> Result<Gpkg> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(&format!(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier)
+             VALUES ('attrs', 'attributes', 'attrs');
+             CREATE TABLE attrs (code {key_type} PRIMARY KEY);"
+        ))?;
+        for key in keys {
+            gpkg.conn
+                .execute("INSERT INTO attrs (code) VALUES (?1)", [key])?;
+        }
+        Ok(gpkg)
+    }
+
+    #[test]
+    fn attribute_reader_ends_with_error_if_text_keys_are_out_of_order() -> Result<()> {
+        let gpkg = create_text_key_table("TEXT", &["a", "b", "c", "d", "e", "f"])?;
+        // The rows are read in the order of the index of the primary key.
+        let gpkg = corrupt_to_loop(&gpkg, "sqlite_autoindex_attrs_1")?;
+
+        assert_ends_with_corrupt_error(ArrowGpkgAttributeReader::new(&gpkg, "attrs", BATCH_SIZE)?)
+    }
+
+    #[test]
+    fn reads_as_many_columns_as_sqlite_allows() -> Result<()> {
+        // SQLite allows 2000 columns, both in a table and in a result set.
+        let columns: Vec<ColumnSpec> = (0..2000 - 1)
+            .map(|i| ColumnSpec {
+                name: format!("c{i}"),
+                column_type: ColumnType::Integer,
+            })
+            .collect();
+        let gpkg = Gpkg::open_in_memory()?;
+        let table = gpkg.create_attribute_table("attrs", &columns)?;
+        for i in 0..3 {
+            table.insert(&vec![Value::Integer(i); columns.len()])?;
+        }
+
+        let mut n_rows = 0;
+        for batch in ArrowGpkgAttributeReader::new(&gpkg, "attrs", BATCH_SIZE)? {
+            let batch = batch?;
+            assert_eq!(batch.num_columns(), 2000);
+            n_rows += batch.num_rows();
+        }
+        assert_eq!(n_rows, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn order_of_keys_follows_the_collation() -> Result<()> {
+        // In the order of the bytes, "B" comes before "a".
+        let gpkg = create_text_key_table("TEXT COLLATE NOCASE", &["a", "B", "c", "D"])?;
+
+        let mut keys = Vec::new();
+        for batch in ArrowGpkgAttributeReader::new(&gpkg, "attrs", 1)? {
+            let batch = batch?;
+            let column = batch.column(0).as_any().downcast_ref::<StringArray>();
+            keys.extend(column.unwrap().iter().flatten().map(str::to_string));
+        }
+        assert_eq!(keys, ["a", "B", "c", "D"]);
+        Ok(())
     }
 }

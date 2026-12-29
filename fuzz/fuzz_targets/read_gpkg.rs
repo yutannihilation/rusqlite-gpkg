@@ -100,11 +100,7 @@ fn read_layers(gpkg: &Gpkg) -> Result<()> {
         let _ = layer.extent();
         let _ = layer.features_in_bbox([0., 0., 1., 1.]);
         if let Ok(batches) = layer.features_batch(2) {
-            // FIXME: the iterator never ends if the primary keys are not in
-            // order, which a damaged file can have: the next batch, i.e. the
-            // rows after the last key, is then the same batch again. Remove
-            // the limit when this is fixed.
-            for features in batches.take(100).flatten() {
+            for features in batches.flatten() {
                 for feature in features {
                     let _ = feature.geometry();
                 }

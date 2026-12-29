@@ -267,17 +267,25 @@ pub(crate) enum RowRange {
 }
 
 impl RowRange {
-    /// Build the clauses that follow `FROM`. `primary_key_column` must be
-    /// quoted already.
-    fn to_sql(self, primary_key_column: &str) -> String {
+    /// Build the `SELECT` statement for the range. `columns` must be quoted
+    /// already, but not the names of the table and the primary key.
+    fn select_sql(self, columns: &str, table_name: &str, primary_key_column: &str) -> String {
+        let t = quote_identifier(table_name);
+        let i = quote_identifier(primary_key_column);
         match self {
-            Self::All => format!("ORDER BY {primary_key_column}"),
-            Self::First(n) => format!("ORDER BY {primary_key_column} LIMIT {n}"),
+            Self::All => format!("SELECT {columns} FROM {t} ORDER BY {i}"),
+            Self::First(n) => format!("SELECT {columns} FROM {t} ORDER BY {i} LIMIT {n}"),
             Self::After(n) => {
-                format!("WHERE {primary_key_column} > ?1 ORDER BY {primary_key_column} LIMIT {n}")
+                format!("SELECT {columns} FROM {t} WHERE {i} > ?1 ORDER BY {i} LIMIT {n}")
             }
         }
     }
+}
+
+/// Build `SELECT` that returns whether the primary key `?1` is greater than `?2`
+/// in the given collation.
+pub(crate) fn sql_is_key_greater(collation: &str) -> String {
+    format!("SELECT ?1 > ?2 COLLATE {}", quote_identifier(collation))
 }
 
 /// The columns that a `SELECT` of features returns: the geometry, the primary
@@ -310,10 +318,7 @@ where
 {
     let columns = feature_columns(geometry_column, primary_key_column, other_columns);
 
-    let layer_name = quote_identifier(layer_name);
-    let range_clause = range.to_sql(&quote_identifier(primary_key_column));
-
-    format!("SELECT {columns} FROM {layer_name} {range_clause}")
+    range.select_sql(&columns, layer_name, primary_key_column)
 }
 
 /// Select the features whose bounding box intersects the box that is bound to
@@ -378,10 +383,7 @@ where
         .collect::<Vec<String>>()
         .join(", ");
 
-    let table_name = quote_identifier(table_name);
-    let range_clause = range.to_sql(&quote_identifier(primary_key_column));
-
-    format!("SELECT {columns} FROM {table_name} {range_clause}")
+    range.select_sql(&columns, table_name, primary_key_column)
 }
 
 pub(crate) fn sql_delete_all(layer_name: &str) -> String {

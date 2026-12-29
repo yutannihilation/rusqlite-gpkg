@@ -37,6 +37,8 @@ pub use tile::GpkgTile;
 pub use tile_pyramid::GpkgTilePyramid;
 
 #[cfg(all(test, feature = "arrow"))]
+pub(crate) use batch_iterator::tests::create_points;
+#[cfg(all(test, feature = "arrow"))]
 pub(crate) use feature::tests::raw_wkb;
 #[cfg(feature = "arrow")]
 pub(crate) use feature::{
@@ -47,5 +49,7 @@ pub(crate) use feature::{
 };
 #[cfg(feature = "arrow")]
 pub(crate) use feature_ref::read_value;
+#[cfg(test)]
+pub(crate) use paged_query::tests::{assert_corrupt, corrupt_to_loop};
 #[cfg(feature = "arrow")]
-pub(crate) use paged_query::PagedQuery;
+pub(crate) use paged_query::{PageKey, PagedQuery};
