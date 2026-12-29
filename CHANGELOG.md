@@ -43,8 +43,6 @@ This release has many breaking changes. "Breaking changes" below tells how to up
   let existed = layer.update(Point::new(1.0, 2.5), params!["alpha"], id)?;
   ```
 
-  As `insert()` must return an ID, it now returns an error if SQLite skips the row (`ON CONFLICT IGNORE`, or a trigger with `RAISE(IGNORE)`), or if the primary key of the table is not an integer. Neither happens in a table that this crate created.
-
 - `GpkgLayer::insert()` and `update()` now reject a geometry that does not match what the layer declares, with `GpkgError::GeometryTypeMismatch` or `GeometryDimensionMismatch` (#110). Previously, it was written, and the file contradicted its own `gpkg_geometry_columns`.
   - To mix geometries in a layer, create it with `GeometryTypeSpec::Any`, or with optional Z and M (`DimensionSpec::from_zm(2, 2)?`).
   - The layers that `ArrowGpkgWriter` of v0.0.8 or older wrote are declared as `GEOMETRYCOLLECTION` without Z and M, whatever they contain, so e.g. a point can no longer be inserted into them. Either copy the layer with `ArrowGpkgReader` and `ArrowGpkgWriter`, which now declares it as `GEOMETRY`, or change the declaration with SQL:
@@ -86,14 +84,14 @@ This release has many breaking changes. "Breaking changes" below tells how to up
 - `ColumnType` has a new variant `Other`, for a column whose declared type does not tell what the values are, such as `JSON` (see "Fixed"). An exhaustive `match` on `ColumnType` needs an arm for it (#103).
 - `GpkgError::GeoArrow` now wraps `geoarrow_schema::error::GeoArrowError` instead of a `String`. The errors that don't come from GeoArrow have variants of their own, such as `UnsupportedArrowType`, `UnsupportedGeometryEncoding`, and `UnsupportedCrs` (#114).
 - `GpkgError::InvalidArrowValue` has a new field `column`, and its field `actual` is now a `String` (#106).
-- Several other failures are reported as more specific variants than before, e.g. `MissingTable`, `NotATable` (an SQL view), `NonIntegerPrimaryKey`, `InvalidAxisRequirement`, and `InvalidBatchSize`.
+- A layer or an attribute table defined as an SQL view, which this crate does not support, is now `GpkgError::NotATable` instead of `MissingPrimaryKeyColumn` (#152).
 
 #### Arrow readers (the `arrow` feature)
 
 - The record batches of `ArrowGpkgReader` and `ArrowGpkgAttributeReader` now contain the primary key, as the first column (#105). The other columns are shifted by one; the geometry is still the last one.
   - To get the same batches as before, remove the column, e.g. with `RecordBatch::remove_column(0)`.
   - The Arrow writers store this column as the ID of the new table, so copying a layer now keeps the IDs. The column is recognized by the field metadata `rusqlite_gpkg:primary_key` = `true`, not by its name. Writing the same ID twice is an error, so remove the column to write batches whose IDs overlap, e.g. those of two layers.
-- `DATE` and `DATETIME` columns are now read as `Date32` and `Timestamp(Microsecond, "UTC")` instead of strings (#106). A value that is not a date or a date-time is `GpkgError::InvalidArrowValue`; to read such a column, use `GpkgLayer` or `GpkgAttributeTable`, which still return the text as it is stored.
+- `DATE` and `DATETIME` columns are now read as `Date32` and `Timestamp(Microsecond, "UTC")` instead of strings (#106). `GpkgLayer` and `GpkgAttributeTable` still return the text as it is stored.
 
 #### Wasm (`wasm32-unknown-unknown`)
 
@@ -193,13 +191,11 @@ This release has many breaking changes. "Breaking changes" below tells how to up
   - Columns whose declared type GeoPackage does not define, such as `VARCHAR(10)`, `BIGINT`, or `JSON`. The type is determined by SQLite's type affinity rules, or is the new `ColumnType::Other` (#103).
   - Layers of a curve type, such as `MULTISURFACE`. The properties and the geometries that are not curves can be read; a curve is `GpkgError::UnsupportedGeometryType`. Previously, some curves were silently misread as another type (#103).
   - Layers whose Z or M values are optional (#77), and layers with a negative `srs_id`, such as `-1` (#86).
-- `Gpkg::open()` now initializes an existing empty file, and rejects an SQLite database that is not a GeoPackage with the new `GpkgError::NotAGeoPackage`. Previously, it opened them as they were, and the calls after it failed (#97).
+- `Gpkg::open()` now initializes an existing empty file. Previously, it opened the file as it was, and the calls after it failed (#97).
 - A `Gpkg` created by `Gpkg::from_bytes()` can now be written to, and `from_bytes()` can load a GeoPackage saved in WAL mode, as GDAL and QGIS write them (#57).
 - `Gpkg::create_layer()`, `create_attribute_table()`, and `delete_attribute_table()` now run in a single transaction, so a failure leaves the GeoPackage unchanged (#87).
-- `insert()` now returns the new `GpkgError::PrimaryKeyNotAssigned` for a table whose primary key SQLite does not assign, e.g. `INT PRIMARY KEY`. Previously, the row was inserted with a NULL key, after which the table could not be read anymore (#103).
 - Empty geometries are now written with the empty geometry flag in the GeoPackage geometry header, which e.g. `ST_IsEmpty()` of GDAL relies on (#96).
-- Inserting a `Rect`, or a polygon that has interior rings but an empty exterior ring, now returns `GpkgError::Wkb`. Previously, a wrong geometry was stored without an error, because the `wkb` crate encodes them incorrectly. Convert a `Rect` to a polygon first.
-- Reading a TEXT value that is not valid UTF-8 now returns an error instead of panicking (#85).
+- Inserting a `Rect` now returns `GpkgError::Wkb`. Previously, an empty polygon was stored without an error, because the `wkb` crate encodes a `Rect` incorrectly. Convert it to a polygon first.
 - `GpkgLayer::features_batch()` and the Arrow readers no longer skip rows or return them twice when rows are inserted or deleted between two batches (#100). A batch size of 0 is now `GpkgError::InvalidBatchSize` instead of an endless iterator (#88), and a very large one no longer aborts the process.
 - The layers that `ArrowGpkgWriter` writes now comply with the GeoPackage specification: the layer is declared as `GEOMETRY`, with optional Z or M if a geometry has them, and EWKB is converted to ISO WKB. Curves and a `UInt64` above `i64::MAX` are rejected instead of being stored incorrectly (#98).
 - The Arrow writers now return the new `GpkgError::ArrowSchemaMismatch` when the columns or the CRS of a batch differ from those of the first batch. Previously, this could panic or write values into the wrong columns (#90).
@@ -207,7 +203,7 @@ This release has many breaking changes. "Breaking changes" below tells how to up
   - `ArrowGpkgReader` looks up the CRS of the layer in `gpkg_spatial_ref_sys`, instead of taking the `srs_id` for an EPSG code (#95).
   - `ArrowGpkgWriter` accepts a geometry column without a CRS (`srs_id` 0) and one in `OGC:CRS84` (`srs_id` 4326) (#91). It stores the WKT2 definition of a known EPSG code, and returns `GpkgError::UnsupportedCrs` for an unknown one instead of registering any number as an EPSG code (#94).
   - `ArrowGpkgWriter` takes only a column with a GeoArrow extension type as the geometry column, not one with any extension type (#92).
-- The Arrow readers now convert a value of another type than its column, which SQLite allows, if nothing is lost, e.g. a whole floating point number in an `INTEGER` column. Previously, they returned an error (#106). `ArrowGpkgAttributeReader` can now read a table that has no column other than the primary key.
+- `ArrowGpkgAttributeReader` can now read a table that has no column other than the primary key.
 - On `wasm32-unknown-unknown`, several bugs of the hybrid VFS are fixed: an existing database, e.g. on OPFS, can be opened again (#97), running out of memory returns `SQLITE_NOMEM` instead of aborting the wasm instance (#64), a failed rollback is tried again (#61), and the writer is flushed and dropped when the `Gpkg` is dropped (#116).
 
 ## [v0.0.8] (2026-05-02)
