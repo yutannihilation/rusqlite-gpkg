@@ -119,6 +119,7 @@
   - If a layer has features but no extent, such as one written by an older version of this crate, the first write reads all of its geometries to compute it.
 - On `wasm32-unknown-unknown`, running out of memory while writing through `Gpkg::open_with_writer()` or `HybridVfsBuilder` now returns `GpkgError::Sql` with the SQLite error code `SQLITE_NOMEM`, and the failed write is rolled back. Previously, it aborted the whole wasm instance. Growing the database also no longer needs a second, larger allocation to copy it to, so larger GeoPackages fit in memory (#64).
 - On `wasm32-unknown-unknown`, a rollback that fails in the hybrid VFS, because the writer returns an error, is now tried again on the next access. Previously, it was silently given up, so the changes that should have been rolled back could stay in the database and in the output (#61).
+- On `wasm32-unknown-unknown`, the hybrid VFS (`HybridVfsBuilder`) now reports `SQLITE_IOERR_DELETE_NOENT` when SQLite deletes a file that does not exist, as the VFSes of SQLite do. Previously, it reported `SQLITE_IOERR_DELETE`, which means that deleting an existing file failed (#63).
 
 ## [v0.0.8] (2026-05-02)
 
