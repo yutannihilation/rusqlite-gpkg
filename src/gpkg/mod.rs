@@ -36,6 +36,8 @@ pub use maybe_geometry::MaybeGeometry;
 pub use tile::GpkgTile;
 pub use tile_pyramid::GpkgTilePyramid;
 
+#[cfg(all(test, feature = "arrow"))]
+pub(crate) use batch_iterator::tests::create_points;
 pub(crate) use feature::{geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_to_wkb};
 #[cfg(feature = "arrow")]
 pub(crate) use feature::{gpkg_geometry_to_wkb_bytes, wkb_to_gpkg_geometry};
@@ -44,4 +46,4 @@ pub(crate) use feature_ref::read_value;
 #[cfg(feature = "arrow")]
 pub(crate) use paged_query::PagedQuery;
 #[cfg(test)]
-pub(crate) use paged_query::tests::{LOOPING_ORDER, reorder_rows};
+pub(crate) use paged_query::tests::{assert_corrupt, corrupt_to_loop};

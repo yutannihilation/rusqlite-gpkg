@@ -25,26 +25,20 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
             return None;
         }
 
-        let result = self.query.query().map_err(Into::into).and_then(|rows| {
-            rows.and_then(|row| {
-                PagedQuery::check_order(row)?;
-                super::layer_reader::row_to_feature(
-                    row,
-                    &self.property_columns,
-                    &self.property_index_by_name,
-                )
-            })
-            .collect::<Result<Vec<GpkgFeature>>>()
+        let mut features = Vec::new();
+        let result = self.query.for_each_row(|row| {
+            features.push(super::layer_reader::row_to_feature(
+                row,
+                &self.property_columns,
+                &self.property_index_by_name,
+            )?);
+            Ok(())
         });
-
-        let features = match result {
-            Ok(features) => features,
-            Err(e) => {
-                // I don't know in what case some error happens, but I bet it's unrecoverable.
-                self.end_or_invalid_state = true;
-                return Some(Err(e));
-            }
-        };
+        if let Err(e) = result {
+            // I don't know in what case some error happens, but I bet it's unrecoverable.
+            self.end_or_invalid_state = true;
+            return Some(Err(e));
+        }
 
         // If the result is less than the batch size, it means it reached the end.
         let result_size = features.len();
@@ -60,11 +54,11 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::Result;
     use crate::Value;
     use crate::error::GpkgError;
-    use crate::gpkg::{Gpkg, GpkgFeature, GpkgLayer, LOOPING_ORDER, reorder_rows};
+    use crate::gpkg::{Gpkg, GpkgFeature, GpkgLayer, assert_corrupt, corrupt_to_loop};
     use crate::ogc_sql::{RowRange, sql_select_features};
     use crate::types::{ColumnSpec, DimensionSpec};
     use geo_types::Point;
@@ -152,7 +146,7 @@ mod tests {
         ));
     }
 
-    fn create_points(gpkg: &Gpkg, ids: &[i64]) -> Result<GpkgLayer> {
+    pub(crate) fn create_points(gpkg: &Gpkg, ids: &[i64]) -> Result<GpkgLayer> {
         let layer = gpkg.create_layer(
             "points",
             "geom",
@@ -218,7 +212,7 @@ mod tests {
     fn batch_iterator_ends_with_error_if_ids_are_out_of_order() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         create_points(&gpkg, &[1, 2, 3, 4, 5, 6])?;
-        let gpkg = reorder_rows(&gpkg, "points", &LOOPING_ORDER)?;
+        let gpkg = corrupt_to_loop(&gpkg, "points")?;
         let layer = gpkg.get_layer("points")?;
         assert_eq!(ids(layer.features()?), [1, 1, 2, 1, 1, 1]);
 
@@ -230,12 +224,7 @@ mod tests {
                 "batch_size = {batch_size}"
             );
             // Without the check, the iteration would never end.
-            let error = batches.next().unwrap().err().unwrap();
-            assert!(
-                matches!(&error, GpkgError::Sql(e)
-                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)),
-                "{error:?}"
-            );
+            assert_corrupt(&batches.next().unwrap().err().unwrap());
             assert!(batches.next().is_none());
         }
         Ok(())

@@ -47,32 +47,25 @@ impl<'a> PagedQuery<'a> {
         self.page_size as usize
     }
 
-    /// Query the current page. This returns the same page until
-    /// [`advance()`](Self::advance) is called.
-    pub(crate) fn query(&mut self) -> rusqlite::Result<rusqlite::Rows<'_>> {
-        match &self.last_key {
-            None => self.first.query([]),
-            Some(key) => self.next.query([key]),
-        }
-    }
-
-    /// Return an error if the primary key of `row`, a row of the current page,
-    /// is not greater than the last one of the previous page.
+    /// Call `f` for each row of the current page. This visits the same page
+    /// until [`advance()`](Self::advance) is called.
     ///
-    /// This happens only if the b-tree is corrupt. Call this for each row before
-    /// [`advance()`](Self::advance). Otherwise, the pages can go back to the
-    /// rows that were already read, and never end.
-    pub(crate) fn check_order(row: &rusqlite::Row<'_>) -> Result<()> {
-        // `RowRange` adds the result of the comparison as the last column.
-        let is_after_previous_page: bool = row.get(row.as_ref().column_count() - 1)?;
-        if is_after_previous_page {
-            return Ok(());
+    /// This returns `SQLITE_CORRUPT` if a row does not come after the previous
+    /// page. Otherwise, the pages could go back to the rows that were already
+    /// read, and never end.
+    pub(crate) fn for_each_row<F>(&mut self, mut f: F) -> Result<()>
+    where
+        F: FnMut(&rusqlite::Row<'_>) -> Result<()>,
+    {
+        let mut rows = match &self.last_key {
+            None => self.first.query([])?,
+            Some(key) => self.next.query([key])?,
+        };
+        while let Some(row) = rows.next()? {
+            check_order(row)?;
+            f(row)?;
         }
-        Err(rusqlite::Error::SqliteFailure(
-            ffi::Error::new(ffi::SQLITE_CORRUPT),
-            Some("database disk image is malformed: primary keys are out of order".to_string()),
-        )
-        .into())
+        Ok(())
     }
 
     /// Move to the page after `last_key`, the primary key of the last row of
@@ -82,21 +75,32 @@ impl<'a> PagedQuery<'a> {
     }
 }
 
+/// Return an error if `row` does not come after the previous page, which
+/// happens only if the b-tree is corrupt.
+fn check_order(row: &rusqlite::Row<'_>) -> Result<()> {
+    // `RowRange` adds the result of the comparison as the last column.
+    let is_after_previous_page: bool = row.get(row.as_ref().column_count() - 1)?;
+    if is_after_previous_page {
+        return Ok(());
+    }
+    Err(rusqlite::Error::SqliteFailure(
+        ffi::Error::new(ffi::SQLITE_CORRUPT),
+        Some("database disk image is malformed: primary keys are out of order".to_string()),
+    )
+    .into())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::{Gpkg, Result};
+    use crate::{Gpkg, GpkgError, Result};
 
-    /// With this order of six rows for [`reorder_rows()`], both a table and an
-    /// index return the same pages forever, unless the order is checked: the
-    /// search for the rows after the first key finds the third row, and the
-    /// first key comes again after that.
-    pub(crate) const LOOPING_ORDER: [usize; 6] = [0, 0, 1, 0, 0, 0];
-
-    /// Corrupt a table or an index, so that its `i`-th row is the one that was
-    /// at `order[i]`.
-    ///
-    /// The b-tree must consist of a single page, i.e. have only a few rows.
-    pub(crate) fn reorder_rows(gpkg: &Gpkg, btree_name: &str, order: &[usize]) -> Result<Gpkg> {
+    /// Corrupt a table or an index of six rows, so that reading it in pages
+    /// never ends unless the order is checked.
+    pub(crate) fn corrupt_to_loop(gpkg: &Gpkg, btree_name: &str) -> Result<Gpkg> {
+        /// The original positions of the rows. The search for the rows after
+        /// the first key finds the third row, and the first key comes again
+        /// after that.
+        const ORDER: [usize; 6] = [0, 0, 1, 0, 0, 0];
         const TABLE_LEAF: u8 = 13;
         const INDEX_LEAF: u8 = 10;
         const HEADER_SIZE: usize = 8;
@@ -117,11 +121,19 @@ pub(crate) mod tests {
         assert!([TABLE_LEAF, INDEX_LEAF].contains(&page[0]));
         // The header is followed by the 2-byte offsets of the rows, in the
         // order of the key.
-        assert_eq!(page[3..5], (order.len() as u16).to_be_bytes());
-        let offsets = page[HEADER_SIZE..][..order.len() * 2].to_vec();
-        for (i, &row) in order.iter().enumerate() {
+        assert_eq!(page[3..5], (ORDER.len() as u16).to_be_bytes());
+        let offsets = page[HEADER_SIZE..][..ORDER.len() * 2].to_vec();
+        for (i, &row) in ORDER.iter().enumerate() {
             page[HEADER_SIZE + i * 2..][..2].copy_from_slice(&offsets[row * 2..][..2]);
         }
         Gpkg::from_bytes(bytes)
+    }
+
+    pub(crate) fn assert_corrupt(error: &GpkgError) {
+        assert!(
+            matches!(error, GpkgError::Sql(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)),
+            "{error:?}"
+        );
     }
 }
