@@ -46,9 +46,11 @@ and which property columns are present.
 ### Browser usage
 
 Web environments cannot access files directly. On `wasm32-unknown-unknown`,
-`Gpkg::open_with_writer()` forwards the writes to the GeoPackage file to any
-`std::io::Write + std::io::Seek` you provide (for example, a wrapper around an
-OPFS `FileSystemSyncAccessHandle`). See [`web/`](./web) for a complete example.
+`Gpkg::open_with_writer()` forwards the writes to the GeoPackage file to a
+writer you provide (for example, a wrapper around an OPFS
+`FileSystemSyncAccessHandle`). It has to implement `std::io::Write`,
+`std::io::Seek`, and `rusqlite_gpkg::SetLen`. See [`web/`](./web) for a complete
+example.
 
 ```rs
 use rusqlite_gpkg::Gpkg;

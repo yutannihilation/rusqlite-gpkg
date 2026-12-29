@@ -57,6 +57,10 @@
   - `UnsupportedGeometryEncoding`: the geometry column passed to `ArrowGpkgWriter` is in an encoding that it does not support, such as `geoarrow.wkt`.
   - `UnsupportedCrs`: the `srs_id` cannot be determined from the CRS of the geometry column.
   - A schema without a geometry column is reported as the existing `MissingGeometryColumn`, and extension metadata that cannot be parsed as `Arrow`.
+- **Breaking:** On `wasm32-unknown-unknown`, the writer passed to `Gpkg::open_with_writer()`, `HybridVfsBuilder::new()`, or `HybridVfsHandle::replace_writer()` must now implement the new trait `SetLen` in addition to `Write + Seek`, so that the output shrinks with the database (#61). SQLite shrinks the database file when it rolls back a transaction that had grown it, and on `VACUUM`. Previously, the output kept the old pages past the end of the database; SQLite ignores them, but the file was larger than needed and contained data that was rolled back or deleted.
+  - Implement `set_len()` for your writer, e.g. with `truncate()` of an OPFS `FileSystemSyncAccessHandle`. It is already implemented for `Cursor<Vec<u8>>`.
+  - `BufWriter` can no longer be used, because it tries to write the data of a failed write again, which made it impossible to roll back the change.
+  - What the writer already contains is now discarded when a database is created.
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
 - `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now write each batch in a single transaction, which is much faster on a file. If a batch fails, none of its rows are written, and if it is the first batch, the table is not created. Previously, the rows before the failure were kept.
@@ -115,6 +119,7 @@
   - `GpkgLayer::insert()`, `GpkgLayer::update()`, and `ArrowGpkgWriter` grow the extent to include the new geometries. They don't shrink it when a geometry is replaced. `GpkgLayer::bulk_write()` and `GpkgLayer::rebuild_spatial_index()` set the exact extent, and `GpkgLayer::truncate()` clears it. Infinite coordinates are left out.
   - If a layer has features but no extent, such as one written by an older version of this crate, the first write reads all of its geometries to compute it.
 - On `wasm32-unknown-unknown`, running out of memory while writing through `Gpkg::open_with_writer()` or `HybridVfsBuilder` now returns `GpkgError::Sql` with the SQLite error code `SQLITE_NOMEM`, and the failed write is rolled back. Previously, it aborted the whole wasm instance. Growing the database also no longer needs a second, larger allocation to copy it to, so larger GeoPackages fit in memory (#64).
+- On `wasm32-unknown-unknown`, a rollback that fails in the hybrid VFS, because the writer returns an error, is now tried again on the next access. Previously, it was silently given up, so the changes that should have been rolled back could stay in the database and in the output (#61).
 - On `wasm32-unknown-unknown`, the hybrid VFS (`HybridVfsBuilder`) now reports `SQLITE_IOERR_DELETE_NOENT` when SQLite deletes a file that does not exist, as the VFSes of SQLite do. Previously, it reported `SQLITE_IOERR_DELETE`, which means that deleting an existing file failed (#63).
 
 ## [v0.0.8] (2026-05-02)

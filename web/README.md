@@ -34,7 +34,7 @@ Architecture used by the demo:
   `GpkgTilePyramid::put_image()` (the `image` feature), and reads them back
   (`TileReader`).
 - `web/wasm/src/io.rs`: bridges OPFS `FileSystemSyncAccessHandle` to Rust
-  `Read/Write/Seek`.
+  `Read/Write/Seek` and `SetLen`.
 
 Why this demo uses Hybrid VFS:
 

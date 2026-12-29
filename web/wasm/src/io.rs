@@ -1,3 +1,4 @@
+use rusqlite_gpkg::SetLen;
 use wasm_bindgen::JsValue;
 use web_sys::FileSystemReadWriteOptions;
 
@@ -84,6 +85,14 @@ impl std::io::Seek for OpfsFile {
         self.offset.set_at(new_offset as f64);
 
         Ok(new_offset)
+    }
+}
+
+impl SetLen for OpfsFile {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        self.file
+            .truncate_with_f64(len as f64)
+            .map_err(convert_js_error_to_io_error)
     }
 }
 

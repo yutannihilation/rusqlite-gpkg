@@ -45,13 +45,14 @@
 //! ## Browser usage
 //!
 //! On `wasm32-unknown-unknown`, you can open with a custom writer (for example an OPFS-backed
-//! writer wrapper) via `open_with_writer()`:
+//! writer wrapper) via `open_with_writer()`. The writer has to implement `Write`, `Seek`, and
+//! `SetLen`:
 //!
 //! ```no_run
 //! # #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 //! use rusqlite_gpkg::Gpkg;
 //! # #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-//! # fn open_from_opfs<W: std::io::Write + std::io::Seek + 'static>(opfs_writer: W) -> Result<(), rusqlite_gpkg::GpkgError> {
+//! # fn open_from_opfs<W: rusqlite_gpkg::SetLen + 'static>(opfs_writer: W) -> Result<(), rusqlite_gpkg::GpkgError> {
 //! let _gpkg = Gpkg::open_with_writer("demo.sqlite", opfs_writer)?;
 //! # Ok(())
 //! # }
@@ -274,4 +275,4 @@ pub use wkb::reader::{Dimension, GeometryType};
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
-pub use vfs::{HybridVfsBuilder, HybridVfsHandle};
+pub use vfs::{HybridVfsBuilder, HybridVfsHandle, SetLen};
