@@ -145,7 +145,10 @@ impl Iterator for BatchReader<'_> {
 #[cfg(test)]
 mod tests {
     use crate::gpkg::{assert_corrupt, corrupt_to_loop, create_points};
-    use crate::{ArrowGpkgAttributeReader, ArrowGpkgReader, Gpkg, GpkgError, Result};
+    use crate::{
+        ArrowGpkgAttributeReader, ArrowGpkgReader, ColumnSpec, ColumnType, Gpkg, GpkgError, Result,
+        Value,
+    };
     use arrow_array::{RecordBatch, StringArray};
     use arrow_schema::ArrowError;
 
@@ -196,6 +199,31 @@ mod tests {
         let gpkg = corrupt_to_loop(&gpkg, "sqlite_autoindex_attrs_1")?;
 
         assert_ends_with_corrupt_error(ArrowGpkgAttributeReader::new(&gpkg, "attrs", BATCH_SIZE)?)
+    }
+
+    #[test]
+    fn reads_as_many_columns_as_sqlite_allows() -> Result<()> {
+        // SQLite allows 2000 columns, both in a table and in a result set.
+        let columns: Vec<ColumnSpec> = (0..2000 - 1)
+            .map(|i| ColumnSpec {
+                name: format!("c{i}"),
+                column_type: ColumnType::Integer,
+            })
+            .collect();
+        let gpkg = Gpkg::open_in_memory()?;
+        let table = gpkg.create_attribute_table("attrs", &columns)?;
+        for i in 0..3 {
+            table.insert(&vec![Value::Integer(i); columns.len()])?;
+        }
+
+        let mut n_rows = 0;
+        for batch in ArrowGpkgAttributeReader::new(&gpkg, "attrs", BATCH_SIZE)? {
+            let batch = batch?;
+            assert_eq!(batch.num_columns(), 2000);
+            n_rows += batch.num_rows();
+        }
+        assert_eq!(n_rows, 3);
+        Ok(())
     }
 
     #[test]

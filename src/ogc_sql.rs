@@ -269,25 +269,23 @@ pub(crate) enum RowRange {
 impl RowRange {
     /// Build the `SELECT` statement for the range. `columns` must be quoted
     /// already, but not the names of the table and the primary key.
-    ///
-    /// The statements for a page return one more column at the end: whether the
-    /// row comes after the previous page. This is always true unless the b-tree
-    /// is corrupt, because SQLite uses the condition in `WHERE` only to seek in
-    /// the b-tree, and does not compare the keys of the rows that follow.
-    /// SQLite has to do the comparison, because it depends on the collation of
-    /// the column.
     fn select_sql(self, columns: &str, table_name: &str, primary_key_column: &str) -> String {
         let t = quote_identifier(table_name);
         let i = quote_identifier(primary_key_column);
         match self {
             Self::All => format!("SELECT {columns} FROM {t} ORDER BY {i}"),
-            // There is no previous page to compare to.
-            Self::First(n) => format!("SELECT {columns}, 1 FROM {t} ORDER BY {i} LIMIT {n}"),
+            Self::First(n) => format!("SELECT {columns} FROM {t} ORDER BY {i} LIMIT {n}"),
             Self::After(n) => {
-                format!("SELECT {columns}, {i} > ?1 FROM {t} WHERE {i} > ?1 ORDER BY {i} LIMIT {n}")
+                format!("SELECT {columns} FROM {t} WHERE {i} > ?1 ORDER BY {i} LIMIT {n}")
             }
         }
     }
+}
+
+/// Build `SELECT` that returns whether the primary key `?1` is greater than `?2`
+/// in the given collation.
+pub(crate) fn sql_is_key_greater(collation: &str) -> String {
+    format!("SELECT ?1 > ?2 COLLATE {}", quote_identifier(collation))
 }
 
 /// The columns that a `SELECT` of features returns: the geometry, the primary

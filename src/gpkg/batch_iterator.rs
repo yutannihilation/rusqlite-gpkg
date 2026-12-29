@@ -60,7 +60,7 @@ pub(crate) mod tests {
     use crate::error::GpkgError;
     use crate::gpkg::{Gpkg, GpkgFeature, GpkgLayer, assert_corrupt, corrupt_to_loop};
     use crate::ogc_sql::{RowRange, sql_select_features};
-    use crate::types::{ColumnSpec, DimensionSpec};
+    use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
     use geo_types::Point;
     use wkb::reader::GeometryType;
 
@@ -227,6 +227,39 @@ pub(crate) mod tests {
             assert_corrupt(&batches.next().unwrap().err().unwrap());
             assert!(batches.next().is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_iterator_reads_as_many_columns_as_sqlite_allows() -> Result<()> {
+        // SQLite allows 2000 columns, both in a table and in a result set.
+        let columns: Vec<ColumnSpec> = (0..2000 - 2)
+            .map(|i| ColumnSpec {
+                name: format!("c{i}"),
+                column_type: ColumnType::Integer,
+            })
+            .collect();
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "wide",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &columns,
+        )?;
+        for i in 0..3 {
+            layer.insert(
+                Point::new(0.0, 0.0),
+                &vec![Value::Integer(i); columns.len()],
+            )?;
+        }
+
+        let mut seen = Vec::new();
+        for batch in layer.features_batch(2)? {
+            seen.extend(ids(batch?));
+        }
+        assert_eq!(seen, [1, 2, 3]);
         Ok(())
     }
 

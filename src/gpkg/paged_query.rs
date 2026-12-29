@@ -1,5 +1,5 @@
 use crate::error::{GpkgError, Result};
-use crate::ogc_sql::RowRange;
+use crate::ogc_sql::{RowRange, sql_is_key_greater};
 use rusqlite::ffi;
 use rusqlite::types::Value;
 
@@ -11,9 +11,21 @@ use rusqlite::types::Value;
 pub(crate) struct PagedQuery<'a> {
     first: rusqlite::Statement<'a>,
     next: rusqlite::Statement<'a>,
+    /// Compares two primary keys.
+    is_greater: rusqlite::Statement<'a>,
+    /// The position of the primary key in the rows.
+    key_index: usize,
     page_size: u32,
     /// The last primary key of the previous page. `None` before the first page.
     last_key: Option<Value>,
+}
+
+/// The primary key of the table that a [`PagedQuery`] reads.
+pub(crate) struct PageKey<'a> {
+    pub(crate) table_name: &'a str,
+    pub(crate) column_name: &'a str,
+    /// The position of the column in the rows that the query returns.
+    pub(crate) row_index: usize,
 }
 
 impl<'a> PagedQuery<'a> {
@@ -23,6 +35,7 @@ impl<'a> PagedQuery<'a> {
     pub(crate) fn new<F>(
         conn: &'a rusqlite::Connection,
         page_size: u32,
+        key: PageKey<'_>,
         build_sql: F,
     ) -> Result<Self>
     where
@@ -32,11 +45,21 @@ impl<'a> PagedQuery<'a> {
             return Err(GpkgError::InvalidBatchSize);
         }
 
+        // SQLite has to compare the keys, because they can be of any type, and
+        // the order depends on the collation of the column. This is a statement
+        // of its own, because one more column in the others would exceed the
+        // limit of SQLite for a table that has as many columns as allowed.
+        let (_, collation, ..) =
+            conn.column_metadata(Some("main"), key.table_name, key.column_name)?;
+        let collation = collation.map_or("BINARY".into(), |c| c.to_string_lossy().into_owned());
+
         // The first page needs its own statement, because the key can be of any
         // type, and there is no value that sorts before all the others.
         Ok(Self {
             first: conn.prepare(&build_sql(RowRange::First(page_size)))?,
             next: conn.prepare(&build_sql(RowRange::After(page_size)))?,
+            is_greater: conn.prepare(&sql_is_key_greater(&collation))?,
+            key_index: key.row_index,
             page_size,
             last_key: None,
         })
@@ -54,11 +77,15 @@ impl<'a> PagedQuery<'a> {
     /// already read, which happens only if the b-tree is corrupt. Otherwise,
     /// the pages might never end.
     ///
+    /// SQLite does not find this by itself, because it uses the condition in
+    /// `WHERE` only to seek in the b-tree, and does not compare the keys of the
+    /// rows that follow.
+    ///
     /// Only the first row and the last row of a full page are checked, because
-    /// reading the result of the check for every row is slow. The last one is
-    /// what ensures that the pages end: only a full page is followed by another
-    /// one, and it always ends at a greater key than the previous one. The
-    /// first one usually finds the problem a page earlier.
+    /// checking every row is slow. The last one is what ensures that the pages
+    /// end: only a full page is followed by another one, and it always ends at a
+    /// greater key than the previous one. The first one usually finds the
+    /// problem a page earlier.
     pub(crate) fn for_each_row<F>(&mut self, mut f: F) -> Result<()>
     where
         F: FnMut(&rusqlite::Row<'_>) -> Result<()>,
@@ -71,8 +98,16 @@ impl<'a> PagedQuery<'a> {
         };
         while let Some(row) = rows.next()? {
             n_rows += 1;
-            if n_rows == 1 || n_rows == page_size {
-                check_order(row)?;
+            if let Some(last_key) = &self.last_key
+                && (n_rows == 1 || n_rows == page_size)
+            {
+                let key = row.get_ref(self.key_index)?;
+                let is_after_previous_page: bool = self
+                    .is_greater
+                    .query_row(rusqlite::params![key, last_key], |row| row.get(0))?;
+                if !is_after_previous_page {
+                    return Err(out_of_order_error());
+                }
             }
             f(row)?;
         }
@@ -86,18 +121,12 @@ impl<'a> PagedQuery<'a> {
     }
 }
 
-/// Return an error if `row` does not come after the previous page.
-fn check_order(row: &rusqlite::Row<'_>) -> Result<()> {
-    // `RowRange` adds the result of the comparison as the last column.
-    let is_after_previous_page: bool = row.get(row.as_ref().column_count() - 1)?;
-    if is_after_previous_page {
-        return Ok(());
-    }
-    Err(rusqlite::Error::SqliteFailure(
+fn out_of_order_error() -> GpkgError {
+    rusqlite::Error::SqliteFailure(
         ffi::Error::new(ffi::SQLITE_CORRUPT),
         Some("database disk image is malformed: primary keys are out of order".to_string()),
     )
-    .into())
+    .into()
 }
 
 #[cfg(test)]

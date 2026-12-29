@@ -2,7 +2,7 @@ use arrow_array::RecordBatchReader;
 use arrow_schema::SchemaRef;
 
 use super::batch_reader::BatchReader;
-use crate::{Gpkg, gpkg::PagedQuery};
+use crate::Gpkg;
 
 /// Iterator that yields Arrow `RecordBatch`es of features from a GeoPackage layer.
 ///
@@ -71,7 +71,7 @@ impl<'a> ArrowGpkgReader<'a> {
             Some(columns) => layer.select_columns(columns)?,
             None => layer.reader(),
         };
-        let query = PagedQuery::new(&gpkg.conn, batch_size, |range| reader.select_sql(range))?;
+        let query = reader.paged_query(&gpkg.conn, batch_size)?;
         let wkb_type = super::wkb_type_from_srs_id(gpkg, layer.srs_id())?;
 
         Ok(Self {

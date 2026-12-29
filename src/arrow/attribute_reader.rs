@@ -2,7 +2,12 @@ use arrow_array::RecordBatchReader;
 use arrow_schema::SchemaRef;
 
 use super::batch_reader::BatchReader;
-use crate::{Gpkg, gpkg::PagedQuery, ogc_sql::sql_select_attribute_rows, types::select_columns};
+use crate::{
+    Gpkg,
+    gpkg::{PageKey, PagedQuery},
+    ogc_sql::sql_select_attribute_rows,
+    types::select_columns,
+};
 
 /// Iterator that yields Arrow `RecordBatch`es from a GeoPackage attribute table.
 ///
@@ -60,7 +65,12 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
             Some(columns) => select_columns(table.property_columns(), columns)?,
             None => table.property_columns().to_vec(),
         };
-        let query = PagedQuery::new(&gpkg.conn, batch_size, |range| {
+        let key = PageKey {
+            table_name: table.table_name(),
+            column_name: table.primary_key_column(),
+            row_index: 0,
+        };
+        let query = PagedQuery::new(&gpkg.conn, batch_size, key, |range| {
             sql_select_attribute_rows(
                 table.table_name(),
                 table.primary_key_column(),

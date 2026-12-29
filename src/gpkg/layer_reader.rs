@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::paged_query::PagedQuery;
+use super::paged_query::{PageKey, PagedQuery};
 use super::{GpkgFeature, GpkgFeatureBatchIterator, GpkgFeatureRef, GpkgLayer};
 
 // When issueing the SELECT query, always place these columns first so that
@@ -75,9 +75,8 @@ impl<'a> GpkgLayerReader<'a> {
 
     /// See [`GpkgLayer::features_batch()`].
     pub fn features_batch(&self, batch_size: u32) -> Result<GpkgFeatureBatchIterator<'a>> {
-        let query = PagedQuery::new(&self.layer.conn, batch_size, |range| self.select_sql(range))?;
         Ok(GpkgFeatureBatchIterator {
-            query,
+            query: self.paged_query(&self.layer.conn, batch_size)?,
             property_columns: self.property_columns.to_vec(),
             property_index_by_name: self.property_index_by_name.clone(),
             end_or_invalid_state: false,
@@ -157,7 +156,22 @@ impl<'a> GpkgLayerReader<'a> {
         Ok(())
     }
 
-    pub(crate) fn select_sql(&self, range: RowRange) -> String {
+    /// Query the features in pages of `page_size`. `conn` is the connection of
+    /// the layer, or of the `Gpkg` for a query that outlives the layer.
+    pub(crate) fn paged_query<'c>(
+        &self,
+        conn: &'c rusqlite::Connection,
+        page_size: u32,
+    ) -> Result<PagedQuery<'c>> {
+        let key = PageKey {
+            table_name: &self.layer.layer_name,
+            column_name: &self.layer.primary_key.name,
+            row_index: PRIMARY_INDEX,
+        };
+        PagedQuery::new(conn, page_size, key, |range| self.select_sql(range))
+    }
+
+    fn select_sql(&self, range: RowRange) -> String {
         sql_select_features(
             &self.layer.layer_name,
             &self.layer.geometry_column,

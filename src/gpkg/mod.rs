@@ -43,7 +43,7 @@ pub(crate) use feature::{geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_g
 pub(crate) use feature::{gpkg_geometry_to_wkb_bytes, wkb_to_gpkg_geometry};
 #[cfg(feature = "arrow")]
 pub(crate) use feature_ref::read_value;
-#[cfg(feature = "arrow")]
-pub(crate) use paged_query::PagedQuery;
 #[cfg(test)]
 pub(crate) use paged_query::tests::{assert_corrupt, corrupt_to_loop};
+#[cfg(feature = "arrow")]
+pub(crate) use paged_query::{PageKey, PagedQuery};
