@@ -39,7 +39,8 @@ Architecture used by the demo:
 Why this demo uses Hybrid VFS:
 
 - `HybridVfsBuilder` lets you route the main SQLite file to a custom writer
-  (`OpfsFile` here) while keeping sidecar files in memory.
+  (`OpfsFile` here) while keeping sidecar files in memory. A full copy of the
+  main file is kept in memory, too, so this does not reduce the memory use.
 - This is useful when you want explicit control of where bytes go during
   generation, and when you want to connect custom browser storage flows.
 - In this demo, `HybridVfsBuilder::new_with_set_len(writer).open_gpkg("demo.sqlite")`

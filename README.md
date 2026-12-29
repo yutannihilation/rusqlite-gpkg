@@ -58,6 +58,10 @@ let gpkg = Gpkg::open_with_writer("demo.gpkg", opfs_writer)?;
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+Note that this also keeps a full copy of the database in memory, because SQLite
+reads it back and the writer cannot be read. So, the memory use grows with the
+size of the database, even if the writer stores it in a file.
+
 With `open_with_writer()`, the output is never shrunk, so it can end with
 leftover pages after a rollback or `VACUUM`. SQLite ignores them. To avoid them,
 implement `SetLen` for the writer and use

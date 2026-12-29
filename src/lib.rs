@@ -57,6 +57,9 @@
 //! # }
 //! ```
 //!
+//! Note that this also keeps a full copy of the database in memory, so the memory use grows
+//! with the size of the database.
+//!
 //! With `open_with_writer()`, the output is never shrunk, so it can end with
 //! leftover pages after a rollback or `VACUUM`. SQLite ignores them. To avoid them,
 //! implement `SetLen` for the writer and use
