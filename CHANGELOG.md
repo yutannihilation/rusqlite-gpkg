@@ -114,6 +114,7 @@
 - Writing features now updates the layer's extent (`min_x`, `min_y`, `max_x`, and `max_y`) and `last_change` in `gpkg_contents`, so that other tools can zoom to the layer without scanning it. Previously, the extent was always NULL, and `last_change` stayed at the time when the layer was created (#107).
   - `GpkgLayer::insert()`, `GpkgLayer::update()`, and `ArrowGpkgWriter` grow the extent to include the new geometries. They don't shrink it when a geometry is replaced. `GpkgLayer::bulk_write()` and `GpkgLayer::rebuild_spatial_index()` set the exact extent, and `GpkgLayer::truncate()` clears it. Infinite coordinates are left out.
   - If a layer has features but no extent, such as one written by an older version of this crate, the first write reads all of its geometries to compute it.
+- On `wasm32-unknown-unknown`, running out of memory while writing through `Gpkg::open_with_writer()` or `HybridVfsBuilder` now returns `GpkgError::Sql` with the SQLite error code `SQLITE_NOMEM`, and the failed write is rolled back. Previously, it aborted the whole wasm instance. Growing the database also no longer needs a second, larger allocation to copy it to, so larger GeoPackages fit in memory (#64).
 
 ## [v0.0.8] (2026-05-02)
 
