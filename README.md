@@ -46,9 +46,11 @@ and which property columns are present.
 ### Browser usage
 
 Web environments cannot access files directly. On `wasm32-unknown-unknown`,
-`Gpkg::open_with_writer()` forwards the writes to the GeoPackage file to any
-`std::io::Write + std::io::Seek` you provide (for example, a wrapper around an
-OPFS `FileSystemSyncAccessHandle`). See [`web/`](./web) for a complete example.
+`Gpkg::open_with_writer()` forwards the writes to the GeoPackage file to a
+writer you provide (for example, a wrapper around an OPFS
+`FileSystemSyncAccessHandle`). It has to implement `std::io::Write`,
+`std::io::Seek`, and `rusqlite_gpkg::SetLen`. See [`web/`](./web) for a complete
+example.
 
 ```rs
 use rusqlite_gpkg::Gpkg;
@@ -61,11 +63,6 @@ let gpkg = Gpkg::open_with_writer("demo.gpkg", opfs_writer)?;
 Note that this also keeps a full copy of the database in memory, because SQLite
 reads it back and the writer cannot be read. So, the memory use grows with the
 size of the database, even if the writer stores it in a file.
-
-With `open_with_writer()`, the output is never shrunk, so it can end with
-leftover pages after a rollback or `VACUUM`. SQLite ignores them. To avoid them,
-implement `SetLen` for the writer and use
-`HybridVfsBuilder::new_with_set_len(opfs_writer).open_gpkg("demo.gpkg")`.
 
 If you prefer a storage-agnostic flow, serialize a GeoPackage to bytes with
 `to_bytes()` and load it back with `from_bytes()`:

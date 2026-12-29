@@ -26,11 +26,9 @@ use crate::types::{
     TileMatrixSet,
 };
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use crate::vfs::HybridVfsBuilder;
+use crate::vfs::{HybridVfsBuilder, SetLen};
 use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use std::io::{Seek, Write};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -149,12 +147,10 @@ impl Gpkg {
     ///
     /// The writer must implement `Seek` because SQLite writes pages at arbitrary
     /// offsets (page splits, journal replay, etc.) — a stream-only writer would
-    /// receive pages in write-order and produce a corrupt file.
+    /// receive pages in write-order and produce a corrupt file. It must also implement
+    /// [`SetLen`], because SQLite can shrink the database.
     ///
-    /// The output is never shrunk. To shrink it with the database, use
-    /// [`HybridVfsBuilder::new_with_set_len()`].
-    ///
-    /// Don't wrap the writer in a `BufWriter`; see [`HybridVfsBuilder::new()`].
+    /// What the writer already contains is discarded.
     ///
     /// A full copy of the database is also kept in memory, because SQLite reads it back and
     /// the writer cannot be read. So, the memory use grows with the size of the database, even
@@ -163,7 +159,7 @@ impl Gpkg {
     /// copy is kept after the `Gpkg` is dropped, until the next call of this method.
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
-    pub fn open_with_writer<P: AsRef<Path>, W: Write + Seek + 'static>(
+    pub fn open_with_writer<P: AsRef<Path>, W: SetLen + 'static>(
         path: P,
         writer: W,
     ) -> Result<Self> {

@@ -3,16 +3,14 @@ mod tiles;
 
 use geo_types::Point;
 use io::OpfsFile;
-use rusqlite_gpkg::{
-    ColumnSpec, ColumnType, DimensionSpec, GeometryType, HybridVfsBuilder, params,
-};
+use rusqlite_gpkg::{ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg, params};
 use wasm_bindgen::prelude::*;
 
 /// Generate a demo GeoPackage and write it to an OPFS sync access handle.
 ///
 /// Flow:
 /// 1) Wrap OPFS handle as `std::io::Write` (`OpfsFile`).
-/// 2) Call `HybridVfsBuilder::open_gpkg` (register-once + writer replacement).
+/// 2) Call `Gpkg::open_with_writer` (register-once + writer replacement).
 /// 4) Insert pseudo-random points.
 /// 5) Return inserted count so JS can display progress.
 #[wasm_bindgen]
@@ -23,8 +21,7 @@ pub fn generate_gpkg_to_opfs(
     let writer = OpfsFile::new(output_file).map_err(|e| JsValue::from_str(&e))?;
     // This is only a name inside HybridVfs; the bytes go to the writer. Any name works
     // unless it ends with `-wal`, `-shm`, or `-journal`, which stay in memory.
-    let gpkg = HybridVfsBuilder::new_with_set_len(writer)
-        .open_gpkg("demo.sqlite")
+    let gpkg = Gpkg::open_with_writer("demo.sqlite", writer)
         .map_err(|e| JsValue::from_str(&format!("{e}")))?;
 
     let columns = vec![ColumnSpec {

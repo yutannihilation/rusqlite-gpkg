@@ -45,13 +45,14 @@
 //! ## Browser usage
 //!
 //! On `wasm32-unknown-unknown`, you can open with a custom writer (for example an OPFS-backed
-//! writer wrapper) via `open_with_writer()`:
+//! writer wrapper) via `open_with_writer()`. The writer has to implement `Write`, `Seek`, and
+//! `SetLen`:
 //!
 //! ```no_run
 //! # #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 //! use rusqlite_gpkg::Gpkg;
 //! # #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-//! # fn open_from_opfs<W: std::io::Write + std::io::Seek + 'static>(opfs_writer: W) -> Result<(), rusqlite_gpkg::GpkgError> {
+//! # fn open_from_opfs<W: rusqlite_gpkg::SetLen + 'static>(opfs_writer: W) -> Result<(), rusqlite_gpkg::GpkgError> {
 //! let _gpkg = Gpkg::open_with_writer("demo.sqlite", opfs_writer)?;
 //! # Ok(())
 //! # }
@@ -59,11 +60,6 @@
 //!
 //! Note that this also keeps a full copy of the database in memory, so the memory use grows
 //! with the size of the database.
-//!
-//! With `open_with_writer()`, the output is never shrunk, so it can end with
-//! leftover pages after a rollback or `VACUUM`. SQLite ignores them. To avoid them,
-//! implement `SetLen` for the writer and use
-//! `HybridVfsBuilder::new_with_set_len(opfs_writer).open_gpkg("demo.sqlite")`.
 //!
 //! If you prefer a storage-agnostic flow, use `to_bytes()` / `from_bytes()`:
 //!

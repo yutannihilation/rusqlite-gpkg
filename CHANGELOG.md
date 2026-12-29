@@ -37,9 +37,6 @@
 - `ArrowGpkgWriter` accepts more encodings of the geometry column. All of them are stored as WKB, and can be mixed between batches.
   - The native GeoArrow types: `geoarrow.point`, `geoarrow.linestring`, `geoarrow.polygon`, `geoarrow.multipoint`, `geoarrow.multilinestring`, `geoarrow.multipolygon`, `geoarrow.geometrycollection`, and `geoarrow.geometry`. If there is a `geoarrow.wkb` column, too, it is the geometry column.
   - WKB in a `BinaryView`, which DataFusion and the tools built on it use for the WKB in Parquet files.
-- On `wasm32-unknown-unknown`, the output written through the hybrid VFS can now shrink with the database (#61). SQLite shrinks the database file when it rolls back a transaction that had grown it, and on `VACUUM`. Without this, the output keeps the old pages past the end of the database; SQLite ignores them, but the file is larger than needed and contains data that was rolled back or deleted.
-  - Implement the new trait `SetLen` for the writer (e.g. with `truncate()` of an OPFS `FileSystemSyncAccessHandle`), and pass it to `HybridVfsBuilder::new_with_set_len()` or `HybridVfsHandle::replace_writer_with_set_len()`. It is already implemented for `Cursor<Vec<u8>>`. What such a writer already contains is discarded when a database is created. Don't wrap a writer in a `BufWriter`: after a failed write, the change cannot be rolled back.
-  - `Gpkg::open_with_writer()`, `HybridVfsBuilder::new()`, and `HybridVfsHandle::replace_writer()` still take any `Write + Seek`, and their output is still not shrunk.
 
 ### Changed
 
@@ -60,6 +57,10 @@
   - `UnsupportedGeometryEncoding`: the geometry column passed to `ArrowGpkgWriter` is in an encoding that it does not support, such as `geoarrow.wkt`.
   - `UnsupportedCrs`: the `srs_id` cannot be determined from the CRS of the geometry column.
   - A schema without a geometry column is reported as the existing `MissingGeometryColumn`, and extension metadata that cannot be parsed as `Arrow`.
+- **Breaking:** On `wasm32-unknown-unknown`, the writer passed to `Gpkg::open_with_writer()`, `HybridVfsBuilder::new()`, or `HybridVfsHandle::replace_writer()` must now implement the new trait `SetLen` in addition to `Write + Seek`, so that the output shrinks with the database (#61). SQLite shrinks the database file when it rolls back a transaction that had grown it, and on `VACUUM`. Previously, the output kept the old pages past the end of the database; SQLite ignores them, but the file was larger than needed and contained data that was rolled back or deleted.
+  - Implement `set_len()` for your writer, e.g. with `truncate()` of an OPFS `FileSystemSyncAccessHandle`. It is already implemented for `Cursor<Vec<u8>>`.
+  - `BufWriter` can no longer be used, because it tries to write the data of a failed write again, which made it impossible to roll back the change.
+  - What the writer already contains is now discarded when a database is created.
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
 - `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now write each batch in a single transaction, which is much faster on a file. If a batch fails, none of its rows are written, and if it is the first batch, the table is not created. Previously, the rows before the failure were kept.
