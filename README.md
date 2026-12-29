@@ -280,6 +280,11 @@ layer.insert(None::<Point>, params![1.0_f64, 2_i64])?;
 `GpkgFeature::geometry()` returns `GpkgError::NullGeometryValue` for such a
 feature.
 
+The geometry must be of the type and the dimension of the layer. For example, a
+`LineString` or a `POINT Z` cannot be written to a layer created with
+`GeometryType::Point` and `DimensionSpec::xy()`. To mix them, create the layer with
+`GeometryTypeSpec::Any`, or with optional Z and M (`DimensionSpec::from_zm(2, 2)`).
+
 When programmatically constructing parameters, build an iterator of `&Value`
 from owned values:
 
