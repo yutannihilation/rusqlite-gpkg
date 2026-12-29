@@ -35,6 +35,7 @@
   - `Option<String>` and `Option<&str>`, for nullable text columns, and `String` from `&Value`. `&str` and `Option<&str>` borrow, so they are converted from `&Value`.
   - `Vec<u8>` and `&[u8]` from `Value::Blob`, and `Option` of them.
   - `Value::from()` accepts `Vec<u8>` and `&[u8]`, so `params!` can take a blob.
+- `ArrowGpkgWriter::write_all()` writes all the batches of a `RecordBatchReader` in one transaction, and builds the spatial index once at the end, like `GpkgLayer::bulk_write()`. This is several times faster than calling `write()` for each batch.
 - `ArrowGpkgWriter` accepts more encodings of the geometry column. All of them are stored as WKB, and can be mixed between batches.
   - The native GeoArrow types: `geoarrow.point`, `geoarrow.linestring`, `geoarrow.polygon`, `geoarrow.multipoint`, `geoarrow.multilinestring`, `geoarrow.multipolygon`, `geoarrow.geometrycollection`, and `geoarrow.geometry`. If there is a `geoarrow.wkb` column, too, it is the geometry column.
   - WKB in a `BinaryView`, which DataFusion and the tools built on it use for the WKB in Parquet files.

@@ -634,6 +634,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+To write many rows, pass all the batches to `write_all` as a
+`RecordBatchReader`. They are written in one transaction, and the spatial index
+is built once at the end, as in `GpkgLayer::bulk_write`, which is several times
+faster. This is, for example, how to copy a layer to another file:
+
+```rs
+let reader = ArrowGpkgReader::new(&source, "points", 65_536)?;
+ArrowGpkgWriter::new(&destination, "points")?.write_all(reader)?;
+```
+
 ### Arrow attribute table reader/writer
 
 ```rs

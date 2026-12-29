@@ -1,4 +1,4 @@
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::extension::ExtensionType;
 use arrow_schema::{Field, SchemaRef};
 use geo_traits::{Dimensions, GeometryCollectionTrait, GeometryTrait, GeometryType};
@@ -24,6 +24,7 @@ use crate::types::{DimensionSpec, GeometryTypeSpec};
 ///
 /// `ArrowGpkgWriter` creates a new GeoPackage layer from the Arrow schema of
 /// the first batch and then inserts rows from each batch written via [`write`][Self::write].
+/// To write many rows, use [`write_all`][Self::write_all], which is several times faster.
 ///
 /// The geometry column is the first one with the extension type `geoarrow.wkb`, or, if
 /// there is none, the first one with a native GeoArrow type, such as `geoarrow.point` or
@@ -124,8 +125,9 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// the batch is written, and if it is the first one, the layer is not
     /// created either.
     ///
-    /// Once the first batch has created the layer, the following ones can be
-    /// written in [`GpkgLayer::bulk_write`], which is faster for many rows.
+    /// To write many batches, use [`write_all`][Self::write_all], which is
+    /// faster. If they don't come from a single reader, write them in
+    /// [`GpkgLayer::bulk_write`] once the first one has created the layer.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         match &self.state {
             Some(state) => {
@@ -143,6 +145,61 @@ impl<'a> ArrowGpkgWriter<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Write all the batches of a reader into the GeoPackage layer.
+    ///
+    /// This is several times faster than calling [`write`][Self::write] for
+    /// each batch, because all the batches are written in a single transaction,
+    /// and the spatial index is built once at the end. See
+    /// [`GpkgLayer::bulk_write`] for the details, such as the memory use.
+    ///
+    /// If nothing has been written yet, the layer is created from the schema of
+    /// the reader, even if the reader has no batches. Otherwise, the rows are
+    /// added to the layer, and the index is rebuilt from all of its rows.
+    ///
+    /// If reading or writing a batch fails, nothing of any batch is written,
+    /// and the layer is not created either.
+    ///
+    /// The reader can be, for example, an [`ArrowGpkgReader`][crate::ArrowGpkgReader]
+    /// or the reader of a Parquet file. For batches in memory, use
+    /// [`RecordBatchIterator`][arrow_array::RecordBatchIterator]:
+    ///
+    /// ```no_run
+    /// use arrow_array::{RecordBatch, RecordBatchIterator};
+    /// use rusqlite_gpkg::{ArrowGpkgWriter, Gpkg};
+    /// # fn example(batches: Vec<RecordBatch>) -> Result<(), Box<dyn std::error::Error>> {
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let schema = batches[0].schema();
+    /// let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    /// ArrowGpkgWriter::new(&gpkg, "my_layer")?.write_all(reader)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn write_all(&mut self, reader: impl RecordBatchReader) -> Result<()> {
+        if let Some(state) = &self.state {
+            check_batch_schema(state, &reader.schema())?;
+            return self.bulk_write(state, reader);
+        }
+        let state = self.gpkg.transaction(|| {
+            let state = self.initialize(reader.schema())?;
+            self.bulk_write(&state, reader)?;
+            Ok(state)
+        })?;
+        // Keep the state only after the layer creation is committed.
+        self.state = Some(state);
+        Ok(())
+    }
+
+    fn bulk_write(&self, state: &WriterState, reader: impl RecordBatchReader) -> Result<()> {
+        state.layer.bulk_write(|| {
+            for batch in reader {
+                let batch = batch?;
+                check_batch_schema(state, batch.schema_ref())?;
+                self.write_batch(state, &batch)?;
+            }
+            Ok(())
+        })
     }
 
     fn initialize(&self, schema: SchemaRef) -> Result<WriterState> {
@@ -582,9 +639,12 @@ mod tests {
     };
 
     use arrow_array::cast::AsArray;
-    use arrow_array::{Date32Array, Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{
+        Date32Array, Float64Array, Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader,
+        StringArray,
+    };
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{ArrowError, DataType, Field, Schema};
     use geoarrow_array::GeoArrowArray;
     use geoarrow_array::array::WkbArray;
     use geoarrow_array::cast::from_wkb;
@@ -1596,6 +1656,127 @@ mod tests {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         assert_eq!(indexed, [1.0, 3.0, 8.0]);
+        Ok(())
+    }
+
+    fn wkt_reader(
+        batches: Vec<std::result::Result<RecordBatch, ArrowError>>,
+    ) -> impl RecordBatchReader {
+        RecordBatchIterator::new(batches, make_wkt_batch(&[]).schema())
+    }
+
+    /// The ids and `minx` in the spatial index of the layer `points`, after checking the index.
+    fn indexed(gpkg: &Gpkg) -> Result<Vec<(i64, f64)>> {
+        let check: String =
+            gpkg.conn
+                .query_row("SELECT rtreecheck('rtree_points_geom')", [], |r| r.get(0))?;
+        assert_eq!(check, "ok");
+        Ok(gpkg
+            .conn
+            .prepare("SELECT id, minx FROM rtree_points_geom ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn write_all_creates_layer_and_appends() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write_all(wkt_reader(vec![
+            Ok(make_wkt_batch(&["POINT (1 2)", "POINT (3 4)"])),
+            Ok(make_wkt_batch(&["POINT Z (5 6 7)"])),
+        ]))?;
+        assert!(gpkg.conn.is_autocommit());
+        assert_eq!(indexed(&gpkg)?, [(1, 1.0), (2, 3.0), (3, 5.0)]);
+
+        // The index is maintained afterwards, and write_all() can add to the layer.
+        writer.write(&make_wkt_batch(&["POINT (7 8)"]))?;
+        assert_eq!(indexed(&gpkg)?.last(), Some(&(4, 7.0)));
+        writer.write_all(wkt_reader(vec![Ok(make_wkt_batch(&["POINT (-9 0)"]))]))?;
+        assert_eq!(
+            indexed(&gpkg)?,
+            [(1, 1.0), (2, 3.0), (3, 5.0), (4, 7.0), (5, -9.0)]
+        );
+        assert_eq!(
+            gpkg.get_layer("points")?.extent()?,
+            Some([-9.0, 0.0, 7.0, 8.0])
+        );
+        let xy = Dimension::Xy;
+        assert_layer_dimensions(&gpkg, "points", (2, 0), &[xy, xy, Dimension::Xyz, xy, xy])
+    }
+
+    #[test]
+    fn write_all_creates_empty_layer_without_batches() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write_all(wkt_reader(vec![]))?;
+        assert_layer_dimensions(&gpkg, "points", (0, 0), &[])?;
+
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+        assert_eq!(indexed(&gpkg)?, [(1, 1.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn write_all_rolls_back_all_batches_on_error() -> Result<()> {
+        let good = || Ok(make_wkt_batch(&["POINT Z (3 4 5)"]));
+        let read_error = || Err(ArrowError::ParseError("broken".to_string()));
+
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+
+        // The layer is not created.
+        let result = writer.write_all(wkt_reader(vec![good(), read_error()]));
+        assert!(matches!(
+            result,
+            Err(GpkgError::Arrow(ArrowError::ParseError(_)))
+        ));
+        assert!(gpkg.conn.is_autocommit());
+        assert!(gpkg.list_layers()?.is_empty());
+
+        // The writer can be used again, and an existing layer stays as it was.
+        writer.write_all(wkt_reader(vec![Ok(make_wkt_batch(&["POINT (1 2)"]))]))?;
+        let result = writer.write_all(wkt_reader(vec![
+            good(),
+            Ok(make_failing_batch(&["POINT (6 7)"])),
+        ]));
+        assert!(matches!(result, Err(GpkgError::UnsupportedGeometryType(_))));
+        assert!(gpkg.conn.is_autocommit());
+        assert_layer_dimensions(&gpkg, "points", (0, 0), &[Dimension::Xy])?;
+        assert_eq!(indexed(&gpkg)?, [(1, 1.0)]);
+
+        writer.write(&good()?)?;
+        assert_eq!(indexed(&gpkg)?, [(1, 1.0), (2, 3.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn write_all_rejects_different_schema() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+
+        // Even if there are no batches.
+        let schema = make_epsg_batch(3857).schema();
+        let result = writer.write_all(RecordBatchIterator::new(vec![], schema));
+        assert!(matches!(result, Err(GpkgError::ArrowSchemaMismatch { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn write_all_copies_layer_of_the_same_gpkg() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        ArrowGpkgWriter::new(&gpkg, "source")?.write(&make_wkt_batch(&[
+            "POINT (1 2)",
+            "POINT (3 4)",
+            "POINT (5 6)",
+            "POINT (7 8)",
+        ]))?;
+        gpkg.get_layer("source")?.delete(2)?;
+
+        let reader = ArrowGpkgReader::new(&gpkg, "source", 2)?;
+        ArrowGpkgWriter::new(&gpkg, "points")?.write_all(reader)?;
+        assert_eq!(indexed(&gpkg)?, [(1, 1.0), (3, 5.0), (4, 7.0)]);
         Ok(())
     }
 
