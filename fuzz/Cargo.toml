@@ -1,0 +1,32 @@
+[package]
+name = "rusqlite-gpkg-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A package of its own, not a workspace member: it needs a nightly compiler.
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+geo-types = "0.7"
+libfuzzer-sys = "0.4"
+rusqlite = { version = "0.44.0", features = ["bundled", "serialize"] }
+rusqlite-gpkg = { path = ".." }
+
+[[bin]]
+name = "read_gpkg"
+path = "fuzz_targets/read_gpkg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "geometry_blob"
+path = "fuzz_targets/geometry_blob.rs"
+test = false
+doc = false
+bench = false

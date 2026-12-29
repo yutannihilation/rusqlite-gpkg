@@ -10,6 +10,9 @@ use wkb::reader::{Dimension, GeometryType, Wkb};
 #[repr(C)]
 pub enum ColumnType {
     /// Boolean value stored as an integer 0/1.
+    ///
+    /// Files written by other tools can have other integers. As in SQLite, all
+    /// of them but 0 convert to `true`.
     Boolean,
     /// UTF-8 text column.
     Varchar,
@@ -237,9 +240,28 @@ impl TryFrom<DimensionSpec> for Dimension {
 pub enum GeometryTypeSpec {
     /// Geometries of any type (`GEOMETRY`).
     Any,
-    /// Geometries of this type. Note that `GeometryType::GeometryCollection`
-    /// means geometry collections (`GEOMETRYCOLLECTION`), not any type.
+    /// Geometries of exactly this type. Note that `GeometryType::GeometryCollection`
+    /// means geometry collections (`GEOMETRYCOLLECTION`), not any type. It doesn't
+    /// include `MULTIPOINT`, `MULTILINESTRING`, and `MULTIPOLYGON`, either: GeoPackage
+    /// 1.2 allowed these subtypes in such a layer, but Requirement 32 no longer does
+    /// since 1.3. To mix them, use [`Any`](Self::Any).
     Only(GeometryType),
+    /// A type that this crate does not support, such as the curve types of
+    /// GeoPackage (`CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`,
+    /// `MULTICURVE`, `MULTISURFACE`, `CURVE`, and `SURFACE`).
+    ///
+    /// The properties of such a layer can be read as usual. Reading a geometry
+    /// returns [`GpkgError::UnsupportedGeometryType`] if it is actually a
+    /// curve. It does not have to be: a `MULTISURFACE` layer can also contain
+    /// multipolygons, for example.
+    ///
+    /// The bounding box of a curve is known only if it has an envelope in the
+    /// GeoPackage geometry header. A curve without it is left out of the spatial
+    /// index, the extent, and the results of
+    /// [`GpkgLayer::features_in_bbox()`](crate::GpkgLayer::features_in_bbox).
+    ///
+    /// This is only for reading: a layer cannot be created with this type.
+    Other,
 }
 
 impl From<GeometryType> for GeometryTypeSpec {
@@ -695,6 +717,7 @@ fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
 /// - Integers: `i64`, `i32`, `u64`, etc. (`u64` and `usize` convert into `Value` with
 ///   `Value::try_from()`, because they can be above `i64::MAX`, the largest integer in SQLite)
 /// - Floats: `f64`, `f32`
+/// - Booleans: `bool` from an integer, where 0 is `false` and any other integer is `true`
 /// - Text: `String`, `&str`
 /// - Blob: `Vec<u8>`, `&[u8]`
 /// - Geometry: `wkb::reader::Wkb<'_>` from `Value::Geometry` or `Value::Blob`
@@ -1008,8 +1031,7 @@ impl TryFrom<&Value> for bool {
     #[inline]
     fn try_from(value: &Value) -> Result<Self, Self::Error> {
         match value {
-            Value::Integer(0) => Ok(false),
-            Value::Integer(1) => Ok(true),
+            Value::Integer(v) => Ok(*v != 0),
             _ => Err(invalid_type("bool", value)),
         }
     }
@@ -1133,13 +1155,7 @@ impl<'a> TryFrom<&'a Value> for Wkb<'a> {
     fn try_from(value: &'a Value) -> Result<Self, Self::Error> {
         match value {
             Value::Geometry(bytes) => crate::gpkg::gpkg_geometry_to_wkb(bytes.as_slice()),
-            Value::Blob(bytes) => {
-                let bytes = bytes.as_slice();
-                if bytes.len() >= 4 && bytes[0] == 0x47 && bytes[1] == 0x50 {
-                    return crate::gpkg::gpkg_geometry_to_wkb(bytes);
-                }
-                Ok(Wkb::try_new(bytes)?)
-            }
+            Value::Blob(bytes) => crate::gpkg::ValueRef::Blob(bytes).try_into(),
             _ => Err(invalid_type("Wkb", value)),
         }
     }
@@ -1167,7 +1183,7 @@ impl<'a> rusqlite::ToSql for SqlParam<'a> {
 pub(crate) fn params_from_row<'p, P>(
     geom: Option<Value>,
     properties: P,
-    id: Option<i64>,
+    id: Option<Value>,
 ) -> impl rusqlite::Params
 where
     P: IntoIterator<Item = &'p Value>,
@@ -1176,7 +1192,7 @@ where
         .into_iter()
         .map(SqlParam::Owned)
         .chain(properties.into_iter().map(SqlParam::Borrowed))
-        .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
+        .chain(id.into_iter().map(SqlParam::Owned));
     rusqlite::params_from_iter(params)
 }
 
@@ -1197,6 +1213,22 @@ mod tests {
         let value = Value::Integer(7);
         let parsed: Option<i64> = value.try_into()?;
         assert_eq!(parsed, Some(7));
+        Ok(())
+    }
+
+    #[test]
+    fn non_zero_integers_convert_to_true() -> Result<(), GpkgError> {
+        for (value, expected) in [(0, false), (1, true), (2, true), (-1, true)] {
+            assert_eq!(bool::try_from(&Value::Integer(value))?, expected);
+            assert_eq!(bool::try_from(Value::Integer(value))?, expected);
+        }
+        assert!(matches!(
+            bool::try_from(Value::Real(1.0)),
+            Err(GpkgError::ValueTypeMismatch {
+                expected: "bool",
+                actual: "REAL"
+            })
+        ));
         Ok(())
     }
 

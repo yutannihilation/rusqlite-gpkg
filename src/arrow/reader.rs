@@ -14,6 +14,10 @@ use crate::Gpkg;
 /// The columns of the record batches are the primary key (usually `fid`), the property columns, and
 /// the geometry column, in this order. The primary key is an `Int64`, unless the layer has one of
 /// another type, such as text.
+///
+/// Curves are not supported. Depending on the type, a curve is either an error or returned as
+/// the WKB that is stored. Note that the `wkb` crate, and `geoarrow-array`, which uses it, can
+/// misread such WKB as another type without an error (e.g. a CurvePolygon as a LineString).
 pub struct ArrowGpkgReader<'a> {
     inner: BatchReader<'a>,
 }

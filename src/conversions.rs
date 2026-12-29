@@ -1,13 +1,18 @@
-use crate::error::GpkgError;
 use crate::types::{ColumnType, GeometryTypeSpec};
 use geo_traits::GeometryTrait;
 
+/// The geometry type name for a new layer. `None` for `GeometryTypeSpec::Other`,
+/// which does not tell the name.
 #[inline]
-pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> &'static str {
-    let geometry_type = match geometry_type {
-        GeometryTypeSpec::Any => return "GEOMETRY",
-        GeometryTypeSpec::Only(geometry_type) => geometry_type,
-    };
+pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> Option<&'static str> {
+    match geometry_type {
+        GeometryTypeSpec::Any => Some("GEOMETRY"),
+        GeometryTypeSpec::Only(geometry_type) => Some(geometry_type_name(geometry_type)),
+        GeometryTypeSpec::Other => None,
+    }
+}
+
+pub(crate) fn geometry_type_name(geometry_type: wkb::reader::GeometryType) -> &'static str {
     match geometry_type {
         wkb::reader::GeometryType::GeometryCollection => "GEOMETRYCOLLECTION",
         wkb::reader::GeometryType::Point => "POINT",
@@ -41,13 +46,13 @@ where
     }
 }
 
+/// Map a geometry type name to a geometry type. An unknown one is not an error,
+/// because the properties of the layer can be read regardless.
 #[inline]
-pub(crate) fn geometry_type_from_str(
-    geometry_type_str: &str,
-) -> Result<GeometryTypeSpec, GpkgError> {
+pub(crate) fn geometry_type_from_str(geometry_type_str: &str) -> GeometryTypeSpec {
     let s = geometry_type_str;
     let geometry_type = if s.eq_ignore_ascii_case("GEOMETRY") {
-        return Ok(GeometryTypeSpec::Any);
+        return GeometryTypeSpec::Any;
     } else if s.eq_ignore_ascii_case("GEOMETRYCOLLECTION") {
         wkb::reader::GeometryType::GeometryCollection
     } else if s.eq_ignore_ascii_case("POINT") {
@@ -63,11 +68,9 @@ pub(crate) fn geometry_type_from_str(
     } else if s.eq_ignore_ascii_case("MULTIPOLYGON") {
         wkb::reader::GeometryType::MultiPolygon
     } else {
-        return Err(GpkgError::UnsupportedGeometryType(
-            geometry_type_str.to_string(),
-        ));
+        return GeometryTypeSpec::Other;
     };
-    Ok(GeometryTypeSpec::Only(geometry_type))
+    GeometryTypeSpec::Only(geometry_type)
 }
 
 /// The declared type for a new column. `None` for `ColumnType::Other`, which has
