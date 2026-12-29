@@ -1183,7 +1183,7 @@ impl<'a> rusqlite::ToSql for SqlParam<'a> {
 pub(crate) fn params_from_row<'p, P>(
     geom: Option<Value>,
     properties: P,
-    id: Option<i64>,
+    id: Option<Value>,
 ) -> impl rusqlite::Params
 where
     P: IntoIterator<Item = &'p Value>,
@@ -1192,7 +1192,7 @@ where
         .into_iter()
         .map(SqlParam::Owned)
         .chain(properties.into_iter().map(SqlParam::Borrowed))
-        .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
+        .chain(id.into_iter().map(SqlParam::Owned));
     rusqlite::params_from_iter(params)
 }
 
