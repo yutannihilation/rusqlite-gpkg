@@ -3,10 +3,8 @@ use crate::conversions::{
 };
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    EXTENSION_ZOOM_OTHER, SQL_DELETE_GPKG_CONTENTS, SQL_DELETE_GPKG_DATA_COLUMNS,
-    SQL_DELETE_GPKG_EXTENSIONS, SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS,
-    SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES, SQL_DELETE_GPKG_GEOMETRY_COLUMNS,
-    SQL_DELETE_GPKG_METADATA, SQL_DELETE_GPKG_METADATA_REFERENCE, SQL_DELETE_GPKG_OGR_CONTENTS,
+    EXTENSION_ZOOM_OTHER, SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS,
+    SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES, SQL_DELETE_GPKG_METADATA,
     SQL_DELETE_GPKGEXT_RELATIONS, SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
     SQL_INSERT_GPKG_CONTENTS_TILES, SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_INSERT_GPKG_TILE_MATRIX,
     SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
@@ -16,7 +14,7 @@ use crate::ogc_sql::{
     SQL_TABLE_COLUMNS, ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql,
     initialize_gpkg, initialize_gpkg_if_empty, is_view, register_extension, rtree_name,
     sql_create_table, sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers,
-    sql_drop_table, sql_drop_tile_pyramid_table, table_exists,
+    sql_delete_rows_of_table, sql_drop_table, table_exists,
 };
 #[cfg(feature = "arrow")]
 use crate::ogc_sql::{SQL_INSERT_EPSG_SRS_WITH_WKT2, ensure_crs_wkt_extension};
@@ -544,9 +542,7 @@ impl Gpkg {
             tx.execute_batch(&gpkg_rtree_drop_sql(layer_name, &geometry_column))?;
         }
 
-        tx.execute(SQL_DELETE_GPKG_GEOMETRY_COLUMNS, [layer_name])?;
-        delete_metadata_of_table(&tx, layer_name)?;
-        tx.execute_batch(&sql_drop_table(layer_name))?;
+        drop_table_and_metadata(&tx, layer_name)?;
 
         tx.commit()?;
         Ok(())
@@ -817,11 +813,8 @@ impl Gpkg {
 
     /// Delete an attribute table.
     ///
-    /// This removes the table and every row that refers to it in
-    /// `gpkg_contents` and `gpkg_extensions`. If the GeoPackage has them, the
-    /// table's rows in `gpkg_ogr_contents`, `gpkg_data_columns`,
-    /// `gpkg_metadata_reference` (and the `gpkg_metadata` records that nothing
-    /// else uses), and `gpkgext_relations` are removed as well.
+    /// This removes the table and everything that refers to it in the metadata
+    /// tables, as [`Gpkg::delete_layer()`] does.
     ///
     /// The deletion runs in a single transaction; if it fails, the GeoPackage
     /// is left unchanged.
@@ -856,16 +849,10 @@ impl Gpkg {
         // leaves the GeoPackage unchanged.
         let tx = Transaction::begin(&self.conn)?;
 
-        delete_metadata_of_table(&tx, table_name)?;
-        tx.execute_batch(&sql_drop_table(table_name))?;
+        drop_table_and_metadata(&tx, table_name)?;
 
         tx.commit()?;
         Ok(())
-    }
-
-    /// Check whether a table (or view) exists in the database.
-    fn has_table(&self, table_name: &str) -> Result<bool> {
-        Ok(table_exists(&self.conn, table_name)?)
     }
 
     /// List the names of the tile pyramids (tables with `data_type = 'tiles'`).
@@ -1066,11 +1053,8 @@ impl Gpkg {
 
     /// Delete a tile pyramid.
     ///
-    /// This removes the table, its tile matrix set, and every row that refers
-    /// to it in `gpkg_contents` and `gpkg_extensions`. If the GeoPackage has
-    /// them, the table's rows in `gpkg_ogr_contents`, `gpkg_data_columns`,
-    /// `gpkg_metadata_reference` (and the `gpkg_metadata` records that nothing
-    /// else uses), and `gpkgext_relations` are removed as well.
+    /// This removes the table, its tile matrix set, and everything that refers
+    /// to it in the metadata tables, as [`Gpkg::delete_layer()`] does.
     ///
     /// The deletion runs in a single transaction; if it fails, the GeoPackage
     /// is left unchanged.
@@ -1100,14 +1084,7 @@ impl Gpkg {
 
         let tx = Transaction::begin(&self.conn)?;
 
-        tx.execute_batch(&sql_drop_tile_pyramid_table(table_name))?;
-        for metadata_table in ["gpkg_tile_matrix", "gpkg_tile_matrix_set"] {
-            tx.execute(
-                &format!("DELETE FROM {metadata_table} WHERE table_name = ?1 COLLATE NOCASE"),
-                [table_name],
-            )?;
-        }
-        delete_metadata_of_table(&tx, table_name)?;
+        drop_table_and_metadata(&tx, table_name)?;
 
         tx.commit()?;
         Ok(())
@@ -1289,7 +1266,9 @@ impl Gpkg {
             .optional()?;
         let Some((geometry_column, geometry_type_str, z, m, srs_id)) = geometry_column_meta else {
             // A layer can be read without gpkg_contents, so the table may not exist.
-            if self.has_table("gpkg_contents")? && self.table_exists_in_contents(layer_name)? {
+            if table_exists(&self.conn, "gpkg_contents")?
+                && self.table_exists_in_contents(layer_name)?
+            {
                 return Err(GpkgError::MissingGeometryColumn {
                     layer_name: layer_name.to_string(),
                 });
@@ -1306,53 +1285,53 @@ impl Gpkg {
     }
 }
 
-/// Delete the row of a table in `gpkg_contents`, and the rows that refer to the
-/// table in the metadata tables that any kind of table can be in.
-///
-/// Foreign keys are enforced, so the rows of the tables specific to a kind
-/// (e.g. `gpkg_geometry_columns`) must be deleted before calling this.
-fn delete_metadata_of_table(tx: &Transaction, table_name: &str) -> Result<()> {
-    // All the tables but gpkg_contents are optional in a GeoPackage. The rows
-    // referring to gpkg_contents and gpkg_metadata must be deleted before the
-    // rows they refer to.
-    for (metadata_table, delete_sql) in [
-        ("gpkg_data_columns", SQL_DELETE_GPKG_DATA_COLUMNS),
-        ("gpkg_ogr_contents", SQL_DELETE_GPKG_OGR_CONTENTS),
-    ] {
-        if table_exists(tx, metadata_table)? {
-            tx.execute(delete_sql, [table_name])?;
-        }
-    }
-
+/// Drop a feature, attribute, or tile table, and delete everything that refers
+/// to it in the metadata tables. The R-tree of a layer is not included.
+fn drop_table_and_metadata(tx: &Transaction, table_name: &str) -> Result<()> {
     if table_exists(tx, "gpkg_metadata_reference")? {
-        let metadata_ids = if table_exists(tx, "gpkg_metadata")? {
-            tx.prepare(SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE)?
-                .query_map([table_name], |row| row.get::<_, i64>(0))?
-                .collect::<std::result::Result<Vec<i64>, _>>()?
-        } else {
-            Vec::new()
-        };
-        tx.execute(SQL_DELETE_GPKG_METADATA_REFERENCE, [table_name])?;
-        for metadata_id in metadata_ids {
-            tx.execute(SQL_DELETE_GPKG_METADATA, [metadata_id])?;
+        let metadata_ids = tx
+            .prepare(SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE)?
+            .query_map([table_name], |row| row.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        // The references must go before the records, because of the foreign key.
+        tx.execute(
+            &sql_delete_rows_of_table("gpkg_metadata_reference"),
+            [table_name],
+        )?;
+        if table_exists(tx, "gpkg_metadata")? {
+            let mut delete_metadata = tx.prepare(SQL_DELETE_GPKG_METADATA)?;
+            for metadata_id in metadata_ids {
+                delete_metadata.execute([metadata_id])?;
+            }
         }
     }
 
-    let has_extensions = table_exists(tx, "gpkg_extensions")?;
     if table_exists(tx, "gpkgext_relations")? {
-        if has_extensions {
+        // This looks up the mapping tables in gpkgext_relations.
+        if table_exists(tx, "gpkg_extensions")? {
             tx.execute(SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS, [table_name])?;
-        }
-        tx.execute(SQL_DELETE_GPKGEXT_RELATIONS, [table_name])?;
-        if has_extensions {
             tx.execute(SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES, [])?;
         }
-    }
-    if has_extensions {
-        tx.execute(SQL_DELETE_GPKG_EXTENSIONS, [table_name])?;
+        tx.execute(SQL_DELETE_GPKGEXT_RELATIONS, [table_name])?;
     }
 
-    tx.execute(SQL_DELETE_GPKG_CONTENTS, [table_name])?;
+    // Which of these exist depends on the GeoPackage. gpkg_contents comes last,
+    // because the others have foreign keys to it.
+    for metadata_table in [
+        "gpkg_data_columns",
+        "gpkg_ogr_contents",
+        "gpkg_extensions",
+        "gpkg_geometry_columns",
+        "gpkg_tile_matrix",
+        "gpkg_tile_matrix_set",
+        "gpkg_contents",
+    ] {
+        if table_exists(tx, metadata_table)? {
+            tx.execute(&sql_delete_rows_of_table(metadata_table), [table_name])?;
+        }
+    }
+
+    tx.execute_batch(&sql_drop_table(table_name))?;
     Ok(())
 }
 
@@ -1391,7 +1370,7 @@ mod tests {
     use crate::error::GpkgError;
     use crate::gpkg::layer::tests::create_points;
     use crate::gpkg::transaction::tests::TempFile;
-    use crate::ogc_sql::initialize_gpkg;
+    use crate::ogc_sql::{initialize_gpkg, table_exists};
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec, TileMatrixSet};
     use geo_types::Point;
@@ -1597,11 +1576,15 @@ mod tests {
 
     /// The names of everything in the schema, to check that nothing is left.
     fn schema_names(conn: &rusqlite::Connection) -> Result<Vec<String>, GpkgError> {
-        let names = conn
-            .prepare("SELECT name FROM sqlite_master ORDER BY name")?
+        select_strings(conn, "SELECT name FROM sqlite_master ORDER BY name")
+    }
+
+    fn select_strings(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<String>, GpkgError> {
+        let values = conn
+            .prepare(sql)?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok(names)
+        Ok(values)
     }
 
     #[test]
@@ -2021,7 +2004,7 @@ mod tests {
                 "{method}: {err:?}"
             );
         }
-        assert!(gpkg.has_table("unknown")?);
+        assert!(table_exists(&gpkg.conn, "unknown")?);
         Ok(())
     }
 
@@ -2255,19 +2238,12 @@ mod tests {
         Ok(total)
     }
 
+    type DeleteFn = fn(&Gpkg) -> Result<(), GpkgError>;
+
     /// Create "target" of each kind, along with the function that deletes it.
-    #[allow(clippy::type_complexity)]
-    fn gpkgs_with_target()
-    -> Result<Vec<(&'static str, Gpkg, fn(&Gpkg) -> crate::Result<()>)>, GpkgError> {
+    fn gpkgs_with_target() -> Result<Vec<(&'static str, Gpkg, DeleteFn)>, GpkgError> {
         let layer = Gpkg::open_in_memory()?;
-        layer.create_layer(
-            "target",
-            "geom",
-            GeometryType::Point,
-            DimensionSpec::xy(),
-            4326,
-            &[],
-        )?;
+        create_points(&layer, "target")?;
         let attribute_table = Gpkg::open_in_memory()?;
         attribute_table.create_attribute_table("target", &[])?;
         let tile_pyramid = Gpkg::open_in_memory()?;
@@ -2284,15 +2260,6 @@ mod tests {
                 gpkg.delete_tile_pyramid("TARGET")
             }),
         ])
-    }
-
-    fn select_strings(gpkg: &Gpkg, sql: &str) -> Result<Vec<String>, GpkgError> {
-        let values = gpkg
-            .conn
-            .prepare(sql)?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok(values)
     }
 
     #[test]
@@ -2376,7 +2343,7 @@ mod tests {
                     vec![],
                 ),
             ] {
-                assert_eq!(select_strings(&gpkg, sql)?, expected, "{kind}: {sql}");
+                assert_eq!(select_strings(&gpkg.conn, sql)?, expected, "{kind}: {sql}");
             }
         }
         Ok(())
@@ -2399,7 +2366,10 @@ mod tests {
 
             for table_name in ["gpkg_contents", "gpkg_metadata_reference"] {
                 let sql = format!("SELECT table_name FROM {table_name}");
-                assert!(select_strings(&gpkg, &sql)?.is_empty(), "{kind}: {sql}");
+                assert!(
+                    select_strings(&gpkg.conn, &sql)?.is_empty(),
+                    "{kind}: {sql}"
+                );
             }
         }
         Ok(())
