@@ -122,6 +122,13 @@ SELECT EXISTS(
 )
 ";
 
+const SQL_IS_VIEW: &str = "
+SELECT EXISTS(
+  SELECT 1 FROM sqlite_master
+  WHERE type = 'view' AND name = ?1 COLLATE NOCASE
+)
+";
+
 // Whether table ?1 has a trigger of the R-tree named ?2, i.e. whether the
 // R-tree is the table's own. The name alone can't tell: layer `a` with
 // geometry column `b_c` and layer `a_b` with `c` both map to `rtree_a_b_c`.
@@ -1034,11 +1041,8 @@ pub(crate) fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite
 // GeoPackage allows a layer, an attribute table, and a tile pyramid to be an SQL view (Requirements
 // 150, 151, and 153).
 pub(crate) fn is_view(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?1 COLLATE NOCASE)",
-        [name],
-        |row| row.get(0),
-    )
+    conn.prepare_cached(SQL_IS_VIEW)?
+        .query_row([name], |row| row.get(0))
 }
 
 // A GeoPackage needs the tile metadata tables only when it holds a tile

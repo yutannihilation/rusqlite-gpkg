@@ -1080,11 +1080,7 @@ impl Gpkg {
         }
 
         self.ensure_tile_pyramid(table_name)?;
-        if is_view(&self.conn, table_name)? {
-            return Err(GpkgError::NotATable {
-                table_name: table_name.to_string(),
-            });
-        }
+        self.ensure_not_view(table_name)?;
 
         let tx = Transaction::begin(&self.conn)?;
 
@@ -1108,6 +1104,16 @@ impl Gpkg {
                 data_type,
             }),
         }
+    }
+
+    /// Check that a table is not an SQL view.
+    fn ensure_not_view(&self, table_name: &str) -> Result<()> {
+        if is_view(&self.conn, table_name)? {
+            return Err(GpkgError::NotATable {
+                table_name: table_name.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Check whether a table name already exists in `gpkg_contents` (any data_type).
@@ -1146,11 +1152,7 @@ impl Gpkg {
     fn get_column_specs(&self, table_name: &str) -> Result<(ColumnSpec, Vec<ColumnSpec>)> {
         // SQLite reports no primary key for a view, so without this check, a valid view would look
         // like a table that lacks one.
-        if is_view(&self.conn, table_name)? {
-            return Err(GpkgError::NotATable {
-                table_name: table_name.to_string(),
-            });
-        }
+        self.ensure_not_view(table_name)?;
 
         let columns = self
             .conn
