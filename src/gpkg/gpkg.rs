@@ -153,8 +153,13 @@ impl Gpkg {
     /// A full copy of the database is also kept in memory, because SQLite reads it back and
     /// the writer cannot be read. So, the memory use grows with the size of the database, even
     /// if the writer stores it in a file (e.g. on OPFS). When there is no memory left for the
-    /// copy, writes return [`GpkgError::Sql`] with the SQLite error code `SQLITE_NOMEM`. The
-    /// copy is kept after the `Gpkg` is dropped, until the next call of this method.
+    /// copy, writes return [`GpkgError::Sql`] with the SQLite error code `SQLITE_NOMEM`.
+    ///
+    /// The writer is flushed and dropped, and the copy is freed, when the database is closed,
+    /// i.e. when the `Gpkg` and its layers and tables are all dropped. So, a writer can release
+    /// its resource (e.g. close an OPFS sync access handle) in its `Drop`. The writer is also
+    /// dropped if this method fails. An error of this last flush cannot be reported, but SQLite
+    /// also flushes the writer on every commit, and reports the errors of that.
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
     pub fn open_with_writer<P: AsRef<Path>, W: SetLen + 'static>(

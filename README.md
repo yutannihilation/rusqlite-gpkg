@@ -64,6 +64,9 @@ Note that this also keeps a full copy of the database in memory, because SQLite
 reads it back and the writer cannot be read. So, the memory use grows with the
 size of the database, even if the writer stores it in a file.
 
+The writer is dropped, and the memory is freed, when the `Gpkg` and its layers
+and tables are all dropped. So, the writer can close the file in its `Drop`.
+
 If you prefer a storage-agnostic flow, serialize a GeoPackage to bytes with
 `to_bytes()` and load it back with `from_bytes()`:
 
