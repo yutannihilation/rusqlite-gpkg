@@ -1,7 +1,7 @@
 # Changelog
 
 <!-- next-header -->
-## [Unreleased] (ReleaseDate)
+## [v0.1.0] (2026-12-29)
 
 This release has many breaking changes. "Breaking changes" below tells how to update your code for each of them.
 
@@ -273,7 +273,8 @@ This release has many breaking changes. "Breaking changes" below tells how to up
 - Define finer-grained `GpkgError` enum variants so callers can handle failure modes more precisely.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/yutannihilation/rusqlite-gpkg/compare/v0.0.8...HEAD
+[Unreleased]: https://github.com/yutannihilation/rusqlite-gpkg/compare/v0.1.0...HEAD
+[v0.1.0]: https://github.com/yutannihilation/rusqlite-gpkg/compare/v0.1.0...v0.0.8
 [v0.0.8]: https://github.com/yutannihilation/rusqlite-gpkg/compare/v0.0.7...v0.0.8
 [v0.0.7]: https://github.com/yutannihilation/rusqlite-gpkg/compare/v0.0.6...v0.0.7
 [v0.0.6]: https://github.com/yutannihilation/rusqlite-gpkg/compare/v0.0.5...v0.0.6

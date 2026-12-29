@@ -1,7 +1,7 @@
 [package]
 name = "rusqlite-gpkg"
 description = "GeoPackage reader/writer built on top of rusqlite"
-version = "0.0.8"
+version = "0.1.0"
 edition = "2024"
 # The minimum of rusqlite. The arrow feature needs Rust 1.95, the minimum of geoarrow-array.
 rust-version = "1.89"
