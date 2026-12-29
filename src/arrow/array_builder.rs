@@ -1,10 +1,11 @@
 use std::fmt::Write;
 
-use arrow_array::ArrayRef;
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Date32Builder, Float64Builder, Int64Builder, StringBuilder,
     TimestampMicrosecondBuilder,
 };
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, Field};
 use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
 use geoarrow_schema::WkbType;
@@ -34,13 +35,21 @@ impl ArrayBuilder {
     ///
     /// `wkb_type` is the type to build a geometry column as. If it is `None`, a geometry becomes a
     /// plain BLOB.
+    ///
+    /// `capacity` is the number of values to reserve memory for, and `value_bytes` is their total
+    /// size if they are texts, BLOBs, or geometries. If it is `None`, they are assumed to be short.
     pub(super) fn new(
         column_type: ColumnType,
         wkb_type: Option<&WkbType>,
         capacity: usize,
+        value_bytes: Option<usize>,
     ) -> Self {
-        let string_builder = || StringBuilder::with_capacity(capacity, 8 * capacity);
-        let blob_builder = || BinaryBuilder::with_capacity(capacity, 8 * capacity);
+        /// The size of a point in WKB.
+        const POINT_SIZE: usize = 21;
+
+        let n_bytes = value_bytes.unwrap_or(8 * capacity);
+        let string_builder = || StringBuilder::with_capacity(capacity, n_bytes);
+        let blob_builder = || BinaryBuilder::with_capacity(capacity, n_bytes);
         match column_type {
             ColumnType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
             ColumnType::Varchar => Self::Varchar(string_builder()),
@@ -54,7 +63,10 @@ impl ArrayBuilder {
             ColumnType::Integer => Self::Integer(Int64Builder::with_capacity(capacity)),
             ColumnType::Blob => Self::Blob(blob_builder()),
             ColumnType::Geometry => match wkb_type {
-                Some(wkb_type) => Self::Geometry(super::wkb_builder(wkb_type, capacity)),
+                Some(wkb_type) => {
+                    let n_bytes = value_bytes.unwrap_or(POINT_SIZE * capacity);
+                    Self::Geometry(super::wkb_builder(wkb_type, capacity, n_bytes))
+                }
                 None => Self::Blob(blob_builder()),
             },
         }
@@ -146,6 +158,16 @@ impl ArrayBuilder {
     }
 }
 
+/// The total size of the values of an array that [`ArrayBuilder`] built. `None` if they have a fixed
+/// size.
+pub(super) fn value_bytes(array: &dyn Array) -> Option<usize> {
+    match array.data_type() {
+        DataType::Utf8 => Some(array.as_string::<i32>().value_data().len()),
+        DataType::Binary => Some(array.as_binary::<i32>().value_data().len()),
+        _ => None,
+    }
+}
+
 /// The Arrow field of a column. The type must match the array that [`ArrayBuilder::new`] builds.
 pub(super) fn column_spec_to_field(spec: &ColumnSpec, wkb_type: Option<&WkbType>) -> Field {
     let data_type = match spec.column_type {
@@ -210,7 +232,7 @@ mod tests {
     use std::sync::Arc;
 
     fn build(column_type: ColumnType, values: &[ValueRef<'_>]) -> Result<ArrayRef> {
-        let mut builder = ArrayBuilder::new(column_type, None, values.len());
+        let mut builder = ArrayBuilder::new(column_type, None, values.len(), None);
         for value in values {
             builder.push("col", *value)?;
         }

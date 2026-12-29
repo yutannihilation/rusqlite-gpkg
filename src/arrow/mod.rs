@@ -163,10 +163,11 @@ pub(crate) fn wkb_field(field_name: &str, wkb_type: &WkbType) -> arrow_schema::F
     geoarrow_schema::GeoArrowType::Wkb(wkb_type.clone()).to_field(field_name, true)
 }
 
-pub(crate) fn wkb_builder(wkb_type: &WkbType, batch_size: usize) -> WkbBuilder<i32> {
+/// `n_bytes` is the total size of the WKB to reserve memory for.
+pub(crate) fn wkb_builder(wkb_type: &WkbType, n_rows: usize, n_bytes: usize) -> WkbBuilder<i32> {
     WkbBuilder::with_capacity(
         wkb_type.clone(),
-        geoarrow_array::capacity::WkbCapacity::new(21 * batch_size, batch_size),
+        geoarrow_array::capacity::WkbCapacity::new(n_bytes, n_rows),
     )
 }
 
@@ -449,7 +450,7 @@ pub(crate) fn wkb_geometry_field(field_name: &str, epsg_code: u32) -> arrow_sche
 /// Test helper to build a geometry array without a GeoPackage.
 #[cfg(test)]
 pub(crate) fn wkb_geometry_builder(epsg_code: u32, capacity: usize) -> WkbBuilder<i32> {
-    wkb_builder(&epsg_wkb_type(epsg_code), capacity)
+    wkb_builder(&epsg_wkb_type(epsg_code), capacity, 21 * capacity)
 }
 
 #[cfg(test)]
