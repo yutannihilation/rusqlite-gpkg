@@ -58,6 +58,10 @@ let gpkg = Gpkg::open_with_writer("demo.gpkg", opfs_writer)?;
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+Note that this also keeps a full copy of the database in memory, because SQLite
+reads it back and the writer cannot be read. So, the memory use grows with the
+size of the database, even if the writer stores it in a file.
+
 If you prefer a storage-agnostic flow, serialize a GeoPackage to bytes with
 `to_bytes()` and load it back with `from_bytes()`:
 

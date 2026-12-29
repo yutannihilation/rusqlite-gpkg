@@ -57,6 +57,9 @@
 //! # }
 //! ```
 //!
+//! Note that this also keeps a full copy of the database in memory, so the memory use grows
+//! with the size of the database.
+//!
 //! If you prefer a storage-agnostic flow, use `to_bytes()` / `from_bytes()`:
 //!
 //! ```no_run
