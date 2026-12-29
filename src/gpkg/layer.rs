@@ -535,10 +535,6 @@ impl GpkgLayer {
     /// Update the feature with the given ID with geometry and ordered property
     /// values. Returns whether the feature existed.
     ///
-    /// The ID is a value of the primary key, usually an integer. For a layer
-    /// whose primary key is of another type (e.g. text), pass a value of that
-    /// type.
-    ///
     /// The geometry can be an `Option`, as in [`insert()`][Self::insert]. `None`
     /// sets the geometry to NULL; it does not keep the current one. As in `insert()`,
     /// the type and the dimension of the geometry must be the ones of the layer.
@@ -560,12 +556,7 @@ impl GpkgLayer {
     /// }
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
-    pub fn update<'p, G, P, Kind>(
-        &self,
-        geometry: G,
-        properties: P,
-        id: impl Into<Value>,
-    ) -> Result<bool>
+    pub fn update<'p, G, P, Kind>(&self, geometry: G, properties: P, id: i64) -> Result<bool>
     where
         G: MaybeGeometry<Kind>,
         P: IntoIterator<Item = &'p Value>,
@@ -578,15 +569,12 @@ impl GpkgLayer {
         }
 
         let geom = self.geom_from_geometry(geometry.into_option())?;
-        let (params, bounds) = feature_params(geom, properties, Some(id.into()))?;
+        let (params, bounds) = feature_params(geom, properties, Some(id))?;
         Ok(self.execute_and_record(&self.update_sql, params, bounds)? > 0)
     }
 
     /// Delete the feature with the given ID. Returns whether the feature
     /// existed.
-    ///
-    /// As in [`update()`](Self::update), the ID is a value of the primary key,
-    /// which can be of any type.
     ///
     /// This also updates `last_change` of the layer in `gpkg_contents`, but
     /// doesn't shrink the extent there (see [`extent()`](Self::extent)). To
@@ -603,10 +591,10 @@ impl GpkgLayer {
     /// }
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
-    pub fn delete(&self, id: impl Into<Value>) -> Result<bool> {
+    pub fn delete(&self, id: i64) -> Result<bool> {
         self.ensure_writable()?;
         let sql = sql_delete_row(&self.layer_name, &self.primary_key.name);
-        Ok(self.execute_and_record(&sql, [id.into()], None)? > 0)
+        Ok(self.execute_and_record(&sql, [id], None)? > 0)
     }
 
     /// Run `f` with the maintenance of the spatial index put off until `f`
@@ -846,7 +834,7 @@ impl GpkgLayer {
 fn feature_params(
     geom: Option<Vec<u8>>,
     properties: Vec<&Value>,
-    id: Option<Value>,
+    id: Option<i64>,
 ) -> Result<(impl rusqlite::Params, Option<Bounds>)> {
     let bounds = match &geom {
         Some(geom) => gpkg_geometry_bounds(geom)?,
@@ -2818,34 +2806,6 @@ pub(super) mod tests {
         assert!(layer.delete(3)?);
         assert_eq!(feature_ids(&layer)?, [1]);
         assert!(gpkg.conn.is_autocommit());
-        Ok(())
-    }
-
-    #[test]
-    fn updates_and_deletes_by_text_primary_key() -> Result<()> {
-        let gpkg = Gpkg::open_in_memory()?;
-        gpkg.conn.execute_batch(
-            "CREATE TABLE pts (code TEXT PRIMARY KEY, geom POINT, value INTEGER);
-             INSERT INTO pts VALUES ('a', NULL, 1), ('b', NULL, 2), ('c', NULL, 3);
-             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
-             VALUES ('pts', 'features', 'pts', 4326);
-             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);",
-        )?;
-        let layer = gpkg.get_layer("pts")?;
-
-        assert!(layer.update(Point::new(1.0, 2.0), params![10], "a")?);
-        assert!(!layer.update(Point::new(9.0, 9.0), params![90], "x")?);
-        assert!(layer.delete("b".to_string())?);
-        assert!(!layer.delete("b")?);
-        // NULL is not equal to anything.
-        assert!(!layer.delete(Value::Null)?);
-
-        let rows: Vec<(String, bool, i64)> = gpkg
-            .conn
-            .prepare("SELECT code, geom IS NOT NULL, value FROM pts ORDER BY code")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        assert_eq!(rows, [("a".into(), true, 10), ("c".into(), false, 3)]);
         Ok(())
     }
 
