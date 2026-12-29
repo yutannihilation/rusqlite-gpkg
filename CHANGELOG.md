@@ -86,6 +86,7 @@
 - Reading from a GeoPackage opened with `Gpkg::open_read_only()` is faster. The connection is now opened with `SQLITE_OPEN_NO_MUTEX`, as `Gpkg::open()` already did, so SQLite no longer takes a mutex on every access to a row or a column (#137).
 - `ArrowGpkgReader` and `ArrowGpkgAttributeReader` are faster, because they no longer make a copy of each value before adding it to the record batch (#102).
 - `ArrowGpkgWriter` and `ArrowGpkgAttributeWriter` are faster, because they no longer copy each text and blob value before passing it to SQLite, and determine the type of an Arrow column once per batch instead of for every value (#102).
+- `GpkgFeatureRef::to_owned()` is faster for layers with many columns, because it reserves memory for all the properties at once.
 
 ### Fixed
 

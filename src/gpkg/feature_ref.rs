@@ -178,10 +178,11 @@ impl<'a> GpkgFeatureRef<'a> {
     /// Copy the feature into a [`GpkgFeature`], which owns its data and can be
     /// kept after the row is gone.
     pub fn to_owned(&self) -> Result<GpkgFeature> {
-        let properties = self
-            .properties()
-            .map(|value| value.map(Value::from))
-            .collect::<Result<Vec<Value>>>()?;
+        // Collecting into a `Result` would not reserve memory for all of them.
+        let mut properties = Vec::with_capacity(self.property_count());
+        for value in self.properties() {
+            properties.push(value?.into());
+        }
 
         Ok(GpkgFeature {
             id: self.id,
