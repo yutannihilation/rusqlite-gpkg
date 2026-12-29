@@ -44,7 +44,8 @@ async function generateInOpfs(filename, generate) {
     count = generate(accessHandle);
   } finally {
     try {
-      // The Rust side may have already closed the handle on drop.
+      // The Rust side closes the handle when it drops the GeoPackage. This is for
+      // an error before the GeoPackage takes the handle.
       accessHandle.close();
     } catch (_) {
       // The handle may already be closed by Rust code.

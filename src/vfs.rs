@@ -8,7 +8,10 @@
 //!   it back and the writer cannot be read. So, the memory use grows with the size
 //!   of the database, even if the writer stores it in a file (e.g. on OPFS). If the
 //!   memory runs out, the write fails with `SQLITE_NOMEM`.
-//! - The copy is kept after the `Gpkg` is dropped, until the writer is replaced.
+//! - `Gpkg::open_with_writer()` and `HybridVfsBuilder::open_gpkg()` drop the writer
+//!   and the copy when the database is closed. A VFS that you register yourself
+//!   keeps both, so that the same filename can be opened again, until
+//!   `HybridVfsHandle::replace_writer()` replaces them.
 
 use crate::{Gpkg, GpkgError, Result as CrateResult};
 use sqlite_wasm_rs::WasmOsCallback;
@@ -59,12 +62,13 @@ impl SetLen for Cursor<Vec<u8>> {
 
 type SharedWriter = Rc<RefCell<WriterState>>;
 /// File data shared by every open handle of the same name. It becomes `None`
-/// when `HybridVfsHandle::clear_files()` drops the file.
+/// when `HybridState::clear_files()` drops the file.
 type SharedFile = Rc<RefCell<Option<Box<dyn FileData>>>>;
 type SharedFiles = Rc<RefCell<HashMap<String, SharedFile>>>;
 
 struct WriterState {
-    writer: Box<dyn SetLen>,
+    /// `None` after the writer was released (see `HybridState::take_writer()`).
+    writer: Option<Box<dyn SetLen>>,
     /// Last known cursor position. `None` means unknown — initial state,
     /// after a writer replacement or a truncation, or after a failed seek/write
     /// that may have left the cursor at an indeterminate offset.
@@ -73,7 +77,17 @@ struct WriterState {
 
 impl WriterState {
     fn new(writer: Box<dyn SetLen>) -> Self {
-        Self { writer, pos: None }
+        Self {
+            writer: Some(writer),
+            pos: None,
+        }
+    }
+
+    fn writer(&mut self) -> std::io::Result<&mut dyn SetLen> {
+        match self.writer.as_deref_mut() {
+            Some(writer) => Ok(writer),
+            None => Err(std::io::Error::other("the writer was already released")),
+        }
     }
 
     /// Write `buf` at `offset`, skipping the seek when the cursor is already
@@ -82,10 +96,10 @@ impl WriterState {
     fn write_at(&mut self, buf: &[u8], offset: u64) -> std::io::Result<()> {
         if self.pos != Some(offset) {
             self.pos = None;
-            self.writer.seek(SeekFrom::Start(offset))?;
+            self.writer()?.seek(SeekFrom::Start(offset))?;
             self.pos = Some(offset);
         }
-        match self.writer.write_all(buf) {
+        match self.writer()?.write_all(buf) {
             Ok(()) => {
                 self.pos = Some(offset + buf.len() as u64);
                 Ok(())
@@ -99,16 +113,11 @@ impl WriterState {
 
     fn truncate(&mut self, len: u64) -> std::io::Result<()> {
         self.pos = None;
-        self.writer.set_len(len)
+        self.writer()?.set_len(len)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
-    }
-
-    fn replace(&mut self, writer: Box<dyn SetLen>) {
-        self.writer = writer;
-        self.pos = None;
+        self.writer()?.flush()
     }
 }
 
@@ -122,13 +131,14 @@ thread_local! {
 /// the database in memory. See the [module documentation](self).
 pub struct HybridVfsBuilder {
     writer: Box<dyn SetLen>,
+    /// Drop the writer when the last database file is closed.
+    release_on_close: bool,
 }
 
 #[derive(Clone)]
 pub struct HybridVfsHandle {
     vfs_name: String,
-    writer: SharedWriter,
-    files: SharedFiles,
+    state: HybridState,
 }
 
 impl HybridVfsBuilder {
@@ -139,6 +149,7 @@ impl HybridVfsBuilder {
     pub fn new<W: SetLen + 'static>(writer: W) -> Self {
         Self {
             writer: Box::new(writer),
+            release_on_close: false,
         }
     }
 
@@ -148,30 +159,24 @@ impl HybridVfsBuilder {
         vfs_name: &str,
         default_vfs: bool,
     ) -> Result<*mut sqlite3_vfs, RegisterVfsError> {
-        let state = HybridState {
-            files: Rc::new(RefCell::new(HashMap::new())),
-            writer: Rc::new(RefCell::new(WriterState::new(self.writer))),
-        };
+        let state = HybridState::new(self.writer, self.release_on_close);
         register_hybrid_vfs(vfs_name, state, default_vfs)
     }
 
     /// Register a reusable Hybrid VFS and return a handle that can replace writers.
+    ///
+    /// The VFS keeps the writer after the `Gpkg` is dropped. To drop the writer, too,
+    /// replace it with [`HybridVfsHandle::replace_writer()`].
     pub fn register_reusable(
         self,
         vfs_name: &str,
         default_vfs: bool,
     ) -> Result<HybridVfsHandle, RegisterVfsError> {
-        let writer: SharedWriter = Rc::new(RefCell::new(WriterState::new(self.writer)));
-        let files: SharedFiles = Rc::new(RefCell::new(HashMap::new()));
-        let state = HybridState {
-            files: files.clone(),
-            writer: writer.clone(),
-        };
-        register_hybrid_vfs(vfs_name, state, default_vfs)?;
+        let state = HybridState::new(self.writer, self.release_on_close);
+        register_hybrid_vfs(vfs_name, state.clone(), default_vfs)?;
         Ok(HybridVfsHandle {
             vfs_name: vfs_name.to_string(),
-            writer,
-            files,
+            state,
         })
     }
 
@@ -181,6 +186,9 @@ impl HybridVfsBuilder {
     /// it reuses the same registration, replaces the writer, and clears the in-memory
     /// file map so SQLite sees a fresh database. Any `Gpkg` instances from a previous
     /// call must be dropped before calling this again.
+    ///
+    /// The writer is dropped when the database is closed. See
+    /// [`Gpkg::open_with_writer()`], which is a shorthand for this.
     pub fn open_gpkg<P: AsRef<Path>>(self, sqlite_filename: P) -> CrateResult<Gpkg> {
         let writer = self.writer;
         let handle = DEFAULT_HYBRID_VFS.with(|slot| -> CrateResult<HybridVfsHandle> {
@@ -190,14 +198,22 @@ impl HybridVfsBuilder {
                 return Ok(handle.clone());
             }
 
-            let vfs = HybridVfsBuilder { writer }
-                .register_reusable("hybrid-opfs-default", false)
-                .map_err(|e| GpkgError::Vfs(format!("{e}")))?;
+            let vfs = HybridVfsBuilder {
+                writer,
+                release_on_close: true,
+            }
+            .register_reusable("hybrid-opfs-default", false)
+            .map_err(|e| GpkgError::Vfs(format!("{e}")))?;
             *slot = Some(vfs.clone());
             Ok(vfs)
         })?;
 
-        handle.open_gpkg(sqlite_filename)
+        let gpkg = handle.open_gpkg(sqlite_filename);
+        if gpkg.is_err() {
+            // SQLite does not close a file that it could not open.
+            drop(handle.state.take_writer());
+        }
+        gpkg
     }
 }
 
@@ -230,28 +246,8 @@ impl HybridVfsHandle {
     }
 
     fn replace_boxed_writer(&self, writer: Box<dyn SetLen>) {
-        self.clear_files();
-        self.writer.borrow_mut().replace(writer);
-    }
-
-    /// Drop every in-memory file tracked by this VFS so the next `open_gpkg`
-    /// starts from an empty database. If a `Gpkg` from a prior open is still
-    /// alive, its file handles fail on their next I/O instead of writing to the
-    /// new writer.
-    fn clear_files(&self) {
-        for (_, file) in self.files.borrow_mut().drain() {
-            *file.borrow_mut() = None;
-        }
-    }
-
-    /// Whether a connection has a database file open. It may be of any name,
-    /// because all of them are written to the same writer.
-    fn has_open_database(&self) -> bool {
-        self.files
-            .borrow()
-            .iter()
-            // One reference is of `files` itself, and the others are of handles.
-            .any(|(name, file)| is_main_sqlite_file(name) && Rc::strong_count(file) > 1)
+        drop(self.state.take_writer());
+        *self.state.writer.borrow_mut() = WriterState::new(writer);
     }
 
     /// Open a new or existing GeoPackage using this registered Hybrid VFS.
@@ -261,7 +257,7 @@ impl HybridVfsHandle {
     /// other's changes. Drop the previous `Gpkg` first, and its layers and
     /// tables, which keep the connection open.
     pub fn open_gpkg<P: AsRef<Path>>(&self, sqlite_filename: P) -> CrateResult<Gpkg> {
-        if self.has_open_database() {
+        if self.state.has_open_database() {
             return Err(GpkgError::Vfs(format!(
                 "a database is already open on '{}'; drop its Gpkg, layers, and tables first",
                 self.vfs_name
@@ -426,9 +422,51 @@ impl VfsFile for HybridFileHandle {
     }
 }
 
+/// The state of a VFS. Clones share it.
+#[derive(Clone)]
 struct HybridState {
     files: SharedFiles,
     writer: SharedWriter,
+    /// See `HybridVfsBuilder::release_on_close`.
+    release_on_close: bool,
+}
+
+impl HybridState {
+    fn new(writer: Box<dyn SetLen>, release_on_close: bool) -> Self {
+        Self {
+            files: Rc::new(RefCell::new(HashMap::new())),
+            writer: Rc::new(RefCell::new(WriterState::new(writer))),
+            release_on_close,
+        }
+    }
+
+    /// Drop every in-memory file tracked by this VFS so the next `open_gpkg`
+    /// starts from an empty database. If a `Gpkg` from a prior open is still
+    /// alive, its file handles fail on their next I/O instead of writing to the
+    /// new writer.
+    fn clear_files(&self) {
+        for (_, file) in self.files.borrow_mut().drain() {
+            *file.borrow_mut() = None;
+        }
+    }
+
+    /// Whether a connection has a database file open. It may be of any name,
+    /// because all of them are written to the same writer.
+    fn has_open_database(&self) -> bool {
+        self.files
+            .borrow()
+            .iter()
+            // One reference is of `files` itself, and the others are of handles.
+            .any(|(name, file)| is_main_sqlite_file(name) && Rc::strong_count(file) > 1)
+    }
+
+    /// Take the writer out, and drop the in-memory files, which are of no use
+    /// without it. The writer is returned so that the caller drops it after the
+    /// borrow ends, because its `Drop` is user code.
+    fn take_writer(&self) -> Option<Box<dyn SetLen>> {
+        self.clear_files();
+        self.writer.borrow_mut().writer.take()
+    }
 }
 
 fn is_main_sqlite_file(name: &str) -> bool {
@@ -509,6 +547,18 @@ impl VfsStore for HybridStore {
                 files.remove(name);
             }
         }
+
+        // Otherwise, this file would count as open.
+        drop(file);
+        if state.release_on_close
+            && is_main_sqlite_file(name)
+            && !state.has_open_database()
+            && let Some(mut writer) = state.take_writer()
+        {
+            writer
+                .flush()
+                .map_err(|e| VfsError::new(VfsErrorCode::Io, e.to_string().into()))?;
+        }
         Ok(())
     }
 
@@ -562,6 +612,8 @@ mod tests {
         cursor: Rc<RefCell<Cursor<Vec<u8>>>>,
         /// Make the next `set_len()` fail.
         fail_set_len: Rc<Cell<bool>>,
+        /// Set by `flush()`.
+        is_flushed: Rc<Cell<bool>>,
     }
 
     impl SharedCursor {
@@ -575,6 +627,7 @@ mod tests {
             self.cursor.borrow_mut().write(buf)
         }
         fn flush(&mut self) -> io::Result<()> {
+            self.is_flushed.set(true);
             self.cursor.borrow_mut().flush()
         }
     }
@@ -652,37 +705,8 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn handle_clear_files_drops_entries_visible_to_state() {
-        let writer = shared_writer(HybridVfsBuilder::new(Cursor::new(Vec::<u8>::new())));
-        let files: SharedFiles = Rc::new(RefCell::new(HashMap::new()));
-        let state = HybridState {
-            files: files.clone(),
-            writer: writer.clone(),
-        };
-        for name in ["main.gpkg", "main.gpkg-journal"] {
-            state
-                .files
-                .borrow_mut()
-                .insert(name.to_string(), shared_file(MemFile::default()));
-        }
-
-        let handle = HybridVfsHandle {
-            vfs_name: "test".to_string(),
-            writer,
-            files,
-        };
-
-        handle.clear_files();
-
-        assert!(state.files.borrow().is_empty());
-    }
-
-    #[wasm_bindgen_test]
     fn deleting_a_missing_file_reports_no_entry() {
-        let state = HybridState {
-            files: Rc::new(RefCell::new(HashMap::new())),
-            writer: shared_writer(HybridVfsBuilder::new(Cursor::new(Vec::<u8>::new()))),
-        };
+        let state = HybridState::new(Box::new(Cursor::new(Vec::new())), false);
         let name = "main.gpkg-journal";
         state
             .files
@@ -819,6 +843,80 @@ mod tests {
 
         table.insert(&row).expect("insert after the rollback");
         assert!(output.bytes() == gpkg.to_bytes().expect("to_bytes"));
+    }
+
+    /// Whether the VFS still holds the writer that `output` is a clone of.
+    fn is_held(output: &SharedCursor) -> bool {
+        Rc::strong_count(&output.cursor) > 1
+    }
+
+    #[wasm_bindgen_test]
+    fn open_with_writer_drops_the_writer_when_the_database_is_closed() {
+        // Also when the VFS is reused, with the same filename
+        for _ in 0..2 {
+            let output = SharedCursor::default();
+            let gpkg = Gpkg::open_with_writer("release.gpkg", output.clone()).expect("open");
+            let (table, row) = blob_table(&gpkg);
+
+            // The table keeps the connection open.
+            drop(gpkg);
+            assert!(is_held(&output));
+            table.insert(&row).expect("insert");
+            output.is_flushed.set(false);
+
+            drop(table);
+            assert!(!is_held(&output));
+            assert!(output.is_flushed.get());
+
+            // The memory is freed, too, and the output is complete.
+            DEFAULT_HYBRID_VFS.with_borrow(|vfs| {
+                let vfs = vfs.as_ref().expect("registered");
+                assert!(vfs.state.files.borrow().is_empty());
+            });
+            let gpkg = Gpkg::from_bytes(output.bytes()).expect("from_bytes");
+            let table = gpkg.get_attribute_table("t").expect("table");
+            assert_eq!(table.rows().expect("rows").len(), 1);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn open_with_writer_drops_the_writer_when_it_fails() {
+        let output = SharedCursor::default();
+        output.fail_set_len.set(true);
+        assert!(Gpkg::open_with_writer("fail.gpkg", output.clone()).is_err());
+        assert!(!is_held(&output));
+    }
+
+    #[wasm_bindgen_test]
+    fn closing_a_replaced_database_keeps_the_new_writer() {
+        let old = Gpkg::open_with_writer("replaced.gpkg", SharedCursor::default()).expect("open");
+        let output = SharedCursor::default();
+        let gpkg = Gpkg::open_with_writer("replaced.gpkg", output.clone()).expect("open");
+
+        drop(old);
+        assert!(is_held(&output));
+        blob_table(&gpkg);
+        assert!(output.bytes() == gpkg.to_bytes().expect("to_bytes"));
+
+        drop(gpkg);
+        assert!(!is_held(&output));
+    }
+
+    #[wasm_bindgen_test]
+    fn registered_vfs_keeps_the_database_until_the_writer_is_replaced() {
+        let output = SharedCursor::default();
+        let vfs = HybridVfsBuilder::new(output.clone())
+            .register_reusable("test-reopen", false)
+            .expect("register");
+        blob_table(&vfs.open_gpkg("reopen.gpkg").expect("open"));
+
+        let gpkg = vfs.open_gpkg("reopen.gpkg").expect("open again");
+        gpkg.get_attribute_table("t").expect("table");
+        drop(gpkg);
+        assert!(is_held(&output));
+
+        vfs.replace_writer(io::empty());
+        assert!(!is_held(&output));
     }
 
     struct CountingSeek {
