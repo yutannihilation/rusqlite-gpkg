@@ -668,17 +668,19 @@ impl GpkgLayer {
         let tx = self.contents_state.begin(&self.conn)?;
         let trigger_sqls = drop_rtree_triggers(&tx, &self.layer_name, &self.geometry_column)?;
 
+        let has_index = !trigger_sqls.is_empty();
+        let collected_rows = if has_index {
+            CollectedRows::begin(&tx, self)?
+        } else {
+            None
+        };
         // `None` if this is nested in another `bulk_write()` of the layer, which
         // then does the rest.
-        let deferral = self.contents_state.defer(&self.layer_name);
-        let has_index = !trigger_sqls.is_empty();
-        if has_index && let Some(deferral) = &deferral {
-            deferral.collect_rows(CollectedRows::begin(&tx, self)?);
-        }
+        let deferral = self.contents_state.defer(&self.layer_name, collected_rows);
+        let is_outermost = deferral.is_some();
 
         let value = f()?;
-        // This also drops the insert statement that was kept for `f`.
-        let mut deferred_changes = deferral.map(Deferral::finish);
+        let mut changes = deferral.map(Deferral::finish).unwrap_or_default();
 
         // If SQLite has rolled back the transaction by itself, the triggers are
         // already back, and the rebuild would be committed step by step.
@@ -688,17 +690,13 @@ impl GpkgLayer {
         if has_index {
             // The rebuild sets the exact extent, so the bounds are not needed
             // after that.
-            let changes = deferred_changes.as_mut().map(std::mem::take);
-            let entries = match changes {
-                Some(changes) => changes.into_complete_entries(&tx, self)?,
-                None => None,
-            };
+            let entries = std::mem::take(&mut changes).into_complete_entries(&tx, self)?;
             self.rebuild_index(&tx, entries)?;
             for sql in &trigger_sqls {
                 tx.execute_batch(sql)?;
             }
         }
-        if let Some(changes) = deferred_changes {
+        if is_outermost {
             self.record_change(changes.bounds)?;
         }
         tx.commit()?;
@@ -2275,17 +2273,23 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Recreate the table of the layer `points` with other definitions of the
-    /// columns, but with the same triggers.
-    fn redefine_points(gpkg: &Gpkg, columns: &str) -> Result<GpkgLayer> {
-        let layer = create_points(gpkg, "points")?;
-        let triggers = triggers(&layer)?;
-        gpkg.conn.execute_batch(&format!(
-            "DROP TABLE points; CREATE TABLE points ({columns});"
+    /// Recreate the table of the layer with other definitions of the columns, but
+    /// with the same triggers. The handle is stale after that.
+    fn redefine_table(layer: &GpkgLayer, columns: &str) -> Result<()> {
+        let triggers = triggers(layer)?;
+        let name = &layer.layer_name;
+        layer.conn.execute_batch(&format!(
+            "DROP TABLE {name}; CREATE TABLE {name} ({columns});"
         ))?;
         for (_, sql) in triggers {
-            gpkg.conn.execute_batch(&sql)?;
+            layer.conn.execute_batch(&sql)?;
         }
+        Ok(())
+    }
+
+    /// Create the layer `points` with other definitions of the columns.
+    fn redefine_points(gpkg: &Gpkg, columns: &str) -> Result<GpkgLayer> {
+        redefine_table(&create_points(gpkg, "points")?, columns)?;
         gpkg.get_layer("points")
     }
 
@@ -2592,19 +2596,9 @@ pub(super) mod tests {
         // The handle was opened when the key was still the rowid. The ID that it
         // returns is wrong, but the index must not be.
         let gpkg = Gpkg::open_in_memory()?;
-        let stale = create_points(&gpkg, "stale")?;
-        gpkg.conn.execute_batch("DROP TABLE stale")?;
-        let triggers: Vec<(String, String)> = {
-            let layer = redefine_points(&gpkg, columns)?;
-            triggers(&layer)?
-        };
-        assert_eq!(triggers.len(), 7);
-        gpkg.conn.execute_batch(
-            "CREATE TABLE stale (geom POINT, value INTEGER, fid INT PRIMARY KEY DEFAULT 5)",
-        )?;
-        for (_, sql) in &triggers {
-            gpkg.conn.execute_batch(&sql.replace("points", "stale"))?;
-        }
+        let stale = create_points(&gpkg, "points")?;
+        redefine_table(&stale, columns)?;
+        assert_eq!(triggers(&stale)?.len(), 7);
         let reads_before = TABLE_READS.get();
         stale.bulk_write(|| insert_points(&stale, 0..1))?;
         assert_eq!(TABLE_READS.get() - reads_before, 1);
@@ -2621,16 +2615,10 @@ pub(super) mod tests {
             &gpkg,
             "code INT PRIMARY KEY DEFAULT 70, geom POINT, value INTEGER",
         )?;
-        let triggers = triggers(&stale)?;
-        gpkg.conn.execute_batch(
-            "DROP TABLE points;
-             CREATE TABLE points (
-               fid INTEGER PRIMARY KEY, geom POINT, value INTEGER, code INT DEFAULT 70
-             );",
+        redefine_table(
+            &stale,
+            "fid INTEGER PRIMARY KEY, geom POINT, value INTEGER, code INT DEFAULT 70",
         )?;
-        for (_, sql) in triggers {
-            gpkg.conn.execute_batch(&sql)?;
-        }
         let layer = gpkg.get_layer("points")?;
 
         let reads_before = TABLE_READS.get();

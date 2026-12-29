@@ -20,46 +20,26 @@
 //! another table was written to.
 
 use super::GpkgLayer;
+use super::primary_key::PrimaryKeySource;
 use crate::bounds::Bounds;
 use crate::error::Result;
-use crate::ogc_sql::{SQL_SCHEMA_VERSION, sql_count_rows, sql_is_empty_rowid_table};
+use crate::ogc_sql::{SQL_SCHEMA_VERSION, sql_is_empty_with_primary_key};
 use crate::rtree::Cell;
 use rusqlite::Connection;
 
-/// Rows that were inserted into a layer.
-#[derive(Debug, Default)]
-pub(crate) struct InsertedRows {
+/// All the rows that were inserted into a layer since `bulk_write()` began.
+#[derive(Debug)]
+pub(crate) struct CollectedRows {
+    geometry_column: String,
+    primary_key: String,
+    /// What `Connection::total_changes()` was at the beginning, plus the changes
+    /// of other tables that are known not to matter.
+    total_changes: u64,
+    schema_version: i64,
     /// The number of the rows. Count only what SQLite reports as changed.
     count: u64,
     /// The entries of the rows whose geometry is neither NULL nor empty.
     entries: Vec<Cell>,
-    /// The number of rows of other tables that were changed along with them.
-    other_changes: u64,
-}
-
-impl InsertedRows {
-    pub(crate) fn add(&mut self, rowid: i64, bounds: Option<Bounds>) {
-        self.count += 1;
-        if let Some(b) = bounds {
-            let entry = Cell::new(rowid, b.minx, b.maxx, b.miny, b.maxy);
-            self.entries.push(entry);
-        }
-    }
-
-    #[cfg(feature = "arrow")]
-    pub(crate) fn add_other_changes(&mut self, count: usize) {
-        self.other_changes += count as u64;
-    }
-}
-
-/// All the rows that were inserted into a layer since `bulk_write()` began.
-#[derive(Debug)]
-pub(super) struct CollectedRows {
-    geometry_column: String,
-    primary_key: String,
-    total_changes: u64,
-    schema_version: i64,
-    rows: InsertedRows,
 }
 
 impl CollectedRows {
@@ -70,12 +50,12 @@ impl CollectedRows {
         // Ask the database for the primary key, because the table can have been
         // changed since the layer was opened. The ID that `insert()` returns must
         // be what a read of the table would give.
-        let can_be_complete: bool = conn.query_row(
-            &sql_is_empty_rowid_table(&layer.layer_name),
+        let is_empty: bool = conn.query_row(
+            &sql_is_empty_with_primary_key(&layer.layer_name),
             [&layer.layer_name, &layer.primary_key.name],
             |row| row.get(0),
         )?;
-        if !can_be_complete {
+        if !is_empty || PrimaryKeySource::of(conn, &layer.layer_name)? != PrimaryKeySource::RowId {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -83,7 +63,8 @@ impl CollectedRows {
             primary_key: layer.primary_key.name.clone(),
             total_changes: conn.total_changes(),
             schema_version: schema_version(conn)?,
-            rows: InsertedRows::default(),
+            count: 0,
+            entries: Vec::new(),
         }))
     }
 
@@ -94,15 +75,18 @@ impl CollectedRows {
         self.geometry_column == layer.geometry_column && self.primary_key == layer.primary_key.name
     }
 
-    pub(super) fn add(&mut self, rowid: i64, bounds: Option<Bounds>) {
-        self.rows.add(rowid, bounds);
+    pub(crate) fn add(&mut self, rowid: i64, bounds: Option<Bounds>) {
+        self.count += 1;
+        if let Some(b) = bounds {
+            let entry = Cell::new(rowid, b.minx, b.maxx, b.miny, b.maxy);
+            self.entries.push(entry);
+        }
     }
 
+    /// Don't let changed rows of another table make the rows incomplete.
     #[cfg(feature = "arrow")]
-    pub(super) fn append(&mut self, mut rows: InsertedRows) {
-        self.rows.count += rows.count;
-        self.rows.other_changes += rows.other_changes;
-        self.rows.entries.append(&mut rows.entries);
+    pub(crate) fn ignore_other_changes(&mut self, count: usize) {
+        self.total_changes += count as u64;
     }
 
     /// The entries of the spatial index, or `None` if they may not be those of
@@ -112,16 +96,13 @@ impl CollectedRows {
         conn: &Connection,
         layer: &GpkgLayer,
     ) -> Result<Option<Vec<Cell>>> {
-        let recorded_changes = self.rows.count + self.rows.other_changes;
-        if conn.total_changes() - self.total_changes != recorded_changes
+        if conn.total_changes() - self.total_changes != self.count
             || schema_version(conn)? != self.schema_version
         {
             return Ok(None);
         }
         // This doesn't read the rows, only the pages that they are on.
-        let count: i64 =
-            conn.query_row(&sql_count_rows(&layer.layer_name), [], |row| row.get(0))?;
-        Ok((count as u64 == self.rows.count).then_some(self.rows.entries))
+        Ok((layer.feature_count()? == self.count).then_some(self.entries))
     }
 }
 

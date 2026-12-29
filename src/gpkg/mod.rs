@@ -40,8 +40,6 @@ pub use tile_pyramid::GpkgTilePyramid;
 
 #[cfg(all(test, feature = "arrow"))]
 pub(crate) use batch_iterator::tests::create_points;
-#[cfg(feature = "arrow")]
-pub(crate) use collected_rows::InsertedRows;
 #[cfg(all(test, feature = "arrow"))]
 pub(crate) use feature::tests::raw_wkb;
 #[cfg(feature = "arrow")]

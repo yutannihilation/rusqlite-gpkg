@@ -1,7 +1,7 @@
 use super::layer_reader::read_id;
 use super::transaction::Transaction;
 use crate::error::Result;
-use crate::ogc_sql::sql_returning;
+use crate::ogc_sql::{SQL_PRIMARY_KEY_SOURCE, sql_returning};
 use rusqlite::{Connection, PrepFlags, Statement};
 use std::rc::Rc;
 
@@ -15,6 +15,20 @@ pub(super) enum PrimaryKeySource {
     Default,
     /// Nothing gives a value to the key, so it would be NULL.
     Unassigned,
+}
+
+impl PrimaryKeySource {
+    /// Look up where the primary key of a row inserted into a table comes from.
+    pub(super) fn of(conn: &Connection, table_name: &str) -> Result<Self> {
+        let (is_rowid, has_default) = conn
+            .prepare_cached(SQL_PRIMARY_KEY_SOURCE)?
+            .query_row([table_name], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(match (is_rowid, has_default) {
+            (true, _) => Self::RowId,
+            (false, true) => Self::Default,
+            (false, false) => Self::Unassigned,
+        })
+    }
 }
 
 /// A statement that inserts a row, and gives its primary key.
@@ -93,6 +107,8 @@ self_cell::self_cell!(
         #[not_covariant]
         dependent: Statement,
     }
+
+    impl {Debug}
 );
 
 /// An [`InsertStatement`] that stays prepared between the rows. Looking it up in
@@ -101,6 +117,7 @@ self_cell::self_cell!(
 ///
 /// Between the rows, the statement is reset, so it doesn't prevent a commit, a
 /// rollback, or a change of the schema.
+#[derive(Debug)]
 pub(super) struct KeptInsertStatement {
     sql: String,
     stmt: StatementCell,
@@ -111,13 +128,5 @@ impl KeptInsertStatement {
     /// can have different ones, if the table was changed after one was opened.
     pub(super) fn is_for(&self, statement: &InsertStatement) -> bool {
         self.sql == statement.sql
-    }
-}
-
-impl std::fmt::Debug for KeptInsertStatement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeptInsertStatement")
-            .field("sql", &self.sql)
-            .finish_non_exhaustive()
     }
 }

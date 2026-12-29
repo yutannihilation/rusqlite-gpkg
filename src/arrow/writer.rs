@@ -17,8 +17,8 @@ use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::{
-    EWKB_FLAGS, EncodedGeometry, InsertedRows, geometry_to_gpkg_geometry, parse_wkb,
-    wkb_to_gpkg_geometry, wkb_type_code,
+    EWKB_FLAGS, EncodedGeometry, geometry_to_gpkg_geometry, parse_wkb, wkb_to_gpkg_geometry,
+    wkb_type_code,
 };
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{DimensionSpec, GeometryTypeSpec};
@@ -285,10 +285,6 @@ impl<'a> ArrowGpkgWriter<'a> {
         let mut has_z = false;
         let mut has_m = false;
         let mut batch_bounds = None;
-        let mut inserted_rows = state
-            .layer
-            .collects_inserted_rows()
-            .then(InsertedRows::default);
 
         let geom_array = batch.column(state.geom_index);
         // Use the field of this batch, because its encoding can differ from the first one.
@@ -300,6 +296,10 @@ impl<'a> ArrowGpkgWriter<'a> {
             GeometryColumn::Native(from_arrow_array(geom_array, geom_field)?)
         };
 
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let mut collected_rows = state.layer.take_collected_rows();
         for row_idx in 0..batch.num_rows() {
             // Geometry column first (matching the layer's insert SQL column order)
             let geometry = match &geometry_column {
@@ -324,7 +324,7 @@ impl<'a> ArrowGpkgWriter<'a> {
 
             let inserted = stmt.raw_execute()?;
             if inserted == 1
-                && let Some(rows) = &mut inserted_rows
+                && let Some(rows) = &mut collected_rows
             {
                 rows.add(self.gpkg.conn.last_insert_rowid(), bounds);
             }
@@ -333,18 +333,15 @@ impl<'a> ArrowGpkgWriter<'a> {
         for (has_value, sql) in [(has_z, SQL_SET_Z_OPTIONAL), (has_m, SQL_SET_M_OPTIONAL)] {
             if has_value {
                 let changed = self.gpkg.conn.execute(sql, [&self.layer_name])?;
-                if let Some(rows) = &mut inserted_rows {
-                    rows.add_other_changes(changed);
+                if let Some(rows) = &mut collected_rows {
+                    rows.ignore_other_changes(changed);
                 }
             }
         }
 
-        if batch.num_rows() > 0 {
-            state
-                .layer
-                .record_inserted_rows(inserted_rows, batch_bounds)?;
-        }
-        Ok(())
+        state
+            .layer
+            .record_inserted_rows(collected_rows, batch_bounds)
     }
 }
 
