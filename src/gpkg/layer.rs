@@ -2960,6 +2960,25 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn extent_does_not_need_integer_primary_key() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "CREATE TABLE pts (code TEXT PRIMARY KEY, geom POINT);
+             INSERT INTO pts VALUES ('a', NULL), ('5', NULL);
+             INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);",
+        )?;
+        let layer = gpkg.get_layer("pts")?;
+
+        // SQLite converts the ID to text, the type of the column.
+        layer.update(Point::new(1.0, 2.0), params![], 5)?;
+        assert_eq!(layer.extent()?, Some([1.0, 2.0, 1.0, 2.0]));
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 2.0, 1.0, 2.0]));
+        Ok(())
+    }
+
+    #[test]
     fn recorded_extent_leaves_out_infinite_coordinates() -> Result<()> {
         const INF: f64 = f64::INFINITY;
         let gpkg = Gpkg::open_in_memory()?;
