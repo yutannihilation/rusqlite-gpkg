@@ -13,6 +13,11 @@ use crate::{ColumnSpec, ColumnType};
 /// much larger than the table, e.g. `u32::MAX` to read everything at once.
 const MAX_ROWS_TO_RESERVE_FIRST: usize = 65_536;
 
+/// The maximum number of bytes to reserve for the values of a column. A batch that follows one with
+/// large values can have few rows, or none, and its arrays keep the memory that is not used. If more
+/// is needed, the buffer grows.
+const MAX_VALUE_BYTES_TO_RESERVE: usize = 32 * 1024 * 1024;
+
 /// Reads the rows of a table as `RecordBatch`es. This is the common part of
 /// [`ArrowGpkgReader`][crate::ArrowGpkgReader] and
 /// [`ArrowGpkgAttributeReader`][crate::ArrowGpkgAttributeReader].
@@ -101,7 +106,9 @@ impl<'a> BatchReader<'a> {
             .map(|column| {
                 // The next batch is usually about as large. Some room avoids growing the buffer,
                 // which would double it, when it is slightly larger.
-                let value_bytes = column.previous_value_bytes.map(|n| n + n / 16);
+                let value_bytes = column
+                    .previous_value_bytes
+                    .map(|n| (n + n / 16).min(MAX_VALUE_BYTES_TO_RESERVE));
                 ArrayBuilder::new(
                     column.spec.column_type,
                     self.wkb_type.as_ref(),
@@ -168,6 +175,7 @@ impl Iterator for BatchReader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::MAX_VALUE_BYTES_TO_RESERVE;
     use crate::gpkg::{assert_corrupt, corrupt_to_loop, create_points};
     use crate::{
         ArrowGpkgAttributeReader, ArrowGpkgReader, ColumnSpec, ColumnType, Gpkg, GpkgError, Result,
@@ -241,6 +249,30 @@ mod tests {
             actual.extend(column.unwrap().iter().map(|text| text.map(str::to_string)));
         }
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn small_batch_after_large_values_does_not_reserve_as_much() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = [ColumnSpec {
+            name: "data".to_string(),
+            column_type: ColumnType::Blob,
+        }];
+        gpkg.create_attribute_table("attrs", &columns)?;
+        let large = 2 * MAX_VALUE_BYTES_TO_RESERVE;
+        gpkg.conn.execute(
+            "INSERT INTO attrs (data) VALUES (zeroblob(?1)), (x'00')",
+            [large as i64],
+        )?;
+
+        let mut batches = ArrowGpkgAttributeReader::new(&gpkg, "attrs", 1)?;
+        // This includes the memory that is reserved but not used.
+        let mut next_memory_size =
+            || -> Result<usize> { Ok(batches.next().unwrap()?.get_array_memory_size()) };
+        assert!(next_memory_size()? >= large);
+        let small = next_memory_size()?;
+        assert!(small < MAX_VALUE_BYTES_TO_RESERVE + 10_000, "{small}");
         Ok(())
     }
 
