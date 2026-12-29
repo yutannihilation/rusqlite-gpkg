@@ -3,10 +3,8 @@ use crate::conversions::{
 };
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    EXTENSION_ZOOM_OTHER, SQL_DELETE_GPKG_CONTENTS, SQL_DELETE_GPKG_DATA_COLUMNS,
-    SQL_DELETE_GPKG_EXTENSIONS, SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS,
-    SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES, SQL_DELETE_GPKG_GEOMETRY_COLUMNS,
-    SQL_DELETE_GPKG_METADATA, SQL_DELETE_GPKG_METADATA_REFERENCE, SQL_DELETE_GPKG_OGR_CONTENTS,
+    EXTENSION_ZOOM_OTHER, SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS,
+    SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES, SQL_DELETE_GPKG_METADATA,
     SQL_DELETE_GPKGEXT_RELATIONS, SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
     SQL_INSERT_GPKG_CONTENTS_TILES, SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_INSERT_GPKG_TILE_MATRIX,
     SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
@@ -16,7 +14,7 @@ use crate::ogc_sql::{
     SQL_TABLE_COLUMNS, ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql,
     initialize_gpkg, initialize_gpkg_if_empty, is_view, register_extension, rtree_name,
     sql_create_table, sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers,
-    sql_drop_table, sql_drop_tile_pyramid_table, table_exists,
+    sql_delete_rows_of_table, sql_drop_table, table_exists,
 };
 #[cfg(feature = "arrow")]
 use crate::ogc_sql::{SQL_INSERT_EPSG_SRS_WITH_WKT2, ensure_crs_wkt_extension};
@@ -531,10 +529,6 @@ impl Gpkg {
         // leaves the GeoPackage unchanged.
         let tx = Transaction::begin(&self.conn)?;
 
-        // gpkg_extensions is optional; a GeoPackage without any extension
-        // doesn't have it.
-        let has_extensions = table_exists(&self.conn, "gpkg_extensions")?;
-
         // Another layer's R-tree can have the same name, so drop it only if
         // its triggers are on this layer's table.
         let has_own_rtree: bool = tx.query_row(
@@ -546,48 +540,7 @@ impl Gpkg {
             tx.execute_batch(&gpkg_rtree_drop_sql(layer_name, &geometry_column))?;
         }
 
-        // Foreign keys are enforced, so the rows referring to gpkg_contents
-        // and gpkg_metadata must be deleted before the rows they refer to.
-        tx.execute(SQL_DELETE_GPKG_GEOMETRY_COLUMNS, [layer_name])?;
-
-        for (table_name, delete_sql) in [
-            ("gpkg_data_columns", SQL_DELETE_GPKG_DATA_COLUMNS),
-            ("gpkg_ogr_contents", SQL_DELETE_GPKG_OGR_CONTENTS),
-        ] {
-            if table_exists(&self.conn, table_name)? {
-                tx.execute(delete_sql, [layer_name])?;
-            }
-        }
-
-        if table_exists(&self.conn, "gpkg_metadata")?
-            && table_exists(&self.conn, "gpkg_metadata_reference")?
-        {
-            let metadata_ids = tx
-                .prepare(SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE)?
-                .query_map([layer_name], |row| row.get::<_, i64>(0))?
-                .collect::<std::result::Result<Vec<i64>, _>>()?;
-            tx.execute(SQL_DELETE_GPKG_METADATA_REFERENCE, [layer_name])?;
-            let mut delete_metadata = tx.prepare(SQL_DELETE_GPKG_METADATA)?;
-            for metadata_id in metadata_ids {
-                delete_metadata.execute([metadata_id])?;
-            }
-        }
-
-        if table_exists(&self.conn, "gpkgext_relations")? {
-            if has_extensions {
-                tx.execute(SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS, [layer_name])?;
-            }
-            tx.execute(SQL_DELETE_GPKGEXT_RELATIONS, [layer_name])?;
-            if has_extensions {
-                tx.execute(SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES, [])?;
-            }
-        }
-
-        if has_extensions {
-            tx.execute(SQL_DELETE_GPKG_EXTENSIONS, [layer_name])?;
-        }
-        tx.execute(SQL_DELETE_GPKG_CONTENTS, [layer_name])?;
-        tx.execute_batch(&sql_drop_table(layer_name))?;
+        drop_table_and_metadata(&tx, layer_name)?;
 
         tx.commit()?;
         Ok(())
@@ -847,6 +800,9 @@ impl Gpkg {
 
     /// Delete an attribute table.
     ///
+    /// This removes the table and everything that refers to it in the metadata
+    /// tables, as [`Gpkg::delete_layer()`] does.
+    ///
     /// The deletion runs in a single transaction; if it fails, the GeoPackage
     /// is left unchanged.
     ///
@@ -880,8 +836,7 @@ impl Gpkg {
         // leaves the GeoPackage unchanged.
         let tx = Transaction::begin(&self.conn)?;
 
-        tx.execute_batch(&sql_drop_table(table_name))?;
-        tx.execute(SQL_DELETE_GPKG_CONTENTS, [table_name])?;
+        drop_table_and_metadata(&tx, table_name)?;
 
         tx.commit()?;
         Ok(())
@@ -1083,9 +1038,13 @@ impl Gpkg {
         })
     }
 
-    /// Delete a tile pyramid: its table, its tile matrix set, and the rows
-    /// that refer to it in `gpkg_contents`, `gpkg_extensions`, and
-    /// `gpkg_metadata_reference`.
+    /// Delete a tile pyramid.
+    ///
+    /// This removes the table, its tile matrix set, and everything that refers
+    /// to it in the metadata tables, as [`Gpkg::delete_layer()`] does.
+    ///
+    /// The deletion runs in a single transaction; if it fails, the GeoPackage
+    /// is left unchanged.
     ///
     /// A tile pyramid defined as an SQL view is not deleted: this returns
     /// [`GpkgError::NotATable`] without changing the GeoPackage.
@@ -1112,25 +1071,7 @@ impl Gpkg {
 
         let tx = Transaction::begin(&self.conn)?;
 
-        tx.execute_batch(&sql_drop_tile_pyramid_table(table_name))?;
-        // gpkg_contents comes last because the other tables refer to it.
-        // gpkg_extensions and gpkg_metadata_reference are optional in a
-        // GeoPackage, so they may not exist.
-        for (metadata_table, is_optional) in [
-            ("gpkg_tile_matrix", false),
-            ("gpkg_tile_matrix_set", false),
-            ("gpkg_extensions", true),
-            ("gpkg_metadata_reference", true),
-            ("gpkg_contents", false),
-        ] {
-            if is_optional && !table_exists(&tx, metadata_table)? {
-                continue;
-            }
-            tx.execute(
-                &format!("DELETE FROM {metadata_table} WHERE table_name = ?1 COLLATE NOCASE"),
-                [table_name],
-            )?;
-        }
+        drop_table_and_metadata(&tx, table_name)?;
 
         tx.commit()?;
         Ok(())
@@ -1265,6 +1206,56 @@ impl Gpkg {
 
         Ok((geometry_column, geometry_type, geometry_dimension, srs_id))
     }
+}
+
+/// Drop a feature, attribute, or tile table, and delete everything that refers
+/// to it in the metadata tables. The R-tree of a layer is not included.
+fn drop_table_and_metadata(tx: &Transaction, table_name: &str) -> Result<()> {
+    if table_exists(tx, "gpkg_metadata_reference")? {
+        let metadata_ids = tx
+            .prepare(SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE)?
+            .query_map([table_name], |row| row.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        // The references must go before the records, because of the foreign key.
+        tx.execute(
+            &sql_delete_rows_of_table("gpkg_metadata_reference"),
+            [table_name],
+        )?;
+        if table_exists(tx, "gpkg_metadata")? {
+            let mut delete_metadata = tx.prepare(SQL_DELETE_GPKG_METADATA)?;
+            for metadata_id in metadata_ids {
+                delete_metadata.execute([metadata_id])?;
+            }
+        }
+    }
+
+    if table_exists(tx, "gpkgext_relations")? {
+        // This looks up the mapping tables in gpkgext_relations.
+        if table_exists(tx, "gpkg_extensions")? {
+            tx.execute(SQL_DELETE_GPKG_EXTENSIONS_OF_RELATIONS, [table_name])?;
+            tx.execute(SQL_DELETE_GPKG_EXTENSIONS_OF_UNUSED_RELATED_TABLES, [])?;
+        }
+        tx.execute(SQL_DELETE_GPKGEXT_RELATIONS, [table_name])?;
+    }
+
+    // Which of these exist depends on the GeoPackage. gpkg_contents comes last,
+    // because the others have foreign keys to it.
+    for metadata_table in [
+        "gpkg_data_columns",
+        "gpkg_ogr_contents",
+        "gpkg_extensions",
+        "gpkg_geometry_columns",
+        "gpkg_tile_matrix",
+        "gpkg_tile_matrix_set",
+        "gpkg_contents",
+    ] {
+        if table_exists(tx, metadata_table)? {
+            tx.execute(&sql_delete_rows_of_table(metadata_table), [table_name])?;
+        }
+    }
+
+    tx.execute_batch(&sql_drop_table(table_name))?;
+    Ok(())
 }
 
 /// The names and the declared types of the columns of a new table.
@@ -1508,11 +1499,15 @@ mod tests {
 
     /// The names of everything in the schema, to check that nothing is left.
     fn schema_names(conn: &rusqlite::Connection) -> Result<Vec<String>, GpkgError> {
-        let names = conn
-            .prepare("SELECT name FROM sqlite_master ORDER BY name")?
+        select_strings(conn, "SELECT name FROM sqlite_master ORDER BY name")
+    }
+
+    fn select_strings(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<String>, GpkgError> {
+        let values = conn
+            .prepare(sql)?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
-        Ok(names)
+        Ok(values)
     }
 
     #[test]
@@ -2164,6 +2159,143 @@ mod tests {
             )?;
         }
         Ok(total)
+    }
+
+    type DeleteFn = fn(&Gpkg) -> Result<(), GpkgError>;
+
+    /// Create "target" of each kind, along with the function that deletes it.
+    fn gpkgs_with_target() -> Result<Vec<(&'static str, Gpkg, DeleteFn)>, GpkgError> {
+        let layer = Gpkg::open_in_memory()?;
+        create_points(&layer, "target")?;
+        let attribute_table = Gpkg::open_in_memory()?;
+        attribute_table.create_attribute_table("target", &[])?;
+        let tile_pyramid = Gpkg::open_in_memory()?;
+        tile_pyramid.create_tile_pyramid(
+            "target",
+            &TileMatrixSet::for_raster(4326, [139.0, 35.0, 140.0, 36.0], (512, 512), 256)?,
+        )?;
+        Ok(vec![
+            ("layer", layer, |gpkg| gpkg.delete_layer("TARGET")),
+            ("attribute table", attribute_table, |gpkg| {
+                gpkg.delete_attribute_table("TARGET")
+            }),
+            ("tile pyramid", tile_pyramid, |gpkg| {
+                gpkg.delete_tile_pyramid("TARGET")
+            }),
+        ])
+    }
+
+    #[test]
+    fn delete_methods_remove_everything_that_refers_to_the_table() -> Result<(), GpkgError> {
+        for (kind, gpkg, delete) in gpkgs_with_target()? {
+            for name in ["other", "another", "target_map", "other_map"] {
+                gpkg.create_attribute_table(name, &[])?;
+            }
+            // Metadata 1 is only of the target, 2 is shared with another table,
+            // 3 is the parent of the metadata of another table, and 4 is also
+            // of the GeoPackage as a whole.
+            gpkg.conn.execute_batch(
+                "CREATE TABLE gpkg_data_columns (
+                   table_name TEXT NOT NULL REFERENCES gpkg_contents(table_name),
+                   column_name TEXT NOT NULL,
+                   PRIMARY KEY (table_name, column_name)
+                 );
+                 INSERT INTO gpkg_data_columns VALUES ('target', 'fid'), ('other', 'fid');
+
+                 CREATE TABLE gpkg_ogr_contents (
+                   table_name TEXT NOT NULL PRIMARY KEY,
+                   feature_count INTEGER
+                 );
+                 INSERT INTO gpkg_ogr_contents VALUES ('target', 0), ('other', 0);
+
+                 CREATE TABLE gpkg_metadata (id INTEGER PRIMARY KEY, metadata TEXT NOT NULL);
+                 INSERT INTO gpkg_metadata
+                   VALUES (1, 'own'), (2, 'shared'), (3, 'parent'), (4, 'whole'), (5, 'child');
+                 CREATE TABLE gpkg_metadata_reference (
+                   table_name TEXT,
+                   md_file_id INTEGER NOT NULL REFERENCES gpkg_metadata(id),
+                   md_parent_id INTEGER REFERENCES gpkg_metadata(id)
+                 );
+                 INSERT INTO gpkg_metadata_reference
+                   VALUES ('target', 1, NULL), ('target', 2, NULL), ('target', 3, NULL),
+                          ('target', 4, NULL), ('other', 2, NULL), ('other', 5, 3),
+                          (NULL, 4, NULL);
+
+                 CREATE TABLE gpkgext_relations (
+                   id INTEGER PRIMARY KEY,
+                   base_table_name TEXT NOT NULL,
+                   related_table_name TEXT NOT NULL,
+                   mapping_table_name TEXT NOT NULL
+                 );
+                 INSERT INTO gpkgext_relations
+                   VALUES (1, 'target', 'other', 'target_map'),
+                          (2, 'other', 'another', 'other_map');
+                 INSERT INTO gpkg_extensions
+                   VALUES ('gpkgext_relations', NULL, 'gpkg_related_tables', 'x', 'read-write'),
+                          ('target_map', NULL, 'gpkg_related_tables', 'x', 'read-write'),
+                          ('other_map', NULL, 'gpkg_related_tables', 'x', 'read-write'),
+                          ('target', 'fid', 'gpkg_schema', 'x', 'read-write');",
+            )?;
+
+            delete(&gpkg)?;
+
+            assert_eq!(count_metadata_rows(&gpkg, "target")?, 0, "{kind}");
+            for (sql, expected) in [
+                ("SELECT table_name FROM gpkg_data_columns", vec!["other"]),
+                ("SELECT table_name FROM gpkg_ogr_contents", vec!["other"]),
+                (
+                    "SELECT metadata FROM gpkg_metadata ORDER BY id",
+                    vec!["shared", "parent", "whole", "child"],
+                ),
+                (
+                    "SELECT coalesce(table_name, 'NULL') || md_file_id
+                     FROM gpkg_metadata_reference ORDER BY 1",
+                    vec!["NULL4", "other2", "other5"],
+                ),
+                (
+                    "SELECT mapping_table_name FROM gpkgext_relations",
+                    vec!["other_map"],
+                ),
+                (
+                    "SELECT table_name FROM gpkg_extensions
+                     WHERE extension_name = 'gpkg_related_tables' ORDER BY 1",
+                    vec!["gpkgext_relations", "other_map"],
+                ),
+                (
+                    "SELECT name FROM sqlite_master WHERE tbl_name = 'target'",
+                    vec![],
+                ),
+            ] {
+                assert_eq!(select_strings(&gpkg.conn, sql)?, expected, "{kind}: {sql}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delete_methods_work_without_optional_tables() -> Result<(), GpkgError> {
+        for (kind, gpkg, delete) in gpkgs_with_target()? {
+            // gpkg_metadata_reference without gpkg_metadata is not valid, but
+            // must not leave a reference to the deleted table.
+            gpkg.conn.execute_batch(
+                "DROP TABLE gpkg_extensions;
+                 CREATE TABLE gpkg_metadata_reference (
+                   table_name TEXT, md_file_id INTEGER NOT NULL, md_parent_id INTEGER
+                 );
+                 INSERT INTO gpkg_metadata_reference VALUES ('target', 1, NULL);",
+            )?;
+
+            delete(&gpkg)?;
+
+            for table_name in ["gpkg_contents", "gpkg_metadata_reference"] {
+                let sql = format!("SELECT table_name FROM {table_name}");
+                assert!(
+                    select_strings(&gpkg.conn, &sql)?.is_empty(),
+                    "{kind}: {sql}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
