@@ -255,6 +255,21 @@ SELECT
   EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk != 0 AND dflt_value IS NOT NULL)
 ";
 
+/// Whether a table has no rows, and its primary key is the column `?2`. `?1` is
+/// the name of the table.
+pub(crate) fn sql_is_empty_with_primary_key(table_name: &str) -> String {
+    format!(
+        "
+SELECT NOT EXISTS (SELECT 1 FROM {})
+  AND EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk != 0 AND name = ?2 COLLATE NOCASE)
+",
+        quote_identifier(table_name)
+    )
+}
+
+/// A number that every change of the schema increments.
+pub(crate) const SQL_SCHEMA_VERSION: &str = "PRAGMA main.schema_version";
+
 /// The rows that a `SELECT` statement returns, in the order of the primary key.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RowRange {

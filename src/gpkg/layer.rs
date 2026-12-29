@@ -6,18 +6,21 @@ use crate::ogc_sql::{
     SQL_SELECT_GEOMETRY_COLUMN_META, sql_count_rows, sql_delete_all, sql_delete_row,
     sql_insert_row, sql_update_row,
 };
-use crate::rtree::{drop_rtree_triggers, geometry_extent, has_rtree, rebuild_rtree};
+use crate::rtree::{
+    Cell, drop_rtree_triggers, geometry_extent, has_rtree, read_rtree_entries, rebuild_rtree,
+};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_row};
 use geo_traits::GeometryTrait;
 use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Dimension;
 
-use super::contents::ContentsState;
+use super::collected_rows::CollectedRows;
+use super::contents::{ContentsState, Deferral};
 use super::primary_key::InsertStatement;
 use super::transaction::Transaction;
 use super::{
-    GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry, gpkg_geometry_bounds,
+    EncodedGeometry, GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry,
 };
 
 use crate::GpkgFeatureBatchIterator;
@@ -528,7 +531,7 @@ impl GpkgLayer {
                 column: self.primary_key.name.clone(),
             });
         }
-        let (params, bounds) = feature_params(geom, properties, None)?;
+        let (params, bounds) = feature_params(geom, properties, None);
         self.insert_and_record(params, bounds)
     }
 
@@ -569,7 +572,7 @@ impl GpkgLayer {
         }
 
         let geom = self.geom_from_geometry(geometry.into_option())?;
-        let (params, bounds) = feature_params(geom, properties, Some(id))?;
+        let (params, bounds) = feature_params(geom, properties, Some(id));
         Ok(self.execute_and_record(&self.update_sql, params, bounds)? > 0)
     }
 
@@ -620,9 +623,15 @@ impl GpkgLayer {
     ///   made, and the triggers that maintain it are absent. So, call
     ///   [`Gpkg::to_bytes()`][crate::Gpkg::to_bytes] after `bulk_write()`, not
     ///   in `f`.
-    /// - The rebuild reads every geometry of the layer, not only the ones `f`
+    /// - The rebuild covers every feature of the layer, not only the ones `f`
     ///   wrote, and holds about 45 bytes of memory per feature. For a few
     ///   changes to a large layer, the usual methods are faster.
+    /// - If the layer was empty and `f` only inserts features into it, the
+    ///   bounding boxes for the index are collected during the insertions, so
+    ///   24 bytes per feature are already held while `f` runs. Otherwise, the
+    ///   rebuild reads every geometry of the layer again. This is also the case
+    ///   if `f` changes another table or layer, or if some of its changes are
+    ///   rolled back.
     /// - On a layer without a spatial index (e.g. one created by another
     ///   tool without it), only the transaction and the update of
     ///   `gpkg_contents` at the end remain.
@@ -659,28 +668,36 @@ impl GpkgLayer {
         let tx = self.contents_state.begin(&self.conn)?;
         let trigger_sqls = drop_rtree_triggers(&tx, &self.layer_name, &self.geometry_column)?;
 
+        let has_index = !trigger_sqls.is_empty();
+        let collected_rows = if has_index {
+            CollectedRows::begin(&tx, self)?
+        } else {
+            None
+        };
         // `None` if this is nested in another `bulk_write()` of the layer, which
         // then does the rest.
-        let deferral = self.contents_state.defer(&self.layer_name);
+        let deferral = self.contents_state.defer(&self.layer_name, collected_rows);
+        let is_outermost = deferral.is_some();
 
         let value = f()?;
+        let mut changes = deferral.map(Deferral::finish).unwrap_or_default();
 
         // If SQLite has rolled back the transaction by itself, the triggers are
         // already back, and the rebuild would be committed step by step.
         if tx.is_autocommit() {
             return Err(GpkgError::TransactionRolledBack);
         }
-        let has_index = !trigger_sqls.is_empty();
         if has_index {
-            self.rebuild_index(&tx)?;
+            // The rebuild sets the exact extent, so the bounds are not needed
+            // after that.
+            let entries = std::mem::take(&mut changes).into_complete_entries(&tx, self)?;
+            self.rebuild_index(&tx, entries)?;
             for sql in &trigger_sqls {
                 tx.execute_batch(sql)?;
             }
         }
-        if let Some(deferral) = deferral {
-            // The rebuild has already set the exact extent.
-            let bounds = deferral.finish().filter(|_| !has_index);
-            self.record_change(bounds)?;
+        if is_outermost {
+            self.record_change(changes.bounds)?;
         }
         tx.commit()?;
         Ok(value)
@@ -718,18 +735,27 @@ impl GpkgLayer {
                 layer_name: self.layer_name.clone(),
             });
         }
-        self.rebuild_index(&tx)?;
+        self.rebuild_index(&tx, None)?;
         tx.commit()
     }
 
-    /// Rebuild the R-tree, and set the extent, which the rebuild computes.
-    fn rebuild_index(&self, tx: &Transaction<'_>) -> Result<()> {
-        let extent = rebuild_rtree(
-            tx,
-            &self.layer_name,
-            &self.geometry_column,
-            &self.primary_key.name,
-        )?;
+    /// Rebuild the R-tree, and set the extent. If the entries of the R-tree and
+    /// the extent are not given, read all the features for them.
+    fn rebuild_index(
+        &self,
+        tx: &Transaction<'_>,
+        entries_and_extent: Option<(Vec<Cell>, Option<Bounds>)>,
+    ) -> Result<()> {
+        let (entries, extent) = match entries_and_extent {
+            Some(entries_and_extent) => entries_and_extent,
+            None => read_rtree_entries(
+                tx,
+                &self.layer_name,
+                &self.geometry_column,
+                &self.primary_key.name,
+            )?,
+        };
+        rebuild_rtree(tx, &self.layer_name, &self.geometry_column, entries)?;
         self.set_recorded_extent(extent)
     }
 
@@ -775,7 +801,7 @@ impl GpkgLayer {
     }
 
     /// Encode the geometry. `None` is a NULL geometry.
-    fn geom_from_geometry<G>(&self, geometry: Option<G>) -> Result<Option<Vec<u8>>>
+    fn geom_from_geometry<G>(&self, geometry: Option<G>) -> Result<Option<EncodedGeometry>>
     where
         G: GeometryTrait<T = f64>,
     {
@@ -832,16 +858,15 @@ impl GpkgLayer {
 /// The parameters of the insert and update statements, and the bounds of the
 /// geometry.
 fn feature_params(
-    geom: Option<Vec<u8>>,
+    geom: Option<EncodedGeometry>,
     properties: Vec<&Value>,
     id: Option<i64>,
-) -> Result<(impl rusqlite::Params, Option<Bounds>)> {
-    let bounds = match &geom {
-        Some(geom) => gpkg_geometry_bounds(geom)?,
-        None => None,
+) -> (impl rusqlite::Params, Option<Bounds>) {
+    let (geom, bounds) = match geom {
+        Some(geom) => (Value::Geometry(geom.blob), geom.bounds),
+        None => (Value::Null, None),
     };
-    let geom = geom.map_or(Value::Null, Value::Geometry);
-    Ok((params_from_row(Some(geom), properties, id), bounds))
+    (params_from_row(Some(geom), properties, id), bounds)
 }
 
 #[cfg(test)]
@@ -852,12 +877,14 @@ pub(super) mod tests {
     use crate::conversions::geometry_type_to_str;
     use crate::gpkg::{Gpkg, GpkgLayer};
     use crate::params;
+    use crate::rtree::tests::TABLE_READS;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec};
     use geo_traits::GeometryTrait;
     use geo_types::{
         Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
         Polygon,
     };
+    use std::rc::Rc;
     use std::str::FromStr;
     use wkb::reader::{Dimension, GeometryType, Wkb};
     use wkt::Wkt;
@@ -906,7 +933,7 @@ pub(super) mod tests {
         let mut buf = Vec::new();
         wkb::writer::write_geometry(&mut buf, &geometry, &Default::default())?;
         let wkb = Wkb::try_new(&buf)?;
-        crate::gpkg::feature::wkb_to_gpkg_geometry(wkb, srs_id)
+        Ok(crate::gpkg::feature::wkb_to_gpkg_geometry(wkb, srs_id)?.blob)
     }
 
     fn assert_geometry_roundtrip<G: GeometryTrait<T = f64> + Clone>(
@@ -2171,6 +2198,504 @@ pub(super) mod tests {
         };
         assert_eq!(boxes(&layer)?, boxes(&expected)?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_keeps_the_insert_statement_only_while_it_runs() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+        let connections = Rc::strong_count(&gpkg.conn);
+
+        layer.bulk_write(|| {
+            layer.insert(Point::new(1.0, 1.0), params![1])?;
+            // The kept statement holds the connection.
+            assert_eq!(Rc::strong_count(&gpkg.conn), connections + 1);
+            assert!(!gpkg.conn.is_busy());
+
+            // Another handle, and one that was opened before the table changed.
+            let other = gpkg.get_layer("points")?;
+            other.insert(Point::new(2.0, 2.0), params![2])?;
+            gpkg.conn
+                .execute_batch("ALTER TABLE points ADD COLUMN note TEXT")?;
+            layer.insert(Point::new(3.0, 3.0), params![3])?;
+            let altered = gpkg.get_layer("points")?;
+            altered.insert(Point::new(4.0, 4.0), params![4, "note"])?;
+            layer.insert(Point::new(5.0, 5.0), params![5])?;
+
+            layer.bulk_write(|| layer.insert(Point::new(6.0, 6.0), params![6]))?;
+            assert_eq!(Rc::strong_count(&gpkg.conn), connections + 3);
+
+            // Savepoints can be rolled back while the statement is kept.
+            let undone: Result<()> = gpkg.transaction(|| {
+                layer.insert(Point::new(7.0, 7.0), params![7])?;
+                Err(GpkgError::NullGeometryValue)
+            });
+            assert!(undone.is_err());
+            Ok(())
+        })?;
+        assert_eq!(Rc::strong_count(&gpkg.conn), connections);
+        let layer = gpkg.get_layer("points")?;
+        let rows: Vec<(i64, Option<String>)> = layer
+            .features()?
+            .iter()
+            .map(|f| {
+                Ok((
+                    f.property("value").expect("value").try_into()?,
+                    f.property("note").expect("note").try_into()?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let note = Some("note".to_string());
+        assert_eq!(
+            rows,
+            [
+                (1, None),
+                (2, None),
+                (3, None),
+                (4, note),
+                (5, None),
+                (6, None)
+            ]
+        );
+        assert_eq!(rtreecheck(&layer)?, "ok");
+
+        // It is dropped when the closure fails, too.
+        let connections = Rc::strong_count(&gpkg.conn);
+        let result: Result<()> = layer.bulk_write(|| {
+            layer.insert(Point::new(8.0, 8.0), params![8, "note"])?;
+            Err(GpkgError::NullGeometryValue)
+        });
+        assert!(result.is_err());
+        assert_eq!(Rc::strong_count(&gpkg.conn), connections);
+        assert!(gpkg.conn.is_autocommit());
+        assert_eq!(feature_ids(&layer)?.len(), 6);
+        Ok(())
+    }
+
+    /// Recreate the table of the layer with other definitions of the columns, but
+    /// with the same triggers. The handle is stale after that.
+    fn redefine_table(layer: &GpkgLayer, columns: &str) -> Result<()> {
+        let triggers = triggers(layer)?;
+        let name = &layer.layer_name;
+        layer.conn.execute_batch(&format!(
+            "DROP TABLE {name}; CREATE TABLE {name} ({columns});"
+        ))?;
+        for (_, sql) in triggers {
+            layer.conn.execute_batch(&sql)?;
+        }
+        Ok(())
+    }
+
+    /// Create the layer `points` with other definitions of the columns.
+    fn redefine_points(gpkg: &Gpkg, columns: &str) -> Result<GpkgLayer> {
+        redefine_table(&create_points(gpkg, "points")?, columns)?;
+        gpkg.get_layer("points")
+    }
+
+    /// Do the same with and without `bulk_write()`, and compare the layers.
+    /// Returns how many times `bulk_write()` read the table to build the index.
+    fn compare_bulk_write(
+        setup: impl Fn(&Gpkg) -> Result<GpkgLayer>,
+        write: impl Fn(&Gpkg, &GpkgLayer) -> Result<()>,
+    ) -> Result<usize> {
+        let mut results = Vec::new();
+        for is_bulk in [false, true] {
+            let gpkg = Gpkg::open_in_memory()?;
+            // Otherwise, the row that `ON CONFLICT REPLACE` deletes stays in the
+            // index that the triggers maintain.
+            gpkg.conn.execute_batch("PRAGMA recursive_triggers = ON")?;
+            let layer = setup(&gpkg)?;
+            let reads_before = TABLE_READS.get();
+            if is_bulk {
+                layer.bulk_write(|| write(&gpkg, &layer))?;
+            } else {
+                write(&gpkg, &layer)?;
+            }
+            let reads = TABLE_READS.get() - reads_before;
+
+            assert_eq!(rtreecheck(&layer)?, "ok");
+            let rows = rtree_rows(&layer)?;
+            if is_bulk {
+                assert_eq!(recorded_extent(&layer)?, layer.extent()?);
+            }
+            // The index is also what a rebuild from the table makes.
+            layer.rebuild_spatial_index()?;
+            assert_eq!(rtree_rows(&layer)?, rows);
+            results.push((rows, feature_ids(&layer)?, reads));
+        }
+        let (bulk, one_by_one) = (results.pop().unwrap(), results.pop().unwrap());
+        assert_eq!((&bulk.0, &bulk.1), (&one_by_one.0, &one_by_one.1));
+        Ok(bulk.2)
+    }
+
+    fn insert_points(layer: &GpkgLayer, values: std::ops::Range<i64>) -> Result<()> {
+        for i in values {
+            layer.insert(Point::new(i as f64 + 0.1, -0.1 * i as f64), params![i])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_does_not_read_the_table_after_inserts_alone() -> Result<()> {
+        type Write = fn(&Gpkg, &GpkgLayer) -> Result<()>;
+        let cases: &[(&str, Write)] = &[
+            ("nothing", |_, _| Ok(())),
+            ("inserts", |_, layer| insert_points(layer, 0..200)),
+            ("geometries without bounds", |_, layer| {
+                insert_points(layer, 0..5)?;
+                layer.insert(None::<Point>, params![5])?;
+                layer.insert(Point::new(f64::NAN, f64::NAN), params![6])?;
+                layer.insert(Point::new(f64::NAN, 7.0), params![7])?;
+                insert_points(layer, 8..10)
+            }),
+            ("another handle", |gpkg, layer| {
+                insert_points(layer, 0..5)?;
+                insert_points(&gpkg.get_layer("points")?, 5..10)?;
+                insert_points(layer, 10..15)
+            }),
+            ("nested", |_, layer| {
+                insert_points(layer, 0..5)?;
+                layer.bulk_write(|| insert_points(layer, 5..10))?;
+                insert_points(layer, 10..15)
+            }),
+            ("changes of no row", |_, layer| {
+                insert_points(layer, 0..5)?;
+                assert!(!layer.update(Point::new(1.0, 1.0), params![1], 100)?);
+                assert!(!layer.delete(100)?);
+                insert_points(layer, 5..10)
+            }),
+            ("committed inner transaction", |gpkg, layer| {
+                gpkg.transaction(|| insert_points(layer, 0..5))?;
+                insert_points(layer, 5..10)
+            }),
+        ];
+        for (name, write) in cases {
+            let reads = compare_bulk_write(|gpkg| create_points(gpkg, "points"), write)?;
+            assert_eq!(reads, 0, "{name}");
+        }
+
+        // An insertion that fails doesn't change anything.
+        let reads = compare_bulk_write(
+            |gpkg| {
+                let columns = "fid INTEGER PRIMARY KEY, geom POINT, value INTEGER UNIQUE";
+                redefine_points(gpkg, columns)
+            },
+            |_, layer| {
+                insert_points(layer, 0..5)?;
+                assert!(insert_points(layer, 0..1).is_err());
+                insert_points(layer, 5..10)
+            },
+        )?;
+        assert_eq!(reads, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_reads_the_table_if_it_did_more_than_insert() -> Result<()> {
+        type Write = fn(&Gpkg, &GpkgLayer) -> Result<()>;
+        let cases: &[(&str, Write)] = &[
+            ("update", |_, layer| {
+                insert_points(layer, 0..10)?;
+                layer.update(Point::new(50.0, 50.0), params![0], 3)?;
+                insert_points(layer, 10..20)
+            }),
+            ("delete", |_, layer| {
+                insert_points(layer, 0..10)?;
+                layer.delete(10)?;
+                // This reuses the ID.
+                insert_points(layer, 10..20)
+            }),
+            ("truncate", |_, layer| {
+                insert_points(layer, 0..10)?;
+                layer.truncate()?;
+                insert_points(layer, 20..25)
+            }),
+            ("update of another handle", |gpkg, layer| {
+                insert_points(layer, 0..10)?;
+                gpkg.get_layer("points")?
+                    .update(Point::new(50.0, 50.0), params![0], 3)?;
+                Ok(())
+            }),
+            ("SQL that updates", |gpkg, layer| {
+                insert_points(layer, 0..10)?;
+                gpkg.conn.execute(
+                    "UPDATE points SET geom = (SELECT geom FROM points WHERE fid = 1) WHERE fid = 5",
+                    [],
+                )?;
+                Ok(())
+            }),
+            ("SQL that keeps the number of rows", |gpkg, layer| {
+                insert_points(layer, 0..10)?;
+                gpkg.conn.execute_batch(
+                    "INSERT INTO points (fid, geom) SELECT 100, geom FROM points WHERE fid = 1;
+                     DELETE FROM points WHERE fid = 5;",
+                )?;
+                Ok(())
+            }),
+            ("rolled back transaction", |gpkg, layer| {
+                insert_points(layer, 0..10)?;
+                let result: Result<()> = gpkg.transaction(|| {
+                    insert_points(layer, 30..35)?;
+                    Err(GpkgError::NullGeometryValue)
+                });
+                assert!(result.is_err());
+                // As many as were rolled back, and with the same IDs.
+                insert_points(layer, 10..15)
+            }),
+            ("rolled back nested bulk_write()", |_, layer| {
+                insert_points(layer, 0..10)?;
+                let result: Result<()> = layer.bulk_write(|| {
+                    insert_points(layer, 30..35)?;
+                    Err(GpkgError::NullGeometryValue)
+                });
+                assert!(result.is_err());
+                Ok(())
+            }),
+            ("rolled back update", |gpkg, layer| {
+                insert_points(layer, 0..10)?;
+                let result: Result<()> = gpkg.transaction(|| {
+                    layer.update(Point::new(50.0, 50.0), params![0], 3)?;
+                    Err(GpkgError::NullGeometryValue)
+                });
+                assert!(result.is_err());
+                Ok(())
+            }),
+            ("another table", |gpkg, layer| {
+                insert_points(layer, 0..10)?;
+                insert_points(&create_points(gpkg, "other")?, 0..5)
+            }),
+            ("change of the schema", |gpkg, layer| {
+                insert_points(layer, 0..10)?;
+                Ok(gpkg
+                    .conn
+                    .execute_batch("ALTER TABLE points ADD COLUMN note TEXT")?)
+            }),
+        ];
+        for (name, write) in cases {
+            let reads = compare_bulk_write(|gpkg| create_points(gpkg, "points"), write)?;
+            assert_eq!(reads, 1, "{name}");
+        }
+
+        // The layer has rows at the beginning.
+        let setup = |gpkg: &Gpkg| {
+            let layer = create_points(gpkg, "points")?;
+            insert_points(&layer, 100..103)?;
+            Ok(layer)
+        };
+        let reads = compare_bulk_write(setup, |_, layer| insert_points(layer, 0..10))?;
+        assert_eq!(reads, 1);
+        let reads = compare_bulk_write(setup, |_, layer| {
+            layer.truncate()?;
+            insert_points(layer, 0..10)
+        })?;
+        assert_eq!(reads, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_reads_the_table_if_it_is_another_one() -> Result<()> {
+        // As many rows as were inserted, but others. SQLite counts neither the
+        // rows of a dropped table nor those of a renamed one.
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+        insert_points(&layer, 50..60)?;
+        gpkg.conn.execute_batch(
+            "CREATE TABLE spare (fid INTEGER PRIMARY KEY, geom POINT, value INTEGER);
+             INSERT INTO spare SELECT * FROM points;",
+        )?;
+        layer.truncate()?;
+
+        let reads_before = TABLE_READS.get();
+        layer.bulk_write(|| {
+            insert_points(&layer, 0..10)?;
+            Ok(gpkg
+                .conn
+                .execute_batch("DROP TABLE points; ALTER TABLE spare RENAME TO points;")?)
+        })?;
+        assert_eq!(TABLE_READS.get() - reads_before, 1);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert_eq!(rtree_window(&layer, [50.0, 60.0, -10.0, 0.0])?.len(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_reads_the_table_if_an_insert_changed_other_rows() -> Result<()> {
+        // Triggers of the user
+        for body in [
+            "AFTER INSERT ON points WHEN new.value = 5 BEGIN
+                   UPDATE points SET geom = new.geom WHERE fid = 2;
+                 END",
+            "AFTER INSERT ON points BEGIN
+                   DELETE FROM points WHERE fid = new.fid - 3;
+                 END",
+            "BEFORE INSERT ON points WHEN new.value < 100 BEGIN
+                   INSERT INTO points (geom, value) VALUES (new.geom, new.value + 100);
+                 END",
+        ] {
+            let reads = compare_bulk_write(
+                |gpkg| {
+                    let layer = create_points(gpkg, "points")?;
+                    gpkg.conn
+                        .execute_batch(&format!("CREATE TRIGGER of_user {body}"))?;
+                    Ok(layer)
+                },
+                |_, layer| insert_points(layer, 0..10),
+            )?;
+            assert_eq!(reads, 1, "{body}");
+        }
+
+        // A trigger that adds another row for the one that it skips, so there are
+        // as many rows as calls of `insert()`. Without `bulk_write()`, the failure
+        // of `insert()` undoes this, so compare with a rebuild instead.
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+        gpkg.conn.execute_batch(
+            "CREATE TRIGGER of_user BEFORE INSERT ON points WHEN new.value = 5 BEGIN
+               INSERT INTO points (fid, geom, value) VALUES (50, new.geom, 6);
+               SELECT RAISE(IGNORE);
+             END",
+        )?;
+        let reads_before = TABLE_READS.get();
+        layer.bulk_write(|| {
+            insert_points(&layer, 0..5)?;
+            assert!(insert_points(&layer, 5..6).is_err());
+            insert_points(&layer, 7..10)
+        })?;
+        assert_eq!(TABLE_READS.get() - reads_before, 1);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        let rows = rtree_rows(&layer)?;
+        assert_eq!(rows.len(), 9);
+        layer.rebuild_spatial_index()?;
+        assert_eq!(rtree_rows(&layer)?, rows);
+
+        // The row with the same value is deleted, which SQLite doesn't count.
+        let reads = compare_bulk_write(
+            |gpkg| {
+                let columns = "fid INTEGER PRIMARY KEY, geom POINT,
+                               value INTEGER UNIQUE ON CONFLICT REPLACE";
+                redefine_points(gpkg, columns)
+            },
+            |_, layer| {
+                insert_points(layer, 0..10)?;
+                layer.insert(Point::new(50.0, 50.0), params![3])?;
+                insert_points(layer, 10..20)
+            },
+        )?;
+        assert_eq!(reads, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_reads_the_table_if_the_primary_key_is_not_the_rowid() -> Result<()> {
+        let columns = "geom POINT, value INTEGER, fid INT PRIMARY KEY DEFAULT 5";
+        let write = |_: &Gpkg, layer: &GpkgLayer| insert_points(layer, 0..1);
+        let reads = compare_bulk_write(|gpkg| redefine_points(gpkg, columns), write)?;
+        assert_eq!(reads, 1);
+
+        // The handle was opened when the key was still the rowid. The ID that it
+        // returns is wrong, but the index must not be.
+        let gpkg = Gpkg::open_in_memory()?;
+        let stale = create_points(&gpkg, "points")?;
+        redefine_table(&stale, columns)?;
+        assert_eq!(triggers(&stale)?.len(), 7);
+        let reads_before = TABLE_READS.get();
+        stale.bulk_write(|| insert_points(&stale, 0..1))?;
+        assert_eq!(TABLE_READS.get() - reads_before, 1);
+        assert_eq!(rtreecheck(&stale)?, "ok");
+        let ids: Vec<i64> = rtree_rows(&stale)?.iter().map(|row| row.0).collect();
+        assert_eq!(ids, [5]);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_reads_the_table_if_a_stale_handle_has_another_primary_key() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let stale = redefine_points(
+            &gpkg,
+            "code INT PRIMARY KEY DEFAULT 70, geom POINT, value INTEGER",
+        )?;
+        redefine_table(
+            &stale,
+            "fid INTEGER PRIMARY KEY, geom POINT, value INTEGER, code INT DEFAULT 70",
+        )?;
+        let layer = gpkg.get_layer("points")?;
+
+        let reads_before = TABLE_READS.get();
+        layer.bulk_write(|| {
+            // The handle returns what it takes for the primary key.
+            assert_eq!(stale.insert(Point::new(1.0, 1.0), params![1])?, 70);
+            Ok(())
+        })?;
+        assert_eq!(TABLE_READS.get() - reads_before, 1);
+        let ids: Vec<i64> = rtree_rows(&layer)?.iter().map(|row| row.0).collect();
+        assert_eq!(ids, [1]);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_of_two_layers_builds_both_indexes() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let expected = create_points(&gpkg, "expected")?;
+        insert_points(&expected, 0..100)?;
+
+        let outer = create_points(&gpkg, "outer")?;
+        let inner = create_points(&gpkg, "inner")?;
+        let reads_before = TABLE_READS.get();
+        outer.bulk_write(|| {
+            insert_points(&outer, 0..50)?;
+            inner.bulk_write(|| insert_points(&inner, 0..100))?;
+            assert_eq!(TABLE_READS.get() - reads_before, 0);
+            insert_points(&outer, 50..100)
+        })?;
+        assert_eq!(TABLE_READS.get() - reads_before, 1);
+        for layer in [&outer, &inner] {
+            assert_eq!(rtreecheck(layer)?, "ok");
+            assert_eq!(rtree_rows(layer)?, rtree_rows(&expected)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_spatial_index_always_reads_the_table() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+        layer.bulk_write(|| {
+            insert_points(&layer, 0..10)?;
+            let reads_before = TABLE_READS.get();
+            // There is no index to rebuild while `bulk_write()` is running.
+            assert!(layer.rebuild_spatial_index().is_err());
+            assert_eq!(TABLE_READS.get(), reads_before);
+            Ok(())
+        })?;
+        let rows = rtree_rows(&layer)?;
+        let reads_before = TABLE_READS.get();
+        layer.rebuild_spatial_index()?;
+        assert_eq!(TABLE_READS.get() - reads_before, 1);
+        assert_eq!(rtree_rows(&layer)?, rows);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_fails_if_the_layer_is_deleted_in_it() -> Result<()> {
+        for recreates in [false, true] {
+            let gpkg = Gpkg::open_in_memory()?;
+            let layer = create_points(&gpkg, "points")?;
+            let result = layer.bulk_write(|| {
+                insert_points(&layer, 0..10)?;
+                gpkg.delete_layer("points")?;
+                if recreates {
+                    insert_points(&create_points(&gpkg, "points")?, 0..10)?;
+                }
+                Ok(())
+            });
+            assert!(result.is_err());
+            // Everything is as before.
+            assert!(feature_ids(&layer)?.is_empty());
+            assert_eq!(triggers(&layer)?.len(), 7);
+            assert_eq!(rtreecheck(&layer)?, "ok");
+        }
         Ok(())
     }
 

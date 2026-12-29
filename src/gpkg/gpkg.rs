@@ -8,13 +8,13 @@ use crate::ogc_sql::{
     SQL_DELETE_GPKGEXT_RELATIONS, SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
     SQL_INSERT_GPKG_CONTENTS_TILES, SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_INSERT_GPKG_TILE_MATRIX,
     SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
-    SQL_LIST_TILE_PYRAMIDS, SQL_PRIMARY_KEY_SOURCE, SQL_RTREE_TRIGGER_EXISTS,
-    SQL_SELECT_GEOMETRY_COLUMN_META, SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE,
-    SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_REGISTERED_TABLE,
-    SQL_TABLE_COLUMNS, ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql,
-    initialize_gpkg, initialize_gpkg_if_empty, is_view, register_extension, rtree_name,
-    sql_create_table, sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers,
-    sql_delete_rows_of_table, sql_drop_table, table_exists,
+    SQL_LIST_TILE_PYRAMIDS, SQL_RTREE_TRIGGER_EXISTS, SQL_SELECT_GEOMETRY_COLUMN_META,
+    SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE, SQL_SELECT_GPKG_TILE_MATRIX,
+    SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_REGISTERED_TABLE, SQL_TABLE_COLUMNS,
+    ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql, initialize_gpkg,
+    initialize_gpkg_if_empty, is_view, register_extension, rtree_name, sql_create_table,
+    sql_create_tile_pyramid_table, sql_create_tile_pyramid_triggers, sql_delete_rows_of_table,
+    sql_drop_table, table_exists,
 };
 #[cfg(feature = "arrow")]
 use crate::ogc_sql::{SQL_INSERT_EPSG_SRS_WITH_WKT2, ensure_crs_wkt_extension};
@@ -352,7 +352,7 @@ impl Gpkg {
 
         let insert_statement = InsertStatement::new(
             GpkgLayer::build_insert_sql(layer_name, &geometry_column, &other_columns),
-            self.primary_key_source(layer_name)?,
+            PrimaryKeySource::of(&self.conn, layer_name)?,
             &primary_key.name,
         );
         let update_sql = GpkgLayer::build_update_sql(
@@ -737,7 +737,7 @@ impl Gpkg {
 
         let insert_statement = InsertStatement::new(
             GpkgAttributeTable::build_insert_sql(table_name, &other_columns),
-            self.primary_key_source(table_name)?,
+            PrimaryKeySource::of(&self.conn, table_name)?,
             &primary_key.name,
         );
         let update_sql =
@@ -1150,19 +1150,6 @@ impl Gpkg {
             .ok_or_else(|| GpkgError::TableNotFound {
                 table_name: table_name.to_string(),
             })
-    }
-
-    /// Look up where the primary key of an inserted row comes from.
-    fn primary_key_source(&self, table_name: &str) -> Result<PrimaryKeySource> {
-        let (is_rowid, has_default) = self
-            .conn
-            .prepare_cached(SQL_PRIMARY_KEY_SOURCE)?
-            .query_row([table_name], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(match (is_rowid, has_default) {
-            (true, _) => PrimaryKeySource::RowId,
-            (false, true) => PrimaryKeySource::Default,
-            (false, false) => PrimaryKeySource::Unassigned,
-        })
     }
 
     /// Resolve the columns of a table and map their declared types. Returns the primary key, and the
