@@ -5,6 +5,7 @@ use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
 };
 use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
+use geoarrow_schema::WkbType;
 
 use crate::error::{GpkgError, Result};
 use crate::gpkg::gpkg_geometry_to_wkb_bytes;
@@ -24,21 +25,28 @@ pub(super) enum ArrayBuilder {
 }
 
 impl ArrayBuilder {
-    /// Create a builder for a property column.
+    /// Create a builder for a column.
     ///
-    /// A geometry becomes a plain BLOB, because the CRS is not known here. Use
-    /// [`ArrayBuilder::Geometry`] to get WKB.
-    pub(super) fn new(column_type: ColumnType, capacity: usize) -> Self {
+    /// `wkb_type` is the type to build a geometry column as. If it is `None`, a geometry becomes a
+    /// plain BLOB.
+    pub(super) fn new(
+        column_type: ColumnType,
+        wkb_type: Option<&WkbType>,
+        capacity: usize,
+    ) -> Self {
         let string_builder = || StringBuilder::with_capacity(capacity, 8 * capacity);
-        match column_type {
-            ColumnType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
-            ColumnType::Varchar | ColumnType::Date | ColumnType::Datetime => {
+        match (column_type, wkb_type) {
+            (ColumnType::Geometry, Some(wkb_type)) => {
+                Self::Geometry(super::wkb_builder(wkb_type, capacity))
+            }
+            (ColumnType::Boolean, _) => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
+            (ColumnType::Varchar | ColumnType::Date | ColumnType::Datetime, _) => {
                 Self::Varchar(string_builder())
             }
-            ColumnType::Other => Self::Other(string_builder()),
-            ColumnType::Double => Self::Double(Float64Builder::with_capacity(capacity)),
-            ColumnType::Integer => Self::Integer(Int64Builder::with_capacity(capacity)),
-            ColumnType::Blob | ColumnType::Geometry => {
+            (ColumnType::Other, _) => Self::Other(string_builder()),
+            (ColumnType::Double, _) => Self::Double(Float64Builder::with_capacity(capacity)),
+            (ColumnType::Integer, _) => Self::Integer(Int64Builder::with_capacity(capacity)),
+            (ColumnType::Blob, _) | (ColumnType::Geometry, None) => {
                 Self::Blob(BinaryBuilder::with_capacity(capacity, 8 * capacity))
             }
         }

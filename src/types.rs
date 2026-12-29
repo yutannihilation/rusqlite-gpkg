@@ -1096,7 +1096,7 @@ impl<'a> TryFrom<&'a Value> for Wkb<'a> {
     }
 }
 
-// When inserting, geom is a owned value, while the rest are borrowed value.
+// When inserting or updating, geom and id are owned values, while the rest are borrowed values.
 // This is a utility to handle these transparently.
 enum SqlParam<'a> {
     Owned(Value),
@@ -1123,6 +1123,18 @@ where
 {
     let params = std::iter::once(SqlParam::Owned(geom.map_or(Value::Null, Value::Geometry)))
         .chain(properties.into_iter().map(SqlParam::Borrowed))
+        .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
+    rusqlite::params_from_iter(params)
+}
+
+/// The same as [`params_from_geom_and_properties`], for a table without a geometry column.
+pub(crate) fn params_from_properties<'p, P>(properties: P, id: Option<i64>) -> impl rusqlite::Params
+where
+    P: IntoIterator<Item = &'p Value>,
+{
+    let params = properties
+        .into_iter()
+        .map(SqlParam::Borrowed)
         .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
     rusqlite::params_from_iter(params)
 }

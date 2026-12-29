@@ -3,7 +3,7 @@ use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     RowRange, sql_delete_all, sql_insert_row, sql_select_attribute_rows, sql_update_row,
 };
-use crate::types::ColumnSpec;
+use crate::types::{ColumnSpec, params_from_properties};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -182,32 +182,6 @@ fn row_to_attribute_row(
         properties,
         property_index_by_name: property_index_by_name.clone(),
     })
-}
-
-fn params_from_properties<'p, P>(properties: P, id: Option<i64>) -> impl rusqlite::Params
-where
-    P: IntoIterator<Item = &'p Value>,
-{
-    let params = properties
-        .into_iter()
-        .map(SqlParam::Borrowed)
-        .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
-    rusqlite::params_from_iter(params)
-}
-
-enum SqlParam<'a> {
-    Owned(Value),
-    Borrowed(&'a Value),
-}
-
-impl<'a> rusqlite::ToSql for SqlParam<'a> {
-    #[inline]
-    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
-        match self {
-            SqlParam::Owned(value) => value.to_sql(a),
-            SqlParam::Borrowed(value) => value.to_sql(a),
-        }
-    }
 }
 
 #[cfg(test)]

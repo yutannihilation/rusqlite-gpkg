@@ -75,10 +75,6 @@ impl<'a> GpkgLayerReader<'a> {
 
     /// See [`GpkgLayer::features_batch()`].
     pub fn features_batch(&self, batch_size: u32) -> Result<GpkgFeatureBatchIterator<'a>> {
-        if batch_size == 0 {
-            return Err(GpkgError::InvalidBatchSize);
-        }
-
         let query = PagedQuery::new(&self.layer.conn, batch_size, |range| self.select_sql(range))?;
         Ok(GpkgFeatureBatchIterator {
             query,

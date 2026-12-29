@@ -1031,6 +1031,7 @@ pub(crate) fn sql_select_tile_indices(table: &str) -> String {
     )
 }
 
+/// Check whether a table (or view) exists in the database.
 pub(crate) fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
     conn.prepare_cached(SQL_TABLE_EXISTS)?
         .query_row([table], |row| row.get(0))

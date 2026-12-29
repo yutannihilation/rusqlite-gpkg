@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{GpkgError, Result};
 use crate::ogc_sql::RowRange;
 use rusqlite::types::Value;
 
@@ -16,6 +16,8 @@ pub(crate) struct PagedQuery<'a> {
 
 impl<'a> PagedQuery<'a> {
     /// `build_sql` returns the `SELECT` statement for a range of rows.
+    ///
+    /// This returns [`GpkgError::InvalidBatchSize`] if `page_size` is zero.
     pub(crate) fn new<F>(
         conn: &'a rusqlite::Connection,
         page_size: u32,
@@ -24,6 +26,10 @@ impl<'a> PagedQuery<'a> {
     where
         F: Fn(RowRange) -> String,
     {
+        if page_size == 0 {
+            return Err(GpkgError::InvalidBatchSize);
+        }
+
         // The first page needs its own statement, because the key can be of any
         // type, and there is no value that sorts before all the others.
         Ok(Self {

@@ -53,6 +53,7 @@
 mod array_builder;
 pub mod attribute_reader;
 pub mod attribute_writer;
+mod batch_reader;
 pub mod reader;
 pub mod writer;
 
