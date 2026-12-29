@@ -18,6 +18,7 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    if: github.repository == 'yutannihilation/rusqlite-gpkg'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
