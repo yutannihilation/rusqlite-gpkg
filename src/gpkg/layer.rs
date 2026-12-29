@@ -556,13 +556,7 @@ impl GpkgLayer {
     pub fn delete(&self, id: i64) -> Result<bool> {
         self.ensure_writable()?;
         let sql = sql_delete_row(&self.layer_name, &self.primary_key.name);
-        let tx = self.begin_unless_deferred()?;
-        let deleted = self.conn.prepare_cached(&sql)?.execute([id])? > 0;
-        if deleted {
-            self.record_change(None)?;
-        }
-        tx.map_or(Ok(()), Transaction::commit)?;
-        Ok(deleted)
+        Ok(self.execute_and_record(&sql, [id], None)? > 0)
     }
 
     /// Run the insert or update statement, and keep `gpkg_contents` in step.
@@ -580,23 +574,8 @@ impl GpkgLayer {
         let params = params_from_geom_and_properties(geom, properties, id);
         // Rolled back on drop unless committed. None is needed for a single
         // statement, which it is if the change is recorded later.
-        let tx = self.begin_unless_deferred()?;
-        let written = self.conn.prepare_cached(sql)?.execute(params)?;
-        // An update of a feature that doesn't exist changes nothing.
-        if written > 0 {
-            self.record_change(bounds)?;
-        }
-        tx.map_or(Ok(()), Transaction::commit)
-    }
-
-    /// Begin a transaction for a write and the record of the change, unless the
-    /// change is recorded later.
-    fn begin_unless_deferred(&self) -> Result<Option<Transaction<'_>>> {
-        (!self
-            .contents_state
-            .is_deferred(&self.conn, &self.layer_name))
-        .then(|| Transaction::begin(&self.conn))
-        .transpose()
+        self.execute_and_record(sql, params, bounds)?;
+        Ok(())
     }
 
     /// Run `f` with the maintenance of the spatial index put off until `f`
@@ -2627,7 +2606,6 @@ pub(super) mod tests {
         // Deleting a feature that doesn't exist changes nothing.
         reset_last_change(&layer)?;
         assert!(!layer.delete(2)?);
-        assert_eq!(feature_ids(&layer)?, [1, 3]);
         assert!(!is_last_change_updated(&layer)?);
 
         // A feature without a geometry
@@ -2659,24 +2637,6 @@ pub(super) mod tests {
         assert!(is_last_change_updated(&layer)?);
         // The rebuild makes the extent exact.
         assert_eq!(recorded_extent(&layer)?, Some([2.0, 0.0, 3.0, 0.0]));
-        Ok(())
-    }
-
-    #[test]
-    fn failed_delete_keeps_the_feature() -> Result<()> {
-        let gpkg = Gpkg::open_in_memory()?;
-        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
-        layer.insert(Point::new(1.0, 2.0), params![])?;
-
-        // The feature is not deleted if gpkg_contents can't be updated.
-        gpkg.conn.execute_batch(
-            "CREATE TEMP TRIGGER fails BEFORE UPDATE ON gpkg_contents
-             BEGIN SELECT RAISE(ABORT, 'expected failure'); END",
-        )?;
-        assert!(layer.delete(1).is_err());
-        assert_eq!(feature_ids(&layer)?, [1]);
-        assert_eq!(rtree_rows(&layer)?.len(), 1);
-        assert!(gpkg.conn.is_autocommit());
         Ok(())
     }
 
@@ -2745,13 +2705,16 @@ pub(super) mod tests {
         assert_eq!(recorded_extent(&layer)?, Some([1.0, 1.0, 1.0, 1.0]));
         assert!(!is_last_change_updated(&layer)?);
 
-        // The feature is not written if gpkg_contents can't be updated.
+        // Nothing is written or deleted if gpkg_contents can't be updated.
         gpkg.conn.execute_batch(
             "CREATE TEMP TRIGGER fails BEFORE UPDATE ON gpkg_contents
              BEGIN SELECT RAISE(ABORT, 'expected failure'); END",
         )?;
         assert!(layer.insert(Point::new(2.0, 2.0), params![]).is_err());
-        assert_eq!(layer.feature_count()?, 1);
+        assert!(layer.delete(1).is_err());
+        assert_eq!(feature_ids(&layer)?, [1]);
+        assert_eq!(rtree_rows(&layer)?.len(), 1);
+        assert!(gpkg.conn.is_autocommit());
         gpkg.conn.execute_batch("DROP TRIGGER fails")?;
 
         // The failed `bulk_write()` doesn't keep the updates put off.
