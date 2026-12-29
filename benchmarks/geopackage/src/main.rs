@@ -166,9 +166,7 @@ fn write_all(
                 .column(ColumnSpec::new(COLUMNS[0], ColumnType::Integer))
                 .column(ColumnSpec::new(COLUMNS[1], ColumnType::Double))
                 .column(ColumnSpec::new(COLUMNS[2], ColumnType::Text(None)))
-                .geometry(
-                    GeometrySpec::new(geometry_type, SRS_ID).column_name(GEOMETRY_COLUMN),
-                ),
+                .geometry(GeometrySpec::new(geometry_type, SRS_ID).column_name(GEOMETRY_COLUMN)),
         )
         .expect("create_layer");
     let (batch_size, options) = commit.options();
