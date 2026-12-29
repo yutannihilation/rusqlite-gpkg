@@ -95,12 +95,13 @@ From a `Gpkg`, you can discover or create content:
 
 Feature layers:
 - `list_layers()` returns the feature layer names.
-- `get_layer(name)` loads a `GpkgLayer` by name.
+- `get_layer(name)` loads a `GpkgLayer` by name. Layers defined as SQL views are not supported.
 - `create_layer(...)` creates a new feature layer and returns a `GpkgLayer`.
 
 Attribute tables:
 - `list_attribute_tables()` returns the attribute table names.
-- `get_attribute_table(name)` loads a `GpkgAttributeTable` by name.
+- `get_attribute_table(name)` loads a `GpkgAttributeTable` by name. Attribute tables defined as SQL
+  views are not supported.
 - `create_attribute_table(...)` creates a new attribute table and returns a `GpkgAttributeTable`.
 
 Tile pyramids:
@@ -282,6 +283,11 @@ layer.insert(None::<Point>, params![1.0_f64, 2_i64])?;
 
 `GpkgFeature::geometry()` returns `GpkgError::NullGeometryValue` for such a
 feature.
+
+The geometry must be of the type and the dimension of the layer. For example, a
+`LineString` or a `POINT Z` cannot be written to a layer created with
+`GeometryType::Point` and `DimensionSpec::xy()`. To mix them, create the layer with
+`GeometryTypeSpec::Any`, or with optional Z and M (`DimensionSpec::from_zm(2, 2)`).
 
 When programmatically constructing parameters, build an iterator of `&Value`
 from owned values:

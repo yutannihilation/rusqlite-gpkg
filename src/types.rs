@@ -96,6 +96,8 @@ pub enum AxisRequirement {
 /// whole layer, so Z and M can also be optional. In that case, geometries of
 /// different dimensions can be mixed in the layer; use `Wkb::dimension()` to get
 /// the dimension of each geometry.
+///
+/// [`GpkgLayer::insert()`](crate::GpkgLayer::insert) and `update()` check this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DimensionSpec {
     z: AxisRequirement,
@@ -143,6 +145,40 @@ impl DimensionSpec {
     /// Return the `z` and `m` values of `gpkg_geometry_columns`.
     pub fn to_zm(&self) -> (i8, i8) {
         (self.z.into(), self.m.into())
+    }
+
+    /// Whether a layer of this dimension can have a geometry of the given one.
+    pub(crate) fn allows(&self, dimension: Dimension) -> bool {
+        let (has_z, has_m) = match dimension {
+            Dimension::Xy => (false, false),
+            Dimension::Xyz => (true, false),
+            Dimension::Xym => (false, true),
+            Dimension::Xyzm => (true, true),
+        };
+        self.z.allows(has_z) && self.m.allows(has_m)
+    }
+
+    /// The requirements in words, for error messages.
+    pub(crate) fn describe(&self) -> String {
+        format!("Z is {} and M is {}", self.z.as_str(), self.m.as_str())
+    }
+}
+
+impl AxisRequirement {
+    fn allows(self, has_value: bool) -> bool {
+        match self {
+            AxisRequirement::Prohibited => !has_value,
+            AxisRequirement::Mandatory => has_value,
+            AxisRequirement::Optional => true,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            AxisRequirement::Prohibited => "prohibited",
+            AxisRequirement::Mandatory => "mandatory",
+            AxisRequirement::Optional => "optional",
+        }
     }
 }
 
@@ -194,8 +230,9 @@ impl TryFrom<DimensionSpec> for Dimension {
 /// different types can be mixed in the layer; use `Wkb::geometry_type()` to get
 /// the type of each geometry.
 ///
-/// This crate does not check that the geometries of a layer have the declared
-/// type.
+/// [`GpkgLayer::insert()`](crate::GpkgLayer::insert) and `update()` check this. When
+/// reading, the types are not checked, so a file written by another tool can have
+/// others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeometryTypeSpec {
     /// Geometries of any type (`GEOMETRY`).

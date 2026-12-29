@@ -1,15 +1,19 @@
 use crate::types::{ColumnType, GeometryTypeSpec};
+use geo_traits::GeometryTrait;
 
 /// The geometry type name for a new layer. `None` for `GeometryTypeSpec::Other`,
 /// which does not tell the name.
 #[inline]
 pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> Option<&'static str> {
-    let geometry_type = match geometry_type {
-        GeometryTypeSpec::Any => return Some("GEOMETRY"),
-        GeometryTypeSpec::Only(geometry_type) => geometry_type,
-        GeometryTypeSpec::Other => return None,
-    };
-    Some(match geometry_type {
+    match geometry_type {
+        GeometryTypeSpec::Any => Some("GEOMETRY"),
+        GeometryTypeSpec::Only(geometry_type) => Some(geometry_type_name(geometry_type)),
+        GeometryTypeSpec::Other => None,
+    }
+}
+
+pub(crate) fn geometry_type_name(geometry_type: wkb::reader::GeometryType) -> &'static str {
+    match geometry_type {
         wkb::reader::GeometryType::GeometryCollection => "GEOMETRYCOLLECTION",
         wkb::reader::GeometryType::Point => "POINT",
         wkb::reader::GeometryType::LineString => "LINESTRING",
@@ -18,7 +22,28 @@ pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> Option<&'
         wkb::reader::GeometryType::MultiLineString => "MULTILINESTRING",
         wkb::reader::GeometryType::MultiPolygon => "MULTIPOLYGON",
         _ => unreachable!(),
-    })
+    }
+}
+
+/// The type as which `wkb::writer` encodes the geometry. WKB has no type for a
+/// line, a rectangle, and a triangle.
+#[inline]
+pub(crate) fn encoded_geometry_type<G>(geometry: &G) -> wkb::reader::GeometryType
+where
+    G: GeometryTrait<T = f64>,
+{
+    use geo_traits::GeometryType as GeoType;
+    use wkb::reader::GeometryType;
+
+    match geometry.as_type() {
+        GeoType::Point(_) => GeometryType::Point,
+        GeoType::LineString(_) | GeoType::Line(_) => GeometryType::LineString,
+        GeoType::Polygon(_) | GeoType::Rect(_) | GeoType::Triangle(_) => GeometryType::Polygon,
+        GeoType::MultiPoint(_) => GeometryType::MultiPoint,
+        GeoType::MultiLineString(_) => GeometryType::MultiLineString,
+        GeoType::MultiPolygon(_) => GeometryType::MultiPolygon,
+        GeoType::GeometryCollection(_) => GeometryType::GeometryCollection,
+    }
 }
 
 /// Map a geometry type name to a geometry type. An unknown one is not an error,

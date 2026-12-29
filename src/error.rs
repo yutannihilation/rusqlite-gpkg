@@ -1,6 +1,11 @@
 use std::error::Error;
 use std::fmt;
 
+use wkb::reader::{Dimension, GeometryType};
+
+use crate::conversions::geometry_type_name;
+use crate::types::DimensionSpec;
+
 /// Crate error type for GeoPackage operations.
 ///
 /// New variants can be added in any release, so a `match` on this needs a wildcard arm.
@@ -37,6 +42,16 @@ pub enum GpkgError {
     InvalidAxisRequirement { value: i8 },
     /// A `DimensionSpec` with optional Z or M cannot be converted to a single `Dimension`.
     InvalidDimension { z: i8, m: i8 },
+    /// The geometry is not of the type that the layer declares.
+    GeometryTypeMismatch {
+        expected: GeometryType,
+        actual: GeometryType,
+    },
+    /// The geometry has a Z or M value that the layer prohibits, or lacks one that is mandatory.
+    GeometryDimensionMismatch {
+        expected: DimensionSpec,
+        actual: Dimension,
+    },
     /// Property count did not match the layer schema.
     InvalidPropertyCount { expected: usize, got: usize },
     /// The batch size of a batched reader (e.g., `features_batch()`) is zero.
@@ -96,8 +111,8 @@ pub enum GpkgError {
     /// Attempted to use a tile pyramid method (e.g., `get_tile_pyramid()`) on a table that is
     /// not a tile pyramid (use `get_layer()` or `get_attribute_table()` instead).
     NotATilePyramid { table_name: String },
-    /// The content is an SQL view, but the called method changes tables only (e.g.,
-    /// `delete_tile_pyramid()` on a tile pyramid defined as a view).
+    /// The content is an SQL view, but the called method supports tables only (e.g., `get_layer()`
+    /// on a layer defined as a view, or `delete_tile_pyramid()` on such a tile pyramid).
     NotATable { table_name: String },
     /// Table has a `data_type` in `gpkg_contents` that the called method does not support
     /// (e.g., `get_layer()` on a table of `"tiles"`), or that this crate does not support at all.
@@ -204,6 +219,23 @@ impl fmt::Display for GpkgError {
                     "geometry dimension cannot be represented as a single `Dimension` (z={z}, m={m})"
                 )
             }
+            Self::GeometryTypeMismatch { expected, actual } => write!(
+                f,
+                "cannot write a geometry of type {} to a layer of type {}",
+                geometry_type_name(*actual),
+                geometry_type_name(*expected)
+            ),
+            Self::GeometryDimensionMismatch { expected, actual } => write!(
+                f,
+                "cannot write a geometry of dimension {} to a layer where {}",
+                match actual {
+                    Dimension::Xy => "XY",
+                    Dimension::Xyz => "XYZ",
+                    Dimension::Xym => "XYM",
+                    Dimension::Xyzm => "XYZM",
+                },
+                expected.describe()
+            ),
             Self::InvalidPropertyCount { expected, got } => {
                 write!(f, "invalid property count: expected {expected}, got {got}")
             }
@@ -300,7 +332,7 @@ impl fmt::Display for GpkgError {
             Self::NotATable { table_name } => {
                 write!(
                     f,
-                    "'{table_name}' is a view, not a table; this method only changes tile pyramids stored as tables"
+                    "'{table_name}' is a view, not a table; this method does not support views"
                 )
             }
             Self::InvalidTileMatrixSet { reason } => {
@@ -443,5 +475,33 @@ impl From<geoarrow_schema::error::GeoArrowError> for GpkgError {
 impl From<image::ImageError> for GpkgError {
     fn from(err: image::ImageError) -> Self {
         Self::Image(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GpkgError;
+    use crate::types::DimensionSpec;
+    use wkb::reader::{Dimension, GeometryType};
+
+    #[test]
+    fn describes_geometry_mismatches() {
+        let err = GpkgError::GeometryTypeMismatch {
+            expected: GeometryType::Point,
+            actual: GeometryType::MultiPoint,
+        };
+        assert_eq!(
+            err.to_string(),
+            "cannot write a geometry of type MULTIPOINT to a layer of type POINT"
+        );
+
+        let err = GpkgError::GeometryDimensionMismatch {
+            expected: DimensionSpec::xym(),
+            actual: Dimension::Xy,
+        };
+        assert_eq!(
+            err.to_string(),
+            "cannot write a geometry of dimension XY to a layer where Z is prohibited and M is mandatory"
+        );
     }
 }

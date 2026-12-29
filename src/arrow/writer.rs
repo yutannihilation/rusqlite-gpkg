@@ -549,6 +549,7 @@ mod tests {
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
     use crate::gpkg::{Gpkg, raw_wkb};
+    use crate::params;
     use geoarrow_schema::{
         BoxType, CoordType, Crs, GeoArrowType, GeometryCollectionType, GeometryType,
         LineStringType, MultiLineStringType, MultiPointType, MultiPolygonType, PointType,
@@ -1589,6 +1590,40 @@ mod tests {
         // Z must become optional although it already did once.
         writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
         assert_layer_dimensions(&gpkg, "points", (2, 0), &[Dimension::Xy, Dimension::Xyz])
+    }
+
+    #[test]
+    fn open_layer_follows_z_made_optional_by_writer() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        writer.write(&make_wkt_batch(&["POINT (1 2)"]))?;
+
+        let layer = gpkg.get_layer("points")?;
+        let point_z = Wkt::<f64>::from_str("POINT Z (3 4 5)").unwrap();
+        let point_m = Wkt::<f64>::from_str("POINT M (3 4 5)").unwrap();
+        let is_rejected = |result: Result<()>, zm| {
+            matches!(
+                result,
+                Err(GpkgError::GeometryDimensionMismatch { expected, .. })
+                    if expected.to_zm() == zm
+            )
+        };
+        assert!(is_rejected(layer.insert(&point_z, params![]), (0, 0)));
+
+        // Z is prohibited again if the change is rolled back.
+        let result: Result<()> = layer.bulk_write(|| {
+            writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+            layer.insert(&point_z, params![])?;
+            Err(GpkgError::ReadOnly)
+        });
+        assert!(matches!(result, Err(GpkgError::ReadOnly)));
+        assert!(is_rejected(layer.insert(&point_z, params![]), (0, 0)));
+
+        writer.write(&make_wkt_batch(&["POINT Z (3 4 5)"]))?;
+        layer.insert(&point_z, params![])?;
+        layer.update(&point_z, params![], 1)?;
+        assert!(is_rejected(layer.insert(&point_m, params![]), (2, 0)));
+        assert_layer_dimensions(&gpkg, "points", (2, 0), &[Dimension::Xyz; 3])
     }
 
     fn coords(values: &[f64]) -> Vec<u8> {

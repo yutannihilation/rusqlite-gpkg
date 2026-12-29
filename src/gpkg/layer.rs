@@ -1,14 +1,17 @@
 use crate::Value;
 use crate::bounds::Bounds;
+use crate::conversions::encoded_geometry_type;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    sql_count_rows, sql_delete_all, sql_delete_row, sql_insert_row, sql_update_row,
+    SQL_SELECT_GEOMETRY_COLUMN_META, sql_count_rows, sql_delete_all, sql_delete_row,
+    sql_insert_row, sql_update_row,
 };
 use crate::rtree::{drop_rtree_triggers, geometry_extent, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_row};
 use geo_traits::GeometryTrait;
 use std::collections::HashMap;
 use std::rc::Rc;
+use wkb::reader::Dimension;
 
 use super::contents::ContentsState;
 use super::transaction::Transaction;
@@ -67,6 +70,10 @@ impl GpkgLayer {
     }
 
     /// Whether the geometries of the layer have Z and M values.
+    ///
+    /// This is as of when the layer was opened. `ArrowGpkgWriter` can make Z and M
+    /// optional later, which [`insert()`](Self::insert) and
+    /// [`update()`](Self::update) take into account.
     pub fn geometry_dimension(&self) -> DimensionSpec {
         self.geometry_dimension
     }
@@ -455,6 +462,13 @@ impl GpkgLayer {
     /// as a NULL geometry, for which [`GpkgFeature::geometry()`] returns
     /// [`GpkgError::NullGeometryValue`].
     ///
+    /// The geometry must be of the type and the dimension that the layer declares.
+    /// Otherwise, this returns [`GpkgError::GeometryTypeMismatch`] or
+    /// [`GpkgError::GeometryDimensionMismatch`]. A layer of
+    /// [`GeometryTypeSpec::Any`] or [`GeometryTypeSpec::Other`] accepts any type, and
+    /// one whose Z or M is optional (see [`DimensionSpec::from_zm()`]) accepts
+    /// geometries with and without it.
+    ///
     /// The ID of the feature is assigned by SQLite. If the primary key is not
     /// declared as `INTEGER PRIMARY KEY`, SQLite doesn't do so, and this returns
     /// [`GpkgError::PrimaryKeyNotAssigned`].
@@ -508,7 +522,13 @@ impl GpkgLayer {
     /// Update the feature with geometry and ordered property values.
     ///
     /// The geometry can be an `Option`, as in [`insert()`][Self::insert]. `None`
-    /// sets the geometry to NULL; it does not keep the current one.
+    /// sets the geometry to NULL; it does not keep the current one. As in `insert()`,
+    /// the type and the dimension of the geometry must be the ones of the layer.
+    ///
+    /// This also applies to a geometry that is already in the layer. A file written
+    /// by another tool can have a feature whose geometry doesn't match the layer. To
+    /// change only the properties of such a feature, use SQL, because this method
+    /// always writes the geometry as well.
     ///
     /// Example:
     /// ```no_run
@@ -768,8 +788,50 @@ impl GpkgLayer {
         self.ensure_writable()?;
 
         geometry
-            .map(|geometry| geometry_to_gpkg_geometry(&geometry, self.srs_id))
+            .map(|geometry| {
+                self.check_geometry(&geometry)?;
+                geometry_to_gpkg_geometry(&geometry, self.srs_id)
+            })
             .transpose()
+    }
+
+    /// Check that the layer allows the type and the dimension of the geometry.
+    ///
+    /// This doesn't visit the coordinates, so the cost doesn't depend on the size
+    /// of the geometry.
+    fn check_geometry<G>(&self, geometry: &G) -> Result<()>
+    where
+        G: GeometryTrait<T = f64>,
+    {
+        let actual = encoded_geometry_type(geometry);
+        if let GeometryTypeSpec::Only(expected) = self.geometry_type
+            && expected != actual
+        {
+            return Err(GpkgError::GeometryTypeMismatch { expected, actual });
+        }
+
+        let actual = Dimension::try_from(geometry.dim())?;
+        if self.geometry_dimension.allows(actual) {
+            return Ok(());
+        }
+        // `ArrowGpkgWriter` may have made Z or M optional since this layer was opened.
+        let expected = self.recorded_dimension()?;
+        if expected.allows(actual) {
+            return Ok(());
+        }
+        Err(GpkgError::GeometryDimensionMismatch { expected, actual })
+    }
+
+    /// The dimension currently in `gpkg_geometry_columns`.
+    ///
+    /// This is not kept in the layer, because the change that it reflects can
+    /// still be rolled back.
+    fn recorded_dimension(&self) -> Result<DimensionSpec> {
+        let (z, m) = self
+            .conn
+            .prepare_cached(SQL_SELECT_GEOMETRY_COLUMN_META)?
+            .query_one([&self.layer_name], |row| Ok((row.get("z")?, row.get("m")?)))?;
+        DimensionSpec::from_zm(z, m)
     }
 }
 
@@ -1195,6 +1257,136 @@ pub(super) mod tests {
             DimensionSpec::xyzm(),
             polygon_zm,
         )?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_geometry_of_another_type() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let geometries: Vec<(GeometryType, Geometry)> = vec![
+            (GeometryType::Point, Point::new(0.0, 1.0).into()),
+            (
+                GeometryType::LineString,
+                geo_types::Line::new((0.0, 0.0), (1.0, 1.0)).into(),
+            ),
+            (
+                GeometryType::LineString,
+                LineString::from(vec![(0.0, 0.0), (1.0, 1.0)]).into(),
+            ),
+            (
+                GeometryType::Polygon,
+                geo_types::Triangle::from([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]).into(),
+            ),
+            (
+                GeometryType::Polygon,
+                Polygon::new(LineString::new(vec![]), vec![]).into(),
+            ),
+            (
+                GeometryType::MultiPoint,
+                MultiPoint::from(vec![(0.0, 1.0)]).into(),
+            ),
+            (
+                GeometryType::MultiLineString,
+                MultiLineString::new(vec![]).into(),
+            ),
+            (GeometryType::MultiPolygon, MultiPolygon::new(vec![]).into()),
+            (
+                GeometryType::GeometryCollection,
+                Geometry::GeometryCollection(GeometryCollection::default()),
+            ),
+        ];
+
+        let any = create_layer_of_any_geometry(&gpkg, "any")?;
+        for (i, (declared, valid)) in geometries.iter().enumerate() {
+            any.insert(valid, params![])?;
+
+            let name = format!("layer_{i}");
+            gpkg.create_layer(&name, "geom", *declared, DimensionSpec::xy(), 4326, &[])?;
+            // The type is also known when the layer is opened again.
+            let layer = gpkg.get_layer(&name)?;
+            layer.insert(valid, params![])?;
+            let id = layer.features()?[0].id();
+
+            for (other, geometry) in &geometries {
+                let inserted = layer.insert(geometry, params![]);
+                let updated = layer.update(geometry, params![], id);
+                if other == declared {
+                    inserted?;
+                    updated?;
+                    continue;
+                }
+                for result in [inserted, updated] {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(GpkgError::GeometryTypeMismatch { expected, actual })
+                                if expected == *declared && actual == *other
+                        ),
+                        "{other:?} in a layer of {declared:?}: {result:?}"
+                    );
+                }
+            }
+            // Nothing of another type was written.
+            for feature in layer.features()? {
+                assert_eq!(feature.geometry()?.geometry_type(), *declared);
+            }
+            // NULL has no type.
+            layer.insert(None::<Point>, params![])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_geometry_of_another_dimension() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let geometries = [
+            ("POINT (1 2)", false, false),
+            ("POINT Z (1 2 3)", true, false),
+            ("POINT M (1 2 4)", false, true),
+            ("POINT ZM (1 2 3 4)", true, true),
+        ];
+        // 0: prohibited, 1: mandatory, 2: optional
+        let is_allowed = |requirement: i8, has_value: bool| match requirement {
+            0 => !has_value,
+            1 => has_value,
+            _ => true,
+        };
+
+        for z in 0..=2 {
+            for m in 0..=2 {
+                let spec = DimensionSpec::from_zm(z, m)?;
+                let layer = gpkg.create_layer(
+                    &format!("z{z}_m{m}"),
+                    "geom",
+                    GeometryType::Point,
+                    spec,
+                    4326,
+                    &[],
+                )?;
+                layer.insert(None::<Point>, params![])?;
+                for (wkt, has_z, has_m) in geometries {
+                    let geometry = Wkt::<f64>::from_str(wkt).unwrap();
+                    for result in [
+                        layer.insert(&geometry, params![]),
+                        layer.update(&geometry, params![], 1),
+                    ] {
+                        if is_allowed(z, has_z) && is_allowed(m, has_m) {
+                            result?;
+                        } else {
+                            assert!(
+                                matches!(
+                                    result,
+                                    Err(GpkgError::GeometryDimensionMismatch { expected, .. })
+                                        if expected == spec
+                                ),
+                                "{wkt} in a layer of z={z}, m={m}: {result:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         Ok(())
     }
