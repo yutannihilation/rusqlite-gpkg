@@ -278,6 +278,23 @@ impl RowRange {
             }
         }
     }
+
+    /// Build what follows the columns of the `SELECT`, starting with a comma
+    /// if not empty. `primary_key_column` must be quoted already.
+    ///
+    /// The statements for a page return one more column at the end: whether the
+    /// primary key is greater than `?1`. This is always true unless the b-tree
+    /// is corrupt, because SQLite uses the condition in `WHERE` only to seek in
+    /// the b-tree, and does not compare the keys of the rows that follow.
+    /// SQLite has to do the comparison, because it depends on the collation of
+    /// the column.
+    fn to_order_check_sql(self, primary_key_column: &str) -> String {
+        match self {
+            Self::All => String::new(),
+            Self::First(_) => ", 1".to_string(),
+            Self::After(_) => format!(", {primary_key_column} > ?1"),
+        }
+    }
 }
 
 /// The columns that a `SELECT` of features returns: the geometry, the primary
@@ -311,9 +328,11 @@ where
     let columns = feature_columns(geometry_column, primary_key_column, other_columns);
 
     let layer_name = quote_identifier(layer_name);
-    let range_clause = range.to_sql(&quote_identifier(primary_key_column));
+    let primary_key_column = quote_identifier(primary_key_column);
+    let order_check = range.to_order_check_sql(&primary_key_column);
+    let range_clause = range.to_sql(&primary_key_column);
 
-    format!("SELECT {columns} FROM {layer_name} {range_clause}")
+    format!("SELECT {columns}{order_check} FROM {layer_name} {range_clause}")
 }
 
 /// Select the features whose bounding box intersects the box that is bound to
@@ -379,9 +398,11 @@ where
         .join(", ");
 
     let table_name = quote_identifier(table_name);
-    let range_clause = range.to_sql(&quote_identifier(primary_key_column));
+    let primary_key_column = quote_identifier(primary_key_column);
+    let order_check = range.to_order_check_sql(&primary_key_column);
+    let range_clause = range.to_sql(&primary_key_column);
 
-    format!("SELECT {columns} FROM {table_name} {range_clause}")
+    format!("SELECT {columns}{order_check} FROM {table_name} {range_clause}")
 }
 
 pub(crate) fn sql_delete_all(layer_name: &str) -> String {

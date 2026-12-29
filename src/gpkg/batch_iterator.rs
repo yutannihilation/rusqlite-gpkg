@@ -27,6 +27,7 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
 
         let result = self.query.query().map_err(Into::into).and_then(|rows| {
             rows.and_then(|row| {
+                PagedQuery::check_order(row)?;
                 super::layer_reader::row_to_feature(
                     row,
                     &self.property_columns,
@@ -63,7 +64,7 @@ mod tests {
     use crate::Result;
     use crate::Value;
     use crate::error::GpkgError;
-    use crate::gpkg::{Gpkg, GpkgFeature, GpkgLayer};
+    use crate::gpkg::{Gpkg, GpkgFeature, GpkgLayer, LOOPING_ORDER, reorder_rows};
     use crate::ogc_sql::{RowRange, sql_select_features};
     use crate::types::{ColumnSpec, DimensionSpec};
     use geo_types::Point;
@@ -210,6 +211,33 @@ mod tests {
         )?;
         assert_eq!(ids(batches.next().unwrap()?), [50]);
         assert!(batches.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_iterator_ends_with_error_if_ids_are_out_of_order() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        create_points(&gpkg, &[1, 2, 3, 4, 5, 6])?;
+        let gpkg = reorder_rows(&gpkg, "points", &LOOPING_ORDER)?;
+        let layer = gpkg.get_layer("points")?;
+        assert_eq!(ids(layer.features()?), [1, 1, 2, 1, 1, 1]);
+
+        for batch_size in 1..=3 {
+            let mut batches = layer.features_batch(batch_size)?;
+            assert_eq!(
+                ids(batches.next().unwrap()?),
+                [1, 1, 2][..batch_size as usize],
+                "batch_size = {batch_size}"
+            );
+            // Without the check, the iteration would never end.
+            let error = batches.next().unwrap().err().unwrap();
+            assert!(
+                matches!(&error, GpkgError::Sql(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)),
+                "{error:?}"
+            );
+            assert!(batches.next().is_none());
+        }
         Ok(())
     }
 

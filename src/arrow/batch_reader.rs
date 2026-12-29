@@ -93,6 +93,7 @@ impl<'a> BatchReader<'a> {
         let mut last_key = None;
         let mut rows = self.query.query()?;
         while let Some(row) = rows.next()? {
+            PagedQuery::check_order(row)?;
             for (column, builder) in self.columns.iter().zip(&mut builders) {
                 builder.push(read_value(row, column.row_index)?)?;
             }
@@ -140,5 +141,95 @@ impl Iterator for BatchReader<'_> {
         }
 
         Some(Ok(batch))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gpkg::{LOOPING_ORDER, reorder_rows};
+    use crate::{
+        ArrowGpkgAttributeReader, ArrowGpkgReader, DimensionSpec, Gpkg, GpkgError, Result, Value,
+    };
+    use arrow_array::{RecordBatch, StringArray};
+    use arrow_schema::ArrowError;
+    use geo_types::Point;
+    use wkb::reader::GeometryType;
+
+    /// The reader must return a full batch, an error, and then nothing.
+    fn assert_ends_with_corrupt_error(
+        mut reader: impl Iterator<Item = std::result::Result<RecordBatch, ArrowError>>,
+        batch_size: usize,
+    ) -> Result<()> {
+        assert_eq!(reader.next().unwrap()?.num_rows(), batch_size);
+        // Without the check, the iteration would never end.
+        let ArrowError::ExternalError(error) = reader.next().unwrap().unwrap_err() else {
+            panic!("unexpected error");
+        };
+        let error = error.downcast::<GpkgError>().unwrap();
+        assert!(
+            matches!(&*error, GpkgError::Sql(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)),
+            "{error:?}"
+        );
+        assert!(reader.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn layer_reader_ends_with_error_if_keys_are_out_of_order() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "points",
+            "geom",
+            GeometryType::Point,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+        for _ in 0..6 {
+            layer.insert(Point::new(0.0, 0.0), std::iter::empty::<&Value>())?;
+        }
+        let gpkg = reorder_rows(&gpkg, "points", &LOOPING_ORDER)?;
+
+        assert_ends_with_corrupt_error(ArrowGpkgReader::new(&gpkg, "points", 2)?, 2)
+    }
+
+    /// Create an attribute table `attrs` with a text primary key.
+    fn create_text_key_table(key_type: &str, keys: &[&str]) -> Result<Gpkg> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(&format!(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier)
+             VALUES ('attrs', 'attributes', 'attrs');
+             CREATE TABLE attrs (code {key_type} PRIMARY KEY);"
+        ))?;
+        for key in keys {
+            gpkg.conn
+                .execute("INSERT INTO attrs (code) VALUES (?1)", [key])?;
+        }
+        Ok(gpkg)
+    }
+
+    #[test]
+    fn attribute_reader_ends_with_error_if_text_keys_are_out_of_order() -> Result<()> {
+        let gpkg = create_text_key_table("TEXT", &["a", "b", "c", "d", "e", "f"])?;
+        // The rows are read in the order of the index of the primary key.
+        let gpkg = reorder_rows(&gpkg, "sqlite_autoindex_attrs_1", &LOOPING_ORDER)?;
+
+        assert_ends_with_corrupt_error(ArrowGpkgAttributeReader::new(&gpkg, "attrs", 2)?, 2)
+    }
+
+    #[test]
+    fn order_of_keys_follows_the_collation() -> Result<()> {
+        // In the order of the bytes, "B" comes before "a".
+        let gpkg = create_text_key_table("TEXT COLLATE NOCASE", &["a", "B", "c", "D"])?;
+
+        let mut keys = Vec::new();
+        for batch in ArrowGpkgAttributeReader::new(&gpkg, "attrs", 1)? {
+            let batch = batch?;
+            let column = batch.column(0).as_any().downcast_ref::<StringArray>();
+            keys.extend(column.unwrap().iter().flatten().map(str::to_string));
+        }
+        assert_eq!(keys, ["a", "B", "c", "D"]);
+        Ok(())
     }
 }
