@@ -103,7 +103,7 @@ mod tests {
     fn gpkg_blob_from_geometry<G: geo_traits::GeometryTrait<T = f64>>(
         geometry: G,
     ) -> crate::Result<Vec<u8>> {
-        geometry_to_gpkg_geometry(&geometry, 4326)
+        Ok(geometry_to_gpkg_geometry(&geometry, 4326)?.blob)
     }
 
     #[test]

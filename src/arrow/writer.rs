@@ -17,7 +17,7 @@ use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::{
-    EWKB_FLAGS, geometry_to_gpkg_geometry, gpkg_geometry_bounds, parse_wkb, wkb_to_gpkg_geometry,
+    EWKB_FLAGS, EncodedGeometry, geometry_to_gpkg_geometry, parse_wkb, wkb_to_gpkg_geometry,
     wkb_type_code,
 };
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
@@ -304,14 +304,14 @@ impl<'a> ArrowGpkgWriter<'a> {
                     encode_native_geometry(array.as_ref(), row_idx, srs_id)?
                 }
             };
-            if let Some((geom_blob, dimensions)) = &geometry {
+            if let Some((geometry, dimensions)) = &geometry {
                 has_z |= matches!(dimensions, Dimensions::Xyz | Dimensions::Xyzm);
                 has_m |= matches!(dimensions, Dimensions::Xym | Dimensions::Xyzm);
-                if let Some(bounds) = gpkg_geometry_bounds(geom_blob)? {
+                if let Some(bounds) = geometry.bounds {
                     Bounds::extend_finite(&mut batch_bounds, bounds);
                 }
             }
-            stmt.raw_bind_parameter(1, geometry.map(|(geom_blob, _)| geom_blob))?;
+            stmt.raw_bind_parameter(1, geometry.map(|(geometry, _)| geometry.blob))?;
 
             for (i, column) in columns.iter().enumerate() {
                 stmt.raw_bind_parameter(i + 2, column.value(row_idx)?)?;
@@ -535,9 +535,6 @@ enum GeometryColumn<'a> {
     Native(Arc<dyn GeoArrowArray>),
 }
 
-/// A GeoPackage geometry and its dimensions.
-type EncodedGeometry = (Vec<u8>, Dimensions);
-
 /// Encode a value of a WKB column, or return `None` if it is null.
 ///
 /// The column must be `Binary`, `LargeBinary`, or `BinaryView`, which [`geometry_srs_id`] checks.
@@ -545,20 +542,20 @@ fn encode_wkb_geometry(
     column: &ColumnArray<'_>,
     row_idx: usize,
     srs_id: i32,
-) -> Result<Option<EncodedGeometry>> {
+) -> Result<Option<(EncodedGeometry, Dimensions)>> {
     let value = column.value(row_idx)?.as_blob_or_null();
     let Some(bytes) = value.expect("a WKB column must be binary") else {
         return Ok(None);
     };
     let wkb = parse_wkb(bytes)?;
     let dimensions = wkb.dim();
-    let geom_blob = if contains_ewkb(&wkb) {
+    let geometry = if contains_ewkb(&wkb) {
         // GeoPackage allows only ISO WKB, so encode the geometry again.
         geometry_to_gpkg_geometry(&wkb, srs_id)?
     } else {
         wkb_to_gpkg_geometry(wkb, srs_id)?
     };
-    Ok(Some((geom_blob, dimensions)))
+    Ok(Some((geometry, dimensions)))
 }
 
 /// Encode a value of a column of a native GeoArrow type, or return `None` if it is null.
@@ -566,15 +563,15 @@ fn encode_native_geometry(
     array: &dyn GeoArrowArray,
     row_idx: usize,
     srs_id: i32,
-) -> Result<Option<EncodedGeometry>> {
+) -> Result<Option<(EncodedGeometry, Dimensions)>> {
     fn encode<'a>(
         array: &'a impl GeoArrowArrayAccessor<'a>,
         row_idx: usize,
         srs_id: i32,
-    ) -> Result<EncodedGeometry> {
+    ) -> Result<(EncodedGeometry, Dimensions)> {
         let geometry = array.value(row_idx)?;
-        let geom_blob = geometry_to_gpkg_geometry(&geometry, srs_id)?;
-        Ok((geom_blob, geometry.dim()))
+        let encoded = geometry_to_gpkg_geometry(&geometry, srs_id)?;
+        Ok((encoded, geometry.dim()))
     }
 
     // `is_null()` of the Arrow array doesn't work here: `geoarrow.geometry` is a union, whose

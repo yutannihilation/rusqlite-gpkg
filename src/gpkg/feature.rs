@@ -318,13 +318,21 @@ fn gpkg_geometry_envelope(b: &[u8]) -> Result<Option<Bounds>> {
     Ok(bounds.is_valid().then_some(bounds))
 }
 
+/// An encoded GeoPackage geometry.
+#[derive(Debug)]
+pub(crate) struct EncodedGeometry {
+    pub(crate) blob: Vec<u8>,
+    /// The same as [`gpkg_geometry_bounds()`] of the blob, without reading it.
+    pub(crate) bounds: Option<Bounds>,
+}
+
 /// Encode a geometry as a GeoPackage geometry.
-pub(crate) fn geometry_to_gpkg_geometry<G>(geometry: &G, srs_id: i32) -> Result<Vec<u8>>
+pub(crate) fn geometry_to_gpkg_geometry<G>(geometry: &G, srs_id: i32) -> Result<EncodedGeometry>
 where
     G: GeometryTrait<T = f64>,
 {
     let wkb_size = wkb::writer::geometry_wkb_size(geometry);
-    let mut geom = gpkg_geometry_header(geometry, srs_id, wkb_size);
+    let (mut geom, bounds) = gpkg_geometry_header(geometry, srs_id, wkb_size);
     let wkb_offset = geom.len();
     wkb::writer::write_geometry(&mut geom, geometry, &Default::default())?;
 
@@ -336,24 +344,25 @@ where
         return Err(WkbError::General("the geometry was encoded as invalid WKB".into()).into());
     }
 
-    Ok(geom)
+    Ok(EncodedGeometry { blob: geom, bounds })
 }
 
 /// Wrap WKB as a GeoPackage geometry without encoding it again.
 #[cfg(any(feature = "arrow", test))]
-pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: i32) -> Result<Vec<u8>> {
-    let mut geom = gpkg_geometry_header(&wkb, srs_id, wkb.buf().len());
+pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: i32) -> Result<EncodedGeometry> {
+    let (mut geom, bounds) = gpkg_geometry_header(&wkb, srs_id, wkb.buf().len());
     geom.extend_from_slice(wkb.buf());
-    Ok(geom)
+    Ok(EncodedGeometry { blob: geom, bounds })
 }
 
 /// Create a buffer that contains the header and has the capacity to append the WKB.
+/// The second value is the bounds of the geometry.
 ///
 /// The header has an envelope so that the bounds are available without visiting all
 /// the coordinates. The exceptions are points, whose bounds are cheap to compute, and
 /// geometries without valid bounds. If the geometry is empty, the flag for it is set.
 // cf. https://www.geopackage.org/spec140/index.html#gpb_format
-fn gpkg_geometry_header<G>(geometry: &G, srs_id: i32, wkb_size: usize) -> Vec<u8>
+fn gpkg_geometry_header<G>(geometry: &G, srs_id: i32, wkb_size: usize) -> (Vec<u8>, Option<Bounds>)
 where
     G: GeometryTrait<T = f64>,
 {
@@ -384,7 +393,7 @@ where
             geom.extend_from_slice(&value.to_le_bytes());
         }
     }
-    geom
+    (geom, bounds)
 }
 
 #[cfg(test)]
@@ -410,7 +419,7 @@ pub(crate) mod tests {
         wkb::writer::write_geometry(&mut buf, &point, &Default::default())?;
         let wkb = Wkb::try_new(&buf)?;
         let expected = wkb.buf().to_vec();
-        let gpkg_blob = wkb_to_gpkg_geometry(wkb, 4326)?;
+        let gpkg_blob = wkb_to_gpkg_geometry(wkb, 4326)?.blob;
 
         let recovered = gpkg_geometry_to_wkb(&gpkg_blob)?;
         assert_eq!(recovered.buf(), expected.as_slice());
@@ -440,8 +449,11 @@ pub(crate) mod tests {
             }
             expected.extend_from_slice(&wkb);
 
-            assert_eq!(geometry_to_gpkg_geometry(&geometry, 4326)?, expected);
-            assert_eq!(wkb_to_gpkg_geometry(Wkb::try_new(&wkb)?, 4326)?, expected);
+            assert_eq!(geometry_to_gpkg_geometry(&geometry, 4326)?.blob, expected);
+            assert_eq!(
+                wkb_to_gpkg_geometry(Wkb::try_new(&wkb)?, 4326)?.blob,
+                expected
+            );
         }
         Ok(())
     }
@@ -453,7 +465,7 @@ pub(crate) mod tests {
             LineString::from(vec![(f64::NAN, 1.0), (f64::NAN, 2.0)]).into(),
         ];
         for geometry in geometries {
-            let blob = geometry_to_gpkg_geometry(&geometry, 4326)?;
+            let blob = geometry_to_gpkg_geometry(&geometry, 4326)?.blob;
             assert_eq!(blob[3], 0b0000_0001);
             assert_eq!(gpkg_geometry_envelope(&blob)?, None);
             gpkg_geometry_to_wkb(&blob)?;
@@ -486,17 +498,84 @@ pub(crate) mod tests {
             expected.extend_from_slice(&wkb);
 
             assert_eq!(
-                geometry_to_gpkg_geometry(&geometry, 4326)?,
+                geometry_to_gpkg_geometry(&geometry, 4326)?.blob,
                 expected,
                 "{geometry:?}"
             );
             assert_eq!(
-                wkb_to_gpkg_geometry(Wkb::try_new(&wkb)?, 4326)?,
+                wkb_to_gpkg_geometry(Wkb::try_new(&wkb)?, 4326)?.blob,
                 expected,
                 "{geometry:?}"
             );
             assert_eq!(gpkg_geometry_bounds(&expected)?, None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn encoders_return_the_bounds_of_the_blob() -> Result<()> {
+        // `assert_eq!` on the bits, because NaN is not equal to itself, and
+        // because 0.0 and -0.0 are.
+        fn bits(bounds: Option<Bounds>) -> Option<[u64; 4]> {
+            bounds.map(|b| b.to_extent().map(f64::to_bits))
+        }
+
+        let values = [1.5, -0.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let coords: Vec<(f64, f64)> = values
+            .iter()
+            .flat_map(|&x| values.iter().map(move |&y| (x, y)))
+            .collect();
+
+        let empty_line = LineString::<f64>::new(vec![]);
+        let mut geometries: Vec<Geometry> = vec![
+            empty_line.clone().into(),
+            Polygon::new(empty_line.clone(), vec![]).into(),
+            MultiPoint::<f64>::new(vec![]).into(),
+            MultiLineString::new(vec![empty_line.clone()]).into(),
+            Geometry::GeometryCollection(GeometryCollection::new_from(vec![empty_line.into()])),
+        ];
+        for &a in &coords {
+            geometries.push(Point::from(a).into());
+            for &b in &coords {
+                let line = LineString::from(vec![a, b]);
+                geometries.push(Line::new(a, b).into());
+                geometries.push(MultiPoint::from(vec![a, b]).into());
+                geometries.push(Polygon::new(line.clone(), vec![line.clone()]).into());
+                geometries.push(Geometry::GeometryCollection(GeometryCollection::new_from(
+                    vec![Point::from(a).into(), line.clone().into()],
+                )));
+                geometries.push(line.into());
+            }
+        }
+        for geometry in geometries {
+            let encoded = geometry_to_gpkg_geometry(&geometry, 4326)?;
+            let expected = bits(gpkg_geometry_bounds(&encoded.blob)?);
+            assert_eq!(bits(encoded.bounds), expected, "{geometry:?}");
+
+            let encoded = wkb_to_gpkg_geometry(gpkg_geometry_to_wkb(&encoded.blob)?, 4326)?;
+            assert_eq!(bits(encoded.bounds), expected, "{geometry:?}");
+        }
+
+        // Z and M don't count, but a point is not empty if it has one.
+        for wkt in [
+            "POINT Z (1 2 3)",
+            "POINT ZM EMPTY",
+            "LINESTRING M (1 2 3, -1 5 9)",
+            "MULTIPOINT Z (1 2 3, 4 5 6)",
+        ] {
+            let geometry: wkt::Wkt<f64> = wkt.parse().expect("valid WKT");
+            let encoded = geometry_to_gpkg_geometry(&geometry, 4326)?;
+            let expected = bits(gpkg_geometry_bounds(&encoded.blob)?);
+            assert_eq!(bits(encoded.bounds), expected, "{wkt}");
+        }
+        let nan = f64::NAN.to_le_bytes();
+        let wkb = raw_wkb(1001, &[&nan, &nan, &1.0f64.to_le_bytes()]);
+        let encoded = geometry_to_gpkg_geometry(&Wkb::try_new(&wkb)?, 4326)?;
+        assert!(encoded.bounds.is_some());
+        assert_eq!(
+            bits(encoded.bounds),
+            bits(gpkg_geometry_bounds(&encoded.blob)?)
+        );
         Ok(())
     }
 
@@ -555,7 +634,7 @@ pub(crate) mod tests {
         ];
         for geometry in geometries {
             let blob = match geometry_to_gpkg_geometry(&geometry, 4326) {
-                Ok(blob) => blob,
+                Ok(encoded) => encoded.blob,
                 Err(crate::error::GpkgError::Wkb(_)) => continue,
                 Err(err) => return Err(err),
             };

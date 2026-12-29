@@ -17,7 +17,7 @@ use super::contents::ContentsState;
 use super::primary_key::InsertStatement;
 use super::transaction::Transaction;
 use super::{
-    GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry, gpkg_geometry_bounds,
+    EncodedGeometry, GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry,
 };
 
 use crate::GpkgFeatureBatchIterator;
@@ -528,7 +528,7 @@ impl GpkgLayer {
                 column: self.primary_key.name.clone(),
             });
         }
-        let (params, bounds) = feature_params(geom, properties, None)?;
+        let (params, bounds) = feature_params(geom, properties, None);
         self.insert_and_record(params, bounds)
     }
 
@@ -569,7 +569,7 @@ impl GpkgLayer {
         }
 
         let geom = self.geom_from_geometry(geometry.into_option())?;
-        let (params, bounds) = feature_params(geom, properties, Some(id))?;
+        let (params, bounds) = feature_params(geom, properties, Some(id));
         Ok(self.execute_and_record(&self.update_sql, params, bounds)? > 0)
     }
 
@@ -775,7 +775,7 @@ impl GpkgLayer {
     }
 
     /// Encode the geometry. `None` is a NULL geometry.
-    fn geom_from_geometry<G>(&self, geometry: Option<G>) -> Result<Option<Vec<u8>>>
+    fn geom_from_geometry<G>(&self, geometry: Option<G>) -> Result<Option<EncodedGeometry>>
     where
         G: GeometryTrait<T = f64>,
     {
@@ -832,16 +832,15 @@ impl GpkgLayer {
 /// The parameters of the insert and update statements, and the bounds of the
 /// geometry.
 fn feature_params(
-    geom: Option<Vec<u8>>,
+    geom: Option<EncodedGeometry>,
     properties: Vec<&Value>,
     id: Option<i64>,
-) -> Result<(impl rusqlite::Params, Option<Bounds>)> {
-    let bounds = match &geom {
-        Some(geom) => gpkg_geometry_bounds(geom)?,
-        None => None,
+) -> (impl rusqlite::Params, Option<Bounds>) {
+    let (geom, bounds) = match geom {
+        Some(geom) => (Value::Geometry(geom.blob), geom.bounds),
+        None => (Value::Null, None),
     };
-    let geom = geom.map_or(Value::Null, Value::Geometry);
-    Ok((params_from_row(Some(geom), properties, id), bounds))
+    (params_from_row(Some(geom), properties, id), bounds)
 }
 
 #[cfg(test)]
@@ -906,7 +905,7 @@ pub(super) mod tests {
         let mut buf = Vec::new();
         wkb::writer::write_geometry(&mut buf, &geometry, &Default::default())?;
         let wkb = Wkb::try_new(&buf)?;
-        crate::gpkg::feature::wkb_to_gpkg_geometry(wkb, srs_id)
+        Ok(crate::gpkg::feature::wkb_to_gpkg_geometry(wkb, srs_id)?.blob)
     }
 
     fn assert_geometry_roundtrip<G: GeometryTrait<T = f64> + Clone>(

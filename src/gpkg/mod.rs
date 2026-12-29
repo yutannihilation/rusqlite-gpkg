@@ -46,7 +46,8 @@ pub(crate) use feature::{
     EWKB_FLAGS, gpkg_geometry_to_wkb_bytes, wkb_to_gpkg_geometry, wkb_type_code,
 };
 pub(crate) use feature::{
-    geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_to_wkb, parse_wkb,
+    EncodedGeometry, geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_to_wkb,
+    parse_wkb,
 };
 #[cfg(feature = "arrow")]
 pub(crate) use feature_ref::read_value;
