@@ -25,7 +25,7 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
             return None;
         }
 
-        let mut features = Vec::new();
+        let mut features = Vec::with_capacity(self.query.rows_to_reserve());
         let result = self.query.for_each_row(|row| {
             features.push(super::layer_reader::row_to_feature(
                 row,
@@ -135,6 +135,17 @@ pub(crate) mod tests {
     #[test]
     fn batch_iterator_handles_remainder() -> Result<()> {
         assert_batch_iteration(7, 3)?;
+        Ok(())
+    }
+
+    #[test]
+    fn batch_iterator_handles_huge_batch_size() -> Result<()> {
+        // Reserving memory for this many features would abort the process.
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, &[1, 2, 3])?;
+        let mut batches = layer.features_batch(u32::MAX)?;
+        assert_eq!(ids(batches.next().unwrap()?), [1, 2, 3]);
+        assert!(batches.next().is_none());
         Ok(())
     }
 

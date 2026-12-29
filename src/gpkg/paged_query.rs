@@ -70,6 +70,18 @@ impl<'a> PagedQuery<'a> {
         self.page_size as usize
     }
 
+    /// The number of rows to reserve memory for before reading the current page.
+    ///
+    /// This is zero for the first page, because the page size can be much larger
+    /// than the table, e.g. `u32::MAX` to read everything at once. A later page
+    /// follows a full one, so that many rows are known to fit in memory.
+    pub(crate) fn rows_to_reserve(&self) -> usize {
+        match self.last_key {
+            None => 0,
+            Some(_) => self.page_size(),
+        }
+    }
+
     /// Call `f` for each row of the current page. This visits the same page
     /// until [`advance()`](Self::advance) is called.
     ///
