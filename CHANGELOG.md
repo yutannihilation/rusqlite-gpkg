@@ -38,7 +38,7 @@
   - The native GeoArrow types: `geoarrow.point`, `geoarrow.linestring`, `geoarrow.polygon`, `geoarrow.multipoint`, `geoarrow.multilinestring`, `geoarrow.multipolygon`, `geoarrow.geometrycollection`, and `geoarrow.geometry`. If there is a `geoarrow.wkb` column, too, it is the geometry column.
   - WKB in a `BinaryView`, which DataFusion and the tools built on it use for the WKB in Parquet files.
 - On `wasm32-unknown-unknown`, the output written through the hybrid VFS can now shrink with the database (#61). SQLite shrinks the database file when it rolls back a transaction that had grown it, and on `VACUUM`. Without this, the output keeps the old pages past the end of the database; SQLite ignores them, but the file is larger than needed and contains data that was rolled back or deleted.
-  - Implement the new trait `SetLen` for the writer (e.g. with `truncate()` of an OPFS `FileSystemSyncAccessHandle`), and pass it to `HybridVfsBuilder::new_with_set_len()` or `HybridVfsHandle::replace_writer_with_set_len()`. It is already implemented for `Cursor<Vec<u8>>` and for `BufWriter` around a `SetLen` writer.
+  - Implement the new trait `SetLen` for the writer (e.g. with `truncate()` of an OPFS `FileSystemSyncAccessHandle`), and pass it to `HybridVfsBuilder::new_with_set_len()` or `HybridVfsHandle::replace_writer_with_set_len()`. It is already implemented for `Cursor<Vec<u8>>`. What such a writer already contains is discarded when a database is created. Don't wrap a writer in a `BufWriter`: after a failed write, the change cannot be rolled back.
   - `Gpkg::open_with_writer()`, `HybridVfsBuilder::new()`, and `HybridVfsHandle::replace_writer()` still take any `Write + Seek`, and their output is still not shrunk.
 
 ### Changed
@@ -118,6 +118,7 @@
   - `GpkgLayer::insert()`, `GpkgLayer::update()`, and `ArrowGpkgWriter` grow the extent to include the new geometries. They don't shrink it when a geometry is replaced. `GpkgLayer::bulk_write()` and `GpkgLayer::rebuild_spatial_index()` set the exact extent, and `GpkgLayer::truncate()` clears it. Infinite coordinates are left out.
   - If a layer has features but no extent, such as one written by an older version of this crate, the first write reads all of its geometries to compute it.
 - On `wasm32-unknown-unknown`, running out of memory while writing through `Gpkg::open_with_writer()` or `HybridVfsBuilder` now returns `GpkgError::Sql` with the SQLite error code `SQLITE_NOMEM`, and the failed write is rolled back. Previously, it aborted the whole wasm instance. Growing the database also no longer needs a second, larger allocation to copy it to, so larger GeoPackages fit in memory (#64).
+- On `wasm32-unknown-unknown`, a rollback that fails in the hybrid VFS, because the writer returns an error, is now tried again on the next access. Previously, it was silently given up, so the changes that should have been rolled back could stay in the database and in the output (#61).
 
 ## [v0.0.8] (2026-05-02)
 

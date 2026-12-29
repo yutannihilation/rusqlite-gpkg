@@ -154,6 +154,8 @@ impl Gpkg {
     /// The output is never shrunk. To shrink it with the database, use
     /// [`HybridVfsBuilder::new_with_set_len()`].
     ///
+    /// Don't wrap the writer in a `BufWriter`; see [`HybridVfsBuilder::new()`].
+    ///
     /// A full copy of the database is also kept in memory. When there is no memory left for
     /// it, writes return [`GpkgError::Sql`] with the SQLite error code `SQLITE_NOMEM`.
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
