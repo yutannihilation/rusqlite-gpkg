@@ -156,7 +156,9 @@ pub enum GpkgError {
     InvalidArrowValue {
         column: String,
         expected: &'static str,
-        actual: &'static str,
+        /// The SQLite type and the value, e.g. `REAL 1.5`. A long text is cut, and a BLOB has only
+        /// its length.
+        actual: String,
     },
     /// A batch passed to an Arrow writer does not have the same columns as the first batch.
     #[cfg(feature = "arrow")]
@@ -174,7 +176,7 @@ pub enum GpkgError {
     },
     /// A column passed to an Arrow writer has a value that its GeoPackage column type cannot
     /// represent without loss: a date or a timestamp whose year is not between 0 and 9999, or a
-    /// timestamp more precise than a millisecond.
+    /// timestamp more precise than a microsecond.
     #[cfg(feature = "arrow")]
     UnsupportedArrowValue {
         column: String,

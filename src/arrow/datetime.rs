@@ -25,15 +25,35 @@ const UNIX_EPOCH: DateTime = date(1970, 1, 1).at(0, 0, 0, 0);
 
 /// The type to read a `DATETIME` column as.
 ///
-/// GeoPackage has only milliseconds, but the files of other tools can have more digits (e.g.,
+/// The format of GeoPackage has milliseconds, but the files of other tools can have more digits (e.g.,
 /// Python writes microseconds). Nanoseconds would limit the years to 1677-2262.
 pub(super) fn timestamp_data_type() -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
 }
 
-/// Parse a text into the time since the Unix epoch. A text without an offset is in UTC, as in
-/// SQLite, and one without a time is at midnight.
-fn parse(text: &str) -> Option<SignedDuration> {
+/// The date-time as it is written in a text, without applying the offset. A date is at midnight.
+fn local_datetime(pieces: &Pieces<'_>) -> DateTime {
+    let time = pieces.time().unwrap_or(Time::MIN);
+    pieces.date().to_datetime(time)
+}
+
+/// Parse the text of a `DATE` column into the value of a `Date32` array. This returns `None` if the
+/// text is not a date, or has a time other than midnight, which would be lost.
+///
+/// The date is the one in the text. Converting it to UTC could make it the day before or after.
+pub(super) fn parse_date32(text: &str) -> Option<i32> {
+    let local = local_datetime(&Pieces::parse(text).ok()?);
+    if local.time() != Time::MIN {
+        return None;
+    }
+    i32::try_from(local.duration_since(UNIX_EPOCH).as_secs() / SECONDS_IN_DAY).ok()
+}
+
+/// Parse the text of a `DATETIME` column into the value of an array of [`timestamp_data_type()`].
+/// This returns `None` if the text is not a date-time, or is more precise than a microsecond.
+///
+/// A text without an offset is in UTC, as in SQLite.
+pub(super) fn parse_timestamp(text: &str) -> Option<i64> {
     let pieces = Pieces::parse(text).ok()?;
     let offset = match pieces.to_numeric_offset() {
         Some(offset) => offset.seconds(),
@@ -41,26 +61,8 @@ fn parse(text: &str) -> Option<SignedDuration> {
         None if pieces.time_zone_annotation().is_some() => return None,
         None => 0,
     };
-    let local = pieces
-        .date()
-        .to_datetime(pieces.time().unwrap_or(Time::MIN));
-    Some(local.duration_since(UNIX_EPOCH) - SignedDuration::from_secs(offset.into()))
-}
-
-/// Parse the text of a `DATE` column into the value of a `Date32` array. This returns `None` if the
-/// text is not a date, or has a time other than midnight, which would be lost.
-pub(super) fn parse_date32(text: &str) -> Option<i32> {
-    let duration = parse(text)?;
-    if duration.subsec_nanos() != 0 || duration.as_secs() % SECONDS_IN_DAY != 0 {
-        return None;
-    }
-    i32::try_from(duration.as_secs() / SECONDS_IN_DAY).ok()
-}
-
-/// Parse the text of a `DATETIME` column into the value of an array of [`timestamp_data_type()`].
-/// This returns `None` if the text is not a date-time, or is more precise than a microsecond.
-pub(super) fn parse_timestamp(text: &str) -> Option<i64> {
-    let duration = parse(text)?;
+    let duration = local_datetime(&pieces).duration_since(UNIX_EPOCH)
+        - SignedDuration::from_secs(offset.into());
     if duration.subsec_nanos() % 1_000 != 0 {
         return None;
     }
@@ -116,6 +118,9 @@ fn date32_to_text(
 
 /// The value is an instant in UTC, whatever the time zone of the array is. If it has no time zone,
 /// it is a local time in an unknown one, which this regards as UTC.
+///
+/// The format of GeoPackage has 3 digits of fractional seconds. A value with microseconds gets 6, so
+/// that it is not lost, and that whatever the readers return can be written.
 fn timestamp_to_text<T: ArrowTimestampType>(
     array: &dyn Array,
     to_duration: fn(i64) -> SignedDuration,
@@ -123,17 +128,19 @@ fn timestamp_to_text<T: ArrowTimestampType>(
     let array = array.as_primitive::<T>();
     build_text(array, "YYYY-MM-DDTHH:MM:SS.SSSZ".len(), |value, text| {
         let duration = to_duration(value);
-        if duration.subsec_nanos() % 1_000_000 != 0 {
-            return Err("it is more precise than a millisecond; cast the column to milliseconds");
+        let nanos = duration.subsec_nanos();
+        if nanos % 1_000 != 0 {
+            return Err("it is more precise than a microsecond; cast the column to microseconds");
         }
-        write!(text, "{:.3}Z", to_datetime(duration)?).expect(INFALLIBLE);
+        let digits = if nanos % 1_000_000 == 0 { 3 } else { 6 };
+        write!(text, "{:.digits$}Z", to_datetime(duration)?).expect(INFALLIBLE);
         Ok(())
     })
 }
 
 const INFALLIBLE: &str = "writing to a StringBuilder never fails";
 
-/// Build an array of texts of the length `text_len`, which `write_value` writes.
+/// Build an array of texts of about the length `text_len`, which `write_value` writes.
 fn build_text<T: ArrowPrimitiveType>(
     array: &PrimitiveArray<T>,
     text_len: usize,
@@ -179,6 +186,10 @@ mod tests {
             ("2024-01-15T00:00:00.000Z", Some(19_737)),
             ("2024-01-15T10:30:00Z", None),
             ("2024-01-15T00:00:00.000000001Z", None),
+            // The date is the one in the text, not in UTC.
+            ("2024-01-15T00:00:00+09:00", Some(19_737)),
+            ("2024-01-15T00:00:00-04:00", Some(19_737)),
+            ("2024-01-15T20:00:00-04:00", None),
             ("2024-02-30", None),
             ("2024/01/15", None),
             ("", None),
@@ -269,6 +280,15 @@ mod tests {
             TimestampMicrosecondArray::from(vec![Some(MICROS + 120_000), None]),
             "2024-01-15T10:30:00.120Z",
         )?;
+        // Microseconds are kept, although the format of GeoPackage has only milliseconds.
+        check(
+            TimestampMicrosecondArray::from(vec![Some(MICROS + 120_001), None]),
+            "2024-01-15T10:30:00.120001Z",
+        )?;
+        check(
+            TimestampNanosecondArray::from(vec![Some(-1_000), None]),
+            "1969-12-31T23:59:59.999999Z",
+        )?;
         check(
             TimestampNanosecondArray::from(vec![Some(MICROS * 1_000), None]),
             "2024-01-15T10:30:00.000Z",
@@ -278,12 +298,8 @@ mod tests {
     #[test]
     fn rejects_timestamps_that_datetime_cannot_represent() {
         assert_unsupported(
-            to_text("col", &TimestampMicrosecondArray::from(vec![MICROS + 1])),
-            "millisecond",
-        );
-        assert_unsupported(
             to_text("col", &TimestampNanosecondArray::from(vec![-1])),
-            "millisecond",
+            "microsecond",
         );
         for seconds in [-62_167_219_201, 253_402_300_800, i64::MIN, i64::MAX] {
             assert_unsupported(

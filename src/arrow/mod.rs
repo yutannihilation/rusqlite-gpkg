@@ -33,8 +33,8 @@
 //! - BLOB column: a text, as its UTF-8 bytes.
 //!
 //! Any other value (e.g., `1.5` in an integer column) is reported as
-//! [`GpkgError::InvalidArrowValue`], not replaced with a null. It has the name of the column, which
-//! can be left out with [`ArrowGpkgReader::new_with_columns`].
+//! [`GpkgError::InvalidArrowValue`], not replaced with a null. It has the value and the name of the
+//! column, which can be left out with [`ArrowGpkgReader::new_with_columns`].
 //!
 //! ## Dates and date-times
 //!
@@ -49,6 +49,7 @@
 //! - An offset other than `Z`. The time is converted to UTC. Without an offset, it is in UTC, as in
 //!   SQLite.
 //! - A date in a `DATETIME` column, which is at midnight, and a date-time at midnight in a `DATE` one.
+//!   An offset doesn't change the date.
 //!
 //! A leap second (`:60`) is read as `:59`. Any other text, and a number, is reported as
 //! [`GpkgError::InvalidArrowValue`].
@@ -56,7 +57,11 @@
 //! `DATETIME` is always in UTC, so the writers don't keep the time zone of a `Timestamp` column, only
 //! the instant. One without a time zone is regarded as UTC. A value that GeoPackage cannot represent
 //! is reported as [`GpkgError::UnsupportedArrowValue`]: a year not between 0 and 9999, or a time more
-//! precise than a millisecond.
+//! precise than a microsecond.
+//!
+//! The format of GeoPackage has milliseconds. The writers use 6 digits of fractional seconds for a
+//! time with microseconds, not to lose them. Cast the column to milliseconds first if a file must
+//! strictly conform to the format.
 //!
 //! ## Geometry handling
 //!
@@ -327,7 +332,7 @@ fn non_null_primary_key(
         rusqlite::types::Value::Null => Err(crate::GpkgError::InvalidArrowValue {
             column: row.as_ref().column_name(index)?.to_string(),
             expected: "non-NULL primary key",
-            actual: "NULL",
+            actual: "NULL".to_string(),
         }),
         key => Ok(key),
     }
@@ -459,8 +464,8 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, Int64Array, RecordBatch, RecordBatchReader, TimestampMicrosecondArray,
-        TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+        ArrayRef, Int64Array, RecordBatch, RecordBatchReader, TimestampNanosecondArray,
+        TimestampSecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema};
     use geo_types::Point;
@@ -918,6 +923,7 @@ mod tests {
              CREATE TABLE attrs (fid INTEGER PRIMARY KEY, d DATE, dt DATETIME);
              INSERT INTO attrs (d, dt) VALUES
                  ('2024-01-15', '2024-01-15T10:30:00.120Z'),
+                 ('2024-01-15', '2024-01-15T10:30:00.123456Z'),
                  ('0000-01-01', '0000-01-01T00:00:00.000Z'),
                  ('9999-12-31', '9999-12-31T23:59:59.999Z'),
                  (NULL, NULL);
@@ -938,7 +944,7 @@ mod tests {
             expected[0],
             ["DATE", "DATETIME"].map(|v| Some(v.to_string()))
         );
-        assert_eq!(expected.len(), 5);
+        assert_eq!(expected.len(), 6);
         assert_eq!(read_dates(&gpkg, "pts_copy")?, expected);
         assert_eq!(read_dates(&gpkg, "attrs_copy")?, expected);
         Ok(())
@@ -954,14 +960,16 @@ mod tests {
                 TimestampNanosecondArray::from(vec![1_705_314_600_000_000_000])
                     .with_timezone("Asia/Tokyo"),
             ),
-            // GeoPackage doesn't have microseconds.
-            Arc::new(TimestampMicrosecondArray::from(vec![1_705_314_600_000_001])),
+            // More precise than a microsecond
+            Arc::new(TimestampNanosecondArray::from(vec![
+                1_705_314_600_000_000_001,
+            ])),
         ];
         let [first, second, third] =
             arrays.map(|array| RecordBatch::try_from_iter([("dt", array)]));
         writer.write(&first?)?;
         writer.write(&second?)?;
-        let error = writer.write(&third?).expect_err("microseconds");
+        let error = writer.write(&third?).expect_err("nanoseconds");
         assert!(
             matches!(&error, GpkgError::UnsupportedArrowValue { column, .. } if column == "dt"),
             "{error:?}"

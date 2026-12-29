@@ -70,7 +70,7 @@ impl ArrayBuilder {
             Err(GpkgError::InvalidArrowValue {
                 column: column.to_string(),
                 expected,
-                actual: value.type_name(),
+                actual: value.describe(),
             })
         };
         match self {
@@ -310,27 +310,35 @@ mod tests {
 
     #[test]
     fn readers_reject_values_that_cannot_be_converted() -> Result<()> {
-        for (column_type, value, actual_type) in [
-            ("INTEGER", "1.5", "REAL"),
-            ("INTEGER", "'text'", "TEXT"),
-            ("INTEGER", "x'00'", "BLOB"),
-            ("BOOLEAN", "0.5", "REAL"),
-            ("BOOLEAN", "'true'", "TEXT"),
-            ("DOUBLE", "'text'", "TEXT"),
-            ("TEXT", "x'00'", "BLOB"),
-            ("DATE", "'2024/01/15'", "TEXT"),
+        for (column_type, value, expected_actual) in [
+            ("INTEGER", "1.5", "REAL 1.5"),
+            ("INTEGER", "'text'", r#"TEXT "text""#),
+            ("INTEGER", "x'00'", "BLOB of length 1"),
+            ("BOOLEAN", "0.5", "REAL 0.5"),
+            ("BOOLEAN", "'true'", r#"TEXT "true""#),
+            ("DOUBLE", "'text'", r#"TEXT "text""#),
+            ("TEXT", "x'00'", "BLOB of length 1"),
+            ("DATE", "'2024/01/15'", r#"TEXT "2024/01/15""#),
             // The time would be lost.
-            ("DATE", "'2024-01-15T10:30:00Z'", "TEXT"),
+            (
+                "DATE",
+                "'2024-01-15T10:30:00Z'",
+                r#"TEXT "2024-01-15T10:30:00Z""#,
+            ),
             // SQLite stores this as a number.
-            ("DATE", "'2024'", "INTEGER"),
-            ("DATE", "0.5", "REAL"),
-            ("DATE", "x'00'", "BLOB"),
-            ("DATETIME", "'10:30:00'", "TEXT"),
+            ("DATE", "'2024'", "INTEGER 2024"),
+            ("DATE", "0.5", "REAL 0.5"),
+            ("DATE", "x'00'", "BLOB of length 1"),
+            ("DATETIME", "'10:30:00'", r#"TEXT "10:30:00""#),
             // More precise than a microsecond
-            ("DATETIME", "'2024-01-15T10:30:00.1234567Z'", "TEXT"),
-            ("DATETIME", "1705314600", "INTEGER"),
-            ("BLOB", "1", "INTEGER"),
-            ("BLOB", "1.5", "REAL"),
+            (
+                "DATETIME",
+                "'2024-01-15T10:30:00.1234567Z'",
+                r#"TEXT "2024-01-15T10:30:00.1234567Z""#,
+            ),
+            ("DATETIME", "1705314600", "INTEGER 1705314600"),
+            ("BLOB", "1", "INTEGER 1"),
+            ("BLOB", "1.5", "REAL 1.5"),
         ] {
             for batch in read_both(column_type, &format!("({value})"))? {
                 let Err(ArrowError::ExternalError(error)) = batch else {
@@ -338,7 +346,7 @@ mod tests {
                 };
                 match error.downcast_ref::<GpkgError>() {
                     Some(GpkgError::InvalidArrowValue { column, actual, .. }) => {
-                        assert_eq!((column.as_str(), *actual), ("col", actual_type));
+                        assert_eq!((column.as_str(), actual.as_str()), ("col", expected_actual));
                     }
                     other => panic!("{value} in {column_type}: {other:?}"),
                 }
@@ -359,7 +367,7 @@ mod tests {
         for value in [TWO_POW_63, 1e300, 0.1, f64::INFINITY, f64::NAN] {
             assert!(matches!(
                 build(ColumnType::Integer, &[ValueRef::Real(value)]),
-                Err(GpkgError::InvalidArrowValue { actual: "REAL", .. })
+                Err(GpkgError::InvalidArrowValue { actual, .. }) if actual.starts_with("REAL ")
             ));
         }
         Ok(())

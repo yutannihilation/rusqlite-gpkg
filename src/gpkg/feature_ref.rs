@@ -263,6 +263,24 @@ impl ValueRef<'_> {
             ValueRef::Blob(_) => "BLOB",
         }
     }
+
+    /// The SQLite type and the value, for error messages. A long text is cut, and only the length of
+    /// a BLOB is shown.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn describe(&self) -> String {
+        const MAX_CHARS: usize = 100;
+        let type_name = self.type_name();
+        match self {
+            ValueRef::Null => type_name.to_string(),
+            ValueRef::Integer(value) => format!("{type_name} {value}"),
+            ValueRef::Real(value) => format!("{type_name} {value:?}"),
+            ValueRef::Text(value) => match value.char_indices().nth(MAX_CHARS) {
+                Some((end, _)) => format!("{type_name} {:?}...", &value[..end]),
+                None => format!("{type_name} {value:?}"),
+            },
+            ValueRef::Blob(value) => format!("{type_name} of length {}", value.len()),
+        }
+    }
 }
 
 #[inline]
@@ -427,6 +445,24 @@ mod tests {
     use crate::{Result, Value};
     use geo_traits::{CoordTrait, GeometryTrait, PointTrait};
     use geo_types::Point;
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn describe_shows_the_type_and_the_value() {
+        let long_text = "あ".repeat(101);
+        let cut_text = format!("TEXT \"{}\"...", "あ".repeat(100));
+        for (value, expected) in [
+            (ValueRef::Null, "NULL"),
+            (ValueRef::Integer(-1), "INTEGER -1"),
+            (ValueRef::Real(1.0), "REAL 1.0"),
+            (ValueRef::Text(""), r#"TEXT """#),
+            (ValueRef::Text("a\nb"), r#"TEXT "a\nb""#),
+            (ValueRef::Text(&long_text), &cut_text),
+            (ValueRef::Blob(&[0, 1]), "BLOB of length 2"),
+        ] {
+            assert_eq!(value.describe(), expected);
+        }
+    }
 
     /// Create a layer of points with the properties `name` (text) and `value`
     /// (integer), and one feature per item of `rows`.

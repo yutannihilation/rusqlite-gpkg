@@ -38,7 +38,7 @@
 - `ArrowGpkgWriter` accepts more encodings of the geometry column. All of them are stored as WKB, and can be mixed between batches.
   - The native GeoArrow types: `geoarrow.point`, `geoarrow.linestring`, `geoarrow.polygon`, `geoarrow.multipoint`, `geoarrow.multilinestring`, `geoarrow.multipolygon`, `geoarrow.geometrycollection`, and `geoarrow.geometry`. If there is a `geoarrow.wkb` column, too, it is the geometry column.
   - WKB in a `BinaryView`, which DataFusion and the tools built on it use for the WKB in Parquet files.
-- `ArrowGpkgWriter` and `ArrowGpkgAttributeWriter` accept `Date32` and `Timestamp` columns, and store them as `DATE` and `DATETIME` (#106). So, copying a table keeps these columns, which previously became `TEXT`. A timestamp is stored in UTC, and one without a time zone is regarded as UTC. A value that GeoPackage cannot represent, i.e. a timestamp more precise than a millisecond, or a year not between 0 and 9999, is the new `GpkgError::UnsupportedArrowValue`.
+- `ArrowGpkgWriter` and `ArrowGpkgAttributeWriter` accept `Date32` and `Timestamp` columns, and store them as `DATE` and `DATETIME` (#106). So, copying a table keeps these columns, which previously became `TEXT`. A timestamp is stored in UTC, and one without a time zone is regarded as UTC. The format of GeoPackage has milliseconds, but a timestamp with microseconds is stored with 6 digits, so that nothing is lost; cast the column to milliseconds first to avoid that. A value that GeoPackage cannot represent, i.e. a timestamp more precise than a microsecond, or a year not between 0 and 9999, is the new `GpkgError::UnsupportedArrowValue`.
 
 ### Changed
 
@@ -67,7 +67,7 @@
   - `BufWriter` can no longer be used, because it tries to write the data of a failed write again, which made it impossible to roll back the change.
   - What the writer already contains is now discarded when a database is created.
 - **Breaking:** `ArrowGpkgReader` and `ArrowGpkgAttributeReader` now return a `DATE` column as `Date32`, and a `DATETIME` column as `Timestamp(Microsecond, "UTC")`, instead of strings (#106). They also accept the common variations of the format, such as an offset other than `Z`, or a space instead of `T`. A value that is not a date or a date-time is `GpkgError::InvalidArrowValue`. To read such a column, use `GpkgLayer` or `GpkgAttributeTable`, which still return the values as they are stored.
-- **Breaking:** `GpkgError::InvalidArrowValue` has a new field `column`, the name of the column that has the value (#106).
+- **Breaking:** `GpkgError::InvalidArrowValue` has a new field `column`, the name of the column that has the value, and its field `actual` is now a `String` that has the value in addition to its type, e.g. `REAL 1.5` (#106).
 - `bool` is now converted from any integer in `Value`, not only from 0 and 1. As in SQLite, 0 is `false`, and the others are `true` (#106).
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
