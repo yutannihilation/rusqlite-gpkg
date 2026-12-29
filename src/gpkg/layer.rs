@@ -964,7 +964,7 @@ pub(super) mod tests {
             )?;
 
         assert_eq!(
-            geometry_type_name,
+            Some(geometry_type_name.as_str()),
             geometry_type_to_str(GeometryType::Point.into())
         );
         assert_eq!(srs_id, 4326);
