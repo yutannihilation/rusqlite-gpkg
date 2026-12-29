@@ -34,7 +34,7 @@ Architecture used by the demo:
   `GpkgTilePyramid::put_image()` (the `image` feature), and reads them back
   (`TileReader`).
 - `web/wasm/src/io.rs`: bridges OPFS `FileSystemSyncAccessHandle` to Rust
-  `Read/Write/Seek`.
+  `Read/Write/Seek` and `SetLen`.
 
 Why this demo uses Hybrid VFS:
 
@@ -42,9 +42,12 @@ Why this demo uses Hybrid VFS:
   (`OpfsFile` here) while keeping sidecar files in memory.
 - This is useful when you want explicit control of where bytes go during
   generation, and when you want to connect custom browser storage flows.
-- In this demo, `Gpkg::open_with_writer("demo.sqlite", writer)` handles this
-  internally: it uses Hybrid VFS, registers a default VFS on first use, then
-  reuses that registration and replaces the writer on later calls.
+- In this demo, `HybridVfsBuilder::new_with_set_len(writer).open_gpkg("demo.sqlite")`
+  registers a default VFS on first use, then reuses that registration and
+  replaces the writer on later calls.
+- `OpfsFile` implements `SetLen`, so the OPFS file shrinks when SQLite shrinks the
+  database. For a writer that is only `Write + Seek`, use
+  `Gpkg::open_with_writer("demo.sqlite", writer)`.
 
 Implementation hints for your own app:
 

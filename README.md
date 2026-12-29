@@ -58,6 +58,11 @@ let gpkg = Gpkg::open_with_writer("demo.gpkg", opfs_writer)?;
 # Ok::<(), rusqlite_gpkg::GpkgError>(())
 ```
 
+With `open_with_writer()`, the output is never shrunk, so it can end with
+leftover pages after a rollback or `VACUUM`. SQLite ignores them. To avoid them,
+implement `SetLen` for the writer and use
+`HybridVfsBuilder::new_with_set_len(opfs_writer).open_gpkg("demo.gpkg")`.
+
 If you prefer a storage-agnostic flow, serialize a GeoPackage to bytes with
 `to_bytes()` and load it back with `from_bytes()`:
 

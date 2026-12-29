@@ -57,6 +57,11 @@
 //! # }
 //! ```
 //!
+//! With `open_with_writer()`, the output is never shrunk, so it can end with
+//! leftover pages after a rollback or `VACUUM`. SQLite ignores them. To avoid them,
+//! implement `SetLen` for the writer and use
+//! `HybridVfsBuilder::new_with_set_len(opfs_writer).open_gpkg("demo.sqlite")`.
+//!
 //! If you prefer a storage-agnostic flow, use `to_bytes()` / `from_bytes()`:
 //!
 //! ```no_run
@@ -271,4 +276,4 @@ pub use wkb::reader::{Dimension, GeometryType};
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
-pub use vfs::{HybridVfsBuilder, HybridVfsHandle};
+pub use vfs::{HybridVfsBuilder, HybridVfsHandle, SetLen};

@@ -1,6 +1,9 @@
 //! Single-file hybrid VFS for wasm.
 //!
 //! - Writes to the main database file are forwarded to a user-provided writer.
+//! - When SQLite shrinks the main database file, the writer is shrunk too if it
+//!   implements [`SetLen`] and was passed as such. A writer that is only
+//!   `Write + Seek` keeps the old pages past the end of the database.
 //! - Writes to sidecar files (`-wal`, `-shm`, `-journal`) stay in memory.
 //! - This VFS intentionally does not validate filename intent.
 //! - A full copy of the main database also stays in memory, because SQLite reads
@@ -16,12 +19,62 @@ use sqlite_wasm_rs::vfs::{
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 
 trait HybridWriter: Write + Seek {}
 impl<T: Write + Seek> HybridWriter for T {}
+
+/// A writer whose length can be changed, for [`HybridVfsBuilder::new_with_set_len()`]
+/// and [`HybridVfsHandle::replace_writer_with_set_len()`].
+///
+/// SQLite shrinks the database file when it rolls back a transaction that had
+/// grown the file, and when `VACUUM` or `auto_vacuum` frees pages. A writer that
+/// is only `Write + Seek` cannot follow this, so its output keeps the old pages
+/// past the end of the database.
+///
+/// For a wrapper around an OPFS `FileSystemSyncAccessHandle`, implement this with
+/// the `truncate()` method of the handle.
+pub trait SetLen: Write + Seek {
+    /// Change the length of the output to `len` bytes. Everything written before
+    /// this call must be in the output, cut off at `len`.
+    ///
+    /// The VFS calls this only to shrink the output, and it seeks before the next
+    /// write, so the position of the cursor after this call does not matter.
+    fn set_len(&mut self, len: u64) -> std::io::Result<()>;
+}
+
+impl SetLen for Cursor<Vec<u8>> {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        let len = usize::try_from(len)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        self.get_mut().resize(len, 0);
+        Ok(())
+    }
+}
+
+impl<W: SetLen> SetLen for BufWriter<W> {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        // Otherwise, the buffered data would be written past the new end later.
+        self.flush()?;
+        self.get_mut().set_len(len)
+    }
+}
+
+enum MainWriter {
+    WriteOnly(Box<dyn HybridWriter>),
+    Resizable(Box<dyn SetLen>),
+}
+
+impl MainWriter {
+    fn as_writer(&mut self) -> &mut dyn HybridWriter {
+        match self {
+            MainWriter::WriteOnly(writer) => writer,
+            MainWriter::Resizable(writer) => writer,
+        }
+    }
+}
 
 type SharedWriter = Rc<RefCell<WriterState>>;
 /// File data shared by every open handle of the same name. It becomes `None`
@@ -30,15 +83,15 @@ type SharedFile = Rc<RefCell<Option<Box<dyn FileData>>>>;
 type SharedFiles = Rc<RefCell<HashMap<String, SharedFile>>>;
 
 struct WriterState {
-    writer: Box<dyn HybridWriter>,
+    writer: MainWriter,
     /// Last known cursor position. `None` means unknown — initial state,
-    /// after a writer replacement, or after a failed seek/write that may
-    /// have left the cursor at an indeterminate offset.
+    /// after a writer replacement or a truncation, or after a failed seek/write
+    /// that may have left the cursor at an indeterminate offset.
     pos: Option<u64>,
 }
 
 impl WriterState {
-    fn new(writer: Box<dyn HybridWriter>) -> Self {
+    fn new(writer: MainWriter) -> Self {
         Self { writer, pos: None }
     }
 
@@ -49,10 +102,10 @@ impl WriterState {
     fn write_at(&mut self, buf: &[u8], offset: u64) -> std::io::Result<()> {
         if self.pos != Some(offset) {
             self.pos = None;
-            self.writer.seek(SeekFrom::Start(offset))?;
+            self.writer.as_writer().seek(SeekFrom::Start(offset))?;
             self.pos = Some(offset);
         }
-        match self.writer.write_all(buf) {
+        match self.writer.as_writer().write_all(buf) {
             Ok(()) => {
                 self.pos = Some(offset + buf.len() as u64);
                 Ok(())
@@ -64,11 +117,22 @@ impl WriterState {
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
+    /// Shrink the output to `len` bytes, if the writer can do it.
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        match &mut self.writer {
+            MainWriter::WriteOnly(_) => Ok(()),
+            MainWriter::Resizable(writer) => {
+                self.pos = None;
+                writer.set_len(len)
+            }
+        }
     }
 
-    fn replace(&mut self, writer: Box<dyn HybridWriter>) {
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.as_writer().flush()
+    }
+
+    fn replace(&mut self, writer: MainWriter) {
         self.writer = writer;
         self.pos = None;
     }
@@ -80,7 +144,7 @@ thread_local! {
 
 /// Builder that holds the writer used for main database file writes.
 pub struct HybridVfsBuilder {
-    writer: Box<dyn HybridWriter>,
+    writer: MainWriter,
 }
 
 #[derive(Clone)]
@@ -92,9 +156,21 @@ pub struct HybridVfsHandle {
 
 impl HybridVfsBuilder {
     /// Create a single-file hybrid VFS builder.
+    ///
+    /// The output is never shrunk, so it can end with leftover pages, such as
+    /// those of a transaction that was rolled back. SQLite ignores them. To avoid
+    /// them, use [`new_with_set_len()`](Self::new_with_set_len).
     pub fn new<W: Write + Seek + 'static>(writer: W) -> Self {
         Self {
-            writer: Box::new(writer),
+            writer: MainWriter::WriteOnly(Box::new(writer)),
+        }
+    }
+
+    /// Same as [`new()`](Self::new), but the output is also shrunk when SQLite
+    /// shrinks the database file.
+    pub fn new_with_set_len<W: SetLen + 'static>(writer: W) -> Self {
+        Self {
+            writer: MainWriter::Resizable(Box::new(writer)),
         }
     }
 
@@ -142,7 +218,7 @@ impl HybridVfsBuilder {
         let handle = DEFAULT_HYBRID_VFS.with(|slot| -> CrateResult<HybridVfsHandle> {
             let mut slot = slot.borrow_mut();
             if let Some(handle) = slot.as_ref() {
-                handle.replace_boxed_writer(writer);
+                handle.replace_main_writer(writer);
                 return Ok(handle.clone());
             }
 
@@ -181,11 +257,20 @@ impl HybridVfsHandle {
     /// So, the next `open_gpkg()` creates a new GeoPackage, also with a filename
     /// used before. Finish with the previous `Gpkg` first: if it is still alive,
     /// its reads and writes fail.
+    ///
+    /// The output of the new writer is never shrunk, even if the previous writer
+    /// was passed as [`SetLen`]. See [`HybridVfsBuilder::new()`].
     pub fn replace_writer<W: Write + Seek + 'static>(&self, writer: W) {
-        self.replace_boxed_writer(Box::new(writer));
+        self.replace_main_writer(MainWriter::WriteOnly(Box::new(writer)));
     }
 
-    fn replace_boxed_writer(&self, writer: Box<dyn HybridWriter>) {
+    /// Same as [`replace_writer()`](Self::replace_writer), but the output is also
+    /// shrunk when SQLite shrinks the database file.
+    pub fn replace_writer_with_set_len<W: SetLen + 'static>(&self, writer: W) {
+        self.replace_main_writer(MainWriter::Resizable(Box::new(writer)));
+    }
+
+    fn replace_main_writer(&self, writer: MainWriter) {
         self.clear_files();
         self.writer.borrow_mut().replace(writer);
     }
@@ -274,7 +359,7 @@ impl FileData for MemFile {
     }
 }
 
-/// An in-memory file that also forwards every write to the writer.
+/// An in-memory file that also forwards every write and truncation to the writer.
 struct MainFile {
     mem: MemFile,
     writer: SharedWriter,
@@ -306,6 +391,13 @@ impl FileData for MainFile {
     }
 
     fn truncate(&mut self, size: u64) -> VfsResult<()> {
+        // The writer goes first. SQLite truncates only a file that is larger than
+        // the new size, so if this fails, the size in memory has to stay as it was
+        // for SQLite to try again.
+        self.writer
+            .borrow_mut()
+            .truncate(size)
+            .map_err(|e| VfsError::new(VfsErrorCode::IoTruncate, e.to_string().into()))?;
         self.mem.truncate(size)
     }
 
@@ -516,6 +608,17 @@ mod tests {
         }
     }
 
+    impl SetLen for SharedCursor {
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.0.borrow_mut().set_len(len)
+        }
+    }
+
+    fn write_only(writer: impl Write + Seek + 'static) -> SharedWriter {
+        let writer = MainWriter::WriteOnly(Box::new(writer));
+        Rc::new(RefCell::new(WriterState::new(writer)))
+    }
+
     #[wasm_bindgen_test]
     fn identifies_main_sqlite_file_by_suffix() {
         assert!(is_main_sqlite_file("data.sqlite"));
@@ -552,9 +655,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn handle_clear_files_drops_entries_visible_to_state() {
-        let writer: SharedWriter = Rc::new(RefCell::new(WriterState::new(Box::new(Cursor::new(
-            Vec::<u8>::new(),
-        )))));
+        let writer = write_only(Cursor::new(Vec::<u8>::new()));
         let files: SharedFiles = Rc::new(RefCell::new(HashMap::new()));
         let state = HybridState {
             files: files.clone(),
@@ -581,9 +682,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn main_file_writes_forward_to_writer_at_offset() {
         let cursor = Rc::new(RefCell::new(Cursor::new(Vec::<u8>::new())));
-        let writer: SharedWriter = Rc::new(RefCell::new(WriterState::new(Box::new(SharedCursor(
-            cursor.clone(),
-        )))));
+        let writer = write_only(SharedCursor(cursor.clone()));
         let mut file = MainFile::new(writer);
 
         // The second write lands at offset 1, not appended at offset 3.
@@ -597,6 +696,119 @@ mod tests {
         assert_eq!(buf, [1, 9, 3, 0]);
         assert_eq!(file.size().expect("size should succeed"), 3);
         assert_eq!(cursor.borrow().get_ref().as_slice(), &[1, 9, 3]);
+    }
+
+    #[wasm_bindgen_test]
+    fn main_file_truncates_a_buffered_writer() {
+        let cursor = Rc::new(RefCell::new(Cursor::new(Vec::<u8>::new())));
+        let writer = MainWriter::Resizable(Box::new(BufWriter::new(SharedCursor(cursor.clone()))));
+        let mut file = MainFile::new(Rc::new(RefCell::new(WriterState::new(writer))));
+
+        file.write(&[1, 2, 3, 4], 0).expect("write should succeed");
+        // The data is still in the buffer here.
+        assert!(cursor.borrow().get_ref().is_empty());
+        file.truncate(2).expect("truncate should succeed");
+        assert_eq!(cursor.borrow().get_ref().as_slice(), &[1, 2]);
+
+        // The next write lands at its offset, not at the cursor before `truncate()`.
+        file.write(&[5, 6], 2).expect("write should succeed");
+        file.flush().expect("flush should succeed");
+        assert_eq!(cursor.borrow().get_ref().as_slice(), &[1, 2, 5, 6]);
+        assert_eq!(file.size().expect("size should succeed"), 4);
+    }
+
+    #[wasm_bindgen_test]
+    fn main_file_keeps_its_size_when_the_writer_fails_to_truncate() {
+        struct FailingSetLen(Cursor<Vec<u8>>);
+        impl Write for FailingSetLen {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        impl Seek for FailingSetLen {
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        impl SetLen for FailingSetLen {
+            fn set_len(&mut self, _len: u64) -> io::Result<()> {
+                Err(io::Error::other("cannot truncate"))
+            }
+        }
+
+        let writer = MainWriter::Resizable(Box::new(FailingSetLen(Cursor::default())));
+        let mut file = MainFile::new(Rc::new(RefCell::new(WriterState::new(writer))));
+        file.write(&[1, 2, 3, 4], 0).expect("write should succeed");
+
+        assert!(file.truncate(2).is_err());
+        assert_eq!(file.size().expect("size should succeed"), 4);
+    }
+
+    /// Grow the database and shrink it again, by a rollback and by `VACUUM`. After
+    /// each, `check` gets the database as SQLite sees it.
+    fn shrink_database(gpkg: &Gpkg, check: impl Fn(&[u8])) {
+        let columns = [ColumnSpec {
+            name: "data".to_string(),
+            column_type: ColumnType::Blob,
+        }];
+        let table = gpkg
+            .create_attribute_table("t", &columns)
+            .expect("create table");
+        let row = [Value::from(vec![7_u8; 16 * 1024])];
+        let conn = &gpkg.conn;
+
+        // With a tiny cache, SQLite writes the pages before the transaction ends.
+        conn.execute_batch("PRAGMA cache_size = 1; BEGIN")
+            .expect("begin");
+        for _ in 0..20 {
+            table.insert(&row).expect("insert");
+        }
+        conn.execute_batch("ROLLBACK").expect("rollback");
+        check(&gpkg.to_bytes().expect("to_bytes"));
+
+        for _ in 0..20 {
+            table.insert(&row).expect("insert");
+        }
+        conn.execute_batch("DELETE FROM t; VACUUM").expect("vacuum");
+        check(&gpkg.to_bytes().expect("to_bytes"));
+
+        // The output is still written correctly after it was shrunk.
+        table.insert(&row).expect("insert");
+        check(&gpkg.to_bytes().expect("to_bytes"));
+    }
+
+    #[wasm_bindgen_test]
+    fn writer_with_set_len_is_shrunk_with_the_database() {
+        let vfs = HybridVfsBuilder::new_with_set_len(Cursor::new(Vec::new()))
+            .register_reusable("test-set-len", false)
+            .expect("register");
+        let cursor = Rc::new(RefCell::new(Cursor::new(Vec::<u8>::new())));
+        vfs.replace_writer_with_set_len(SharedCursor(cursor.clone()));
+        let gpkg = vfs.open_gpkg("set_len.gpkg").expect("open");
+
+        shrink_database(&gpkg, |database| {
+            let cursor = cursor.borrow();
+            assert_eq!(cursor.get_ref().len(), database.len());
+            assert!(cursor.get_ref().as_slice() == database);
+        });
+    }
+
+    #[wasm_bindgen_test]
+    fn writer_without_set_len_keeps_the_old_pages() {
+        let cursor = Rc::new(RefCell::new(Cursor::new(Vec::<u8>::new())));
+        let vfs = HybridVfsBuilder::new(SharedCursor(cursor.clone()))
+            .register_reusable("test-no-set-len", false)
+            .expect("register");
+        let gpkg = vfs.open_gpkg("no_set_len.gpkg").expect("open");
+
+        shrink_database(&gpkg, |database| {
+            let cursor = cursor.borrow();
+            assert!(cursor.get_ref().len() > database.len());
+            assert!(cursor.get_ref().starts_with(database));
+        });
     }
 
     struct CountingSeek {
@@ -623,11 +835,10 @@ mod tests {
     #[wasm_bindgen_test]
     fn main_file_skips_seek_for_sequential_writes() {
         let seek_count = Rc::new(RefCell::new(0_usize));
-        let writer: SharedWriter =
-            Rc::new(RefCell::new(WriterState::new(Box::new(CountingSeek {
-                inner: Cursor::new(Vec::<u8>::new()),
-                seek_count: seek_count.clone(),
-            }))));
+        let writer = write_only(CountingSeek {
+            inner: Cursor::new(Vec::<u8>::new()),
+            seek_count: seek_count.clone(),
+        });
         let mut file = MainFile::new(writer);
 
         file.write(&[1, 2, 3], 0).expect("first write");

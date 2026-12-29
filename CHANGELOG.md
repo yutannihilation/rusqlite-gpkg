@@ -37,6 +37,9 @@
 - `ArrowGpkgWriter` accepts more encodings of the geometry column. All of them are stored as WKB, and can be mixed between batches.
   - The native GeoArrow types: `geoarrow.point`, `geoarrow.linestring`, `geoarrow.polygon`, `geoarrow.multipoint`, `geoarrow.multilinestring`, `geoarrow.multipolygon`, `geoarrow.geometrycollection`, and `geoarrow.geometry`. If there is a `geoarrow.wkb` column, too, it is the geometry column.
   - WKB in a `BinaryView`, which DataFusion and the tools built on it use for the WKB in Parquet files.
+- On `wasm32-unknown-unknown`, the output written through the hybrid VFS can now shrink with the database (#61). SQLite shrinks the database file when it rolls back a transaction that had grown it, and on `VACUUM`. Without this, the output keeps the old pages past the end of the database; SQLite ignores them, but the file is larger than needed and contains data that was rolled back or deleted.
+  - Implement the new trait `SetLen` for the writer (e.g. with `truncate()` of an OPFS `FileSystemSyncAccessHandle`), and pass it to `HybridVfsBuilder::new_with_set_len()` or `HybridVfsHandle::replace_writer_with_set_len()`. It is already implemented for `Cursor<Vec<u8>>` and for `BufWriter` around a `SetLen` writer.
+  - `Gpkg::open_with_writer()`, `HybridVfsBuilder::new()`, and `HybridVfsHandle::replace_writer()` still take any `Write + Seek`, and their output is still not shrunk.
 
 ### Changed
 
