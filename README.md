@@ -95,12 +95,13 @@ From a `Gpkg`, you can discover or create content:
 
 Feature layers:
 - `list_layers()` returns the feature layer names.
-- `get_layer(name)` loads a `GpkgLayer` by name.
+- `get_layer(name)` loads a `GpkgLayer` by name. Layers defined as SQL views are not supported.
 - `create_layer(...)` creates a new feature layer and returns a `GpkgLayer`.
 
 Attribute tables:
 - `list_attribute_tables()` returns the attribute table names.
-- `get_attribute_table(name)` loads a `GpkgAttributeTable` by name.
+- `get_attribute_table(name)` loads a `GpkgAttributeTable` by name. Attribute tables defined as SQL
+  views are not supported.
 - `create_attribute_table(...)` creates a new attribute table and returns a `GpkgAttributeTable`.
 
 Tile pyramids:

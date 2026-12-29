@@ -1031,7 +1031,8 @@ pub(crate) fn table_exists(conn: &rusqlite::Connection, table: &str) -> rusqlite
         .query_row([table], |row| row.get(0))
 }
 
-// GeoPackage allows a tile pyramid to be an SQL view (Requirement 153).
+// GeoPackage allows a layer, an attribute table, and a tile pyramid to be an SQL view (Requirements
+// 150, 151, and 153).
 pub(crate) fn is_view(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = ?1 COLLATE NOCASE)",
