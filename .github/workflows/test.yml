@@ -9,6 +9,25 @@ on:
       - main
 
 jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      # web/, fuzz/ and benchmarks/ are separate packages, so cargo fmt has to run for each of them
+      - name: Check formatting
+        run: |
+          status=0
+          for manifest in $(git ls-files 'Cargo.toml' '**/Cargo.toml'); do
+            echo "Checking $manifest"
+            cargo fmt --manifest-path "$manifest" -- --check || status=1
+          done
+          exit $status
+
   test:
     runs-on: ubuntu-latest
     steps:
