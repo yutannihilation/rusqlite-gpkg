@@ -109,7 +109,10 @@ impl GpkgAttributeTable {
     }
 
     /// Update the row with the given primary key.
-    pub fn update<'p, P>(&self, properties: P, id: i64) -> Result<()>
+    ///
+    /// The primary key is usually an integer. For a table whose primary key is
+    /// of another type (e.g. text), pass a value of that type.
+    pub fn update<'p, P>(&self, properties: P, id: impl Into<Value>) -> Result<()>
     where
         P: IntoIterator<Item = &'p Value>,
     {
@@ -122,7 +125,7 @@ impl GpkgAttributeTable {
 
         self.ensure_writable()?;
 
-        let params = params_from_row(None, properties, Some(id));
+        let params = params_from_row(None, properties, Some(id.into()));
         let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
         stmt.execute(params)?;
         Ok(())
@@ -130,10 +133,12 @@ impl GpkgAttributeTable {
 
     /// Delete the row with the given primary key. Returns whether the row
     /// existed.
-    pub fn delete(&self, id: i64) -> Result<bool> {
+    ///
+    /// As in [`update()`](Self::update), the primary key can be of any type.
+    pub fn delete(&self, id: impl Into<Value>) -> Result<bool> {
         self.ensure_writable()?;
         let sql = sql_delete_row(&self.table_name, &self.primary_key.name);
-        let deleted = self.conn.prepare_cached(&sql)?.execute([id])?;
+        let deleted = self.conn.prepare_cached(&sql)?.execute([id.into()])?;
         Ok(deleted > 0)
     }
 
@@ -188,6 +193,7 @@ fn row_to_attribute_row(
 mod tests {
     use crate::GpkgError;
     use crate::Result;
+    use crate::Value;
     use crate::gpkg::Gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
@@ -399,6 +405,37 @@ mod tests {
         assert!(!table.delete(2)?);
         let ids: Vec<i64> = table.rows()?.iter().map(|row| row.id()).collect();
         assert_eq!(ids, [1, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn updates_and_deletes_by_non_integer_primary_key() -> Result<()> {
+        for (key_type, a, b) in [
+            ("TEXT", Value::from("a"), Value::from("b")),
+            ("BLOB", Value::from(vec![0x61]), Value::from(vec![0x62])),
+            ("REAL", Value::from(0.5), Value::from(1.5)),
+        ] {
+            let gpkg = Gpkg::open_in_memory()?;
+            gpkg.conn.execute_batch(&format!(
+                "CREATE TABLE attrs (code {key_type} PRIMARY KEY, value INTEGER);
+                 INSERT INTO gpkg_contents (table_name, data_type, identifier)
+                 VALUES ('attrs', 'attributes', 'attrs');"
+            ))?;
+            gpkg.conn
+                .execute("INSERT INTO attrs VALUES (?1, 1), (?2, 2)", [&a, &b])?;
+            let table = gpkg.get_attribute_table("attrs")?;
+
+            table.update(params![10], a.clone())?;
+            assert!(table.delete(b.clone())?, "{key_type}");
+            assert!(!table.delete(b)?, "{key_type}");
+
+            let row: (Value, i64) =
+                gpkg.conn
+                    .query_one("SELECT code, value FROM attrs", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
+            assert_eq!(row, (a, 10));
+        }
         Ok(())
     }
 
