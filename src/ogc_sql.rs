@@ -110,8 +110,9 @@ WHERE table_name = (
 )
 ";
 
-// SQL used by `Gpkg::delete_layer()` to remove everything that refers to a
-// layer. It follows what GDAL's GeoPackage driver does on layer deletion.
+// SQL used by `Gpkg::delete_layer()`, `delete_attribute_table()`, and
+// `delete_tile_pyramid()` to remove everything that refers to a table. It
+// follows what GDAL's GeoPackage driver does on layer deletion.
 
 // Some GeoPackage tables are optional, so check before touching them.
 const SQL_TABLE_EXISTS: &str = "
@@ -150,22 +151,13 @@ WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
 ORDER BY name
 ";
 
-pub(crate) const SQL_DELETE_GPKG_CONTENTS: &str =
-    "DELETE FROM gpkg_contents WHERE table_name = ?1 COLLATE NOCASE";
-
-pub(crate) const SQL_DELETE_GPKG_GEOMETRY_COLUMNS: &str =
-    "DELETE FROM gpkg_geometry_columns WHERE table_name = ?1 COLLATE NOCASE";
-
-pub(crate) const SQL_DELETE_GPKG_EXTENSIONS: &str =
-    "DELETE FROM gpkg_extensions WHERE table_name = ?1 COLLATE NOCASE";
-
-// gpkg_data_columns: the Schema extension.
-pub(crate) const SQL_DELETE_GPKG_DATA_COLUMNS: &str =
-    "DELETE FROM gpkg_data_columns WHERE table_name = ?1 COLLATE NOCASE";
-
-// gpkg_ogr_contents: the feature counts GDAL keeps per table.
-pub(crate) const SQL_DELETE_GPKG_OGR_CONTENTS: &str =
-    "DELETE FROM gpkg_ogr_contents WHERE table_name = ?1 COLLATE NOCASE";
+/// Delete the rows for table ?1 from a metadata table with a `table_name` column.
+pub(crate) fn sql_delete_rows_of_table(metadata_table: &str) -> String {
+    format!(
+        "DELETE FROM {} WHERE table_name = ?1 COLLATE NOCASE",
+        quote_identifier(metadata_table)
+    )
+}
 
 // gpkg_metadata records that only the given table uses. A record is kept if
 // a reference of another table, or of the GeoPackage as a whole (`table_name`
@@ -182,9 +174,6 @@ WHERE table_name = ?1 COLLATE NOCASE AND md_parent_id IS NULL
     WHERE table_name IS NOT ?1 COLLATE NOCASE AND md_parent_id IS NOT NULL
   )
 ";
-
-pub(crate) const SQL_DELETE_GPKG_METADATA_REFERENCE: &str =
-    "DELETE FROM gpkg_metadata_reference WHERE table_name = ?1 COLLATE NOCASE";
 
 pub(crate) const SQL_DELETE_GPKG_METADATA: &str = "DELETE FROM gpkg_metadata WHERE id = ?1";
 
@@ -244,6 +233,7 @@ where
     )
 }
 
+/// Drop a table. Its triggers are dropped as well.
 pub(crate) fn sql_drop_table(layer_name: &str) -> String {
     format!("DROP TABLE {}", quote_identifier(layer_name))
 }
@@ -989,11 +979,6 @@ END;\n",
         }
     }
     sql
-}
-
-pub(crate) fn sql_drop_tile_pyramid_table(table: &str) -> String {
-    // Dropping the table drops its triggers as well.
-    format!("DROP TABLE {}", quote_identifier(table))
 }
 
 pub(crate) fn sql_select_tile(table: &str) -> String {
