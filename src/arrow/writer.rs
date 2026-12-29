@@ -219,7 +219,7 @@ impl<'a> ArrowGpkgWriter<'a> {
         let columns: Vec<ColumnArray> = state
             .col_indices
             .iter()
-            .map(|&i| ColumnArray::new(batch.schema_ref().field(i).name(), batch.column(i)))
+            .map(|&i| ColumnArray::new(batch, i))
             .collect::<Result<_>>()?;
         let mut has_z = false;
         let mut has_m = false;
@@ -230,7 +230,7 @@ impl<'a> ArrowGpkgWriter<'a> {
         let schema = batch.schema_ref();
         let geom_field = schema.field(state.geom_index);
         let geometry_column = if is_wkb_field(geom_field) {
-            GeometryColumn::Wkb(ColumnArray::new(geom_field.name(), geom_array)?)
+            GeometryColumn::Wkb(ColumnArray::new(batch, state.geom_index)?)
         } else {
             GeometryColumn::Native(from_arrow_array(geom_array, geom_field)?)
         };

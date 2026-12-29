@@ -4,8 +4,16 @@
 //! These use the civil types of jiff instead of [`jiff::Timestamp`], because its range ends at
 //! `9999-12-30T22:00:00Z`, while `9999-12-31T23:59:59Z` is commonly used as "no end".
 
-use arrow_array::types::{ArrowPrimitiveType, ArrowTimestampType, Date32Type};
-use arrow_array::{PrimitiveArray, StringArray};
+use std::fmt::Write;
+
+use arrow_array::builder::StringBuilder;
+use arrow_array::cast::AsArray;
+use arrow_array::temporal_conversions::SECONDS_IN_DAY;
+use arrow_array::types::{
+    ArrowPrimitiveType, ArrowTimestampType, Date32Type, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+};
+use arrow_array::{Array, PrimitiveArray, StringArray};
 use arrow_schema::{DataType, TimeUnit};
 use jiff::SignedDuration;
 use jiff::civil::{DateTime, Time, date};
@@ -14,17 +22,13 @@ use jiff::fmt::temporal::Pieces;
 use crate::error::{GpkgError, Result};
 
 const UNIX_EPOCH: DateTime = date(1970, 1, 1).at(0, 0, 0, 0);
-const SECONDS_PER_DAY: i64 = 86_400;
-
-/// The time zone of the timestamps that the readers return.
-pub(super) const UTC: &str = "UTC";
 
 /// The type to read a `DATETIME` column as.
 ///
 /// GeoPackage has only milliseconds, but the files of other tools can have more digits (e.g.,
 /// Python writes microseconds). Nanoseconds would limit the years to 1677-2262.
 pub(super) fn timestamp_data_type() -> DataType {
-    DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
+    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
 }
 
 /// Parse a text into the time since the Unix epoch. A text without an offset is in UTC, as in
@@ -47,10 +51,10 @@ fn parse(text: &str) -> Option<SignedDuration> {
 /// text is not a date, or has a time other than midnight, which would be lost.
 pub(super) fn parse_date32(text: &str) -> Option<i32> {
     let duration = parse(text)?;
-    if duration.subsec_nanos() != 0 || duration.as_secs() % SECONDS_PER_DAY != 0 {
+    if duration.subsec_nanos() != 0 || duration.as_secs() % SECONDS_IN_DAY != 0 {
         return None;
     }
-    i32::try_from(duration.as_secs() / SECONDS_PER_DAY).ok()
+    i32::try_from(duration.as_secs() / SECONDS_IN_DAY).ok()
 }
 
 /// Parse the text of a `DATETIME` column into the value of an array of [`timestamp_data_type()`].
@@ -73,58 +77,85 @@ fn to_datetime(duration: SignedDuration) -> std::result::Result<DateTime, &'stat
         .ok_or("the year is not between 0 and 9999")
 }
 
-/// Convert an array into the texts to store in a `DATE` column (`YYYY-MM-DD`). `column` is the name
-/// of the column, for the error.
-pub(super) fn date32_to_text(
-    column: &str,
-    array: &PrimitiveArray<Date32Type>,
-) -> Result<StringArray> {
-    to_text(column, array, |days| {
-        let duration = SignedDuration::from_secs(i64::from(days) * SECONDS_PER_DAY);
-        Ok(to_datetime(duration)?.date().to_string())
+/// Convert a `Date32` or `Timestamp` array into the texts to store in a `DATE` (`YYYY-MM-DD`) or
+/// `DATETIME` (`YYYY-MM-DDTHH:MM:SS.SSSZ`) column. `column` is the name of the column, for the error.
+pub(super) fn to_text(column: &str, array: &dyn Array) -> Result<StringArray> {
+    let text = match array.data_type() {
+        DataType::Date32 => date32_to_text(array.as_primitive()),
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => {
+                timestamp_to_text::<TimestampSecondType>(array, SignedDuration::from_secs)
+            }
+            TimeUnit::Millisecond => {
+                timestamp_to_text::<TimestampMillisecondType>(array, SignedDuration::from_millis)
+            }
+            TimeUnit::Microsecond => {
+                timestamp_to_text::<TimestampMicrosecondType>(array, SignedDuration::from_micros)
+            }
+            TimeUnit::Nanosecond => {
+                timestamp_to_text::<TimestampNanosecondType>(array, SignedDuration::from_nanos)
+            }
+        },
+        other => unreachable!("neither a date nor a timestamp: {other}"),
+    };
+    text.map_err(|reason| GpkgError::UnsupportedArrowValue {
+        column: column.to_string(),
+        reason,
     })
 }
 
-/// Convert an array into the texts to store in a `DATETIME` column (`YYYY-MM-DDTHH:MM:SS.SSSZ`).
-///
+fn date32_to_text(
+    array: &PrimitiveArray<Date32Type>,
+) -> std::result::Result<StringArray, &'static str> {
+    build_text(array, "YYYY-MM-DD".len(), |days, text| {
+        let datetime = to_datetime(SignedDuration::from_secs(i64::from(days) * SECONDS_IN_DAY))?;
+        write!(text, "{}", datetime.date()).expect(INFALLIBLE);
+        Ok(())
+    })
+}
+
 /// The value is an instant in UTC, whatever the time zone of the array is. If it has no time zone,
 /// it is a local time in an unknown one, which this regards as UTC.
-pub(super) fn timestamp_to_text<T: ArrowTimestampType>(
-    column: &str,
-    array: &PrimitiveArray<T>,
-) -> Result<StringArray> {
-    to_text(column, array, |value| {
-        let duration = match T::UNIT {
-            TimeUnit::Second => SignedDuration::from_secs(value),
-            TimeUnit::Millisecond => SignedDuration::from_millis(value),
-            TimeUnit::Microsecond => SignedDuration::from_micros(value),
-            TimeUnit::Nanosecond => SignedDuration::from_nanos(value),
-        };
+fn timestamp_to_text<T: ArrowTimestampType>(
+    array: &dyn Array,
+    to_duration: fn(i64) -> SignedDuration,
+) -> std::result::Result<StringArray, &'static str> {
+    let array = array.as_primitive::<T>();
+    build_text(array, "YYYY-MM-DDTHH:MM:SS.SSSZ".len(), |value, text| {
+        let duration = to_duration(value);
         if duration.subsec_nanos() % 1_000_000 != 0 {
             return Err("it is more precise than a millisecond; cast the column to milliseconds");
         }
-        Ok(format!("{:.3}Z", to_datetime(duration)?))
+        write!(text, "{:.3}Z", to_datetime(duration)?).expect(INFALLIBLE);
+        Ok(())
     })
 }
 
-fn to_text<T: ArrowPrimitiveType>(
-    column: &str,
+const INFALLIBLE: &str = "writing to a StringBuilder never fails";
+
+/// Build an array of texts of the length `text_len`, which `write_value` writes.
+fn build_text<T: ArrowPrimitiveType>(
     array: &PrimitiveArray<T>,
-    value_to_text: impl Fn(T::Native) -> std::result::Result<String, &'static str>,
-) -> Result<StringArray> {
-    array
-        .iter()
-        .map(|value| value.map(&value_to_text).transpose())
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|reason| GpkgError::UnsupportedArrowValue {
-            column: column.to_string(),
-            reason,
-        })
+    text_len: usize,
+    write_value: impl Fn(T::Native, &mut StringBuilder) -> std::result::Result<(), &'static str>,
+) -> std::result::Result<StringArray, &'static str> {
+    let mut builder = StringBuilder::with_capacity(array.len(), text_len * array.len());
+    for value in array {
+        match value {
+            Some(value) => {
+                write_value(value, &mut builder)?;
+                // This ends the value written above.
+                builder.append_value("");
+            }
+            None => builder.append_null(),
+        }
+    }
+    Ok(builder.finish())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{date32_to_text, parse_date32, parse_timestamp, timestamp_to_text};
+    use super::{parse_date32, parse_timestamp, to_text};
     use crate::GpkgError;
     use arrow_array::types::ArrowTimestampType;
     use arrow_array::{
@@ -194,7 +225,7 @@ mod tests {
     fn formats_dates() -> crate::Result<()> {
         let array = Date32Array::from(vec![Some(19_737), None, Some(-719_528), Some(2_932_896)]);
         assert_eq!(
-            date32_to_text("col", &array)?,
+            to_text("col", &array)?,
             StringArray::from(vec![
                 Some("2024-01-15"),
                 None,
@@ -203,10 +234,7 @@ mod tests {
             ])
         );
         for days in [-719_529, 2_932_897, i32::MIN, i32::MAX] {
-            assert_unsupported(
-                date32_to_text("col", &Date32Array::from(vec![days])),
-                "year",
-            );
+            assert_unsupported(to_text("col", &Date32Array::from(vec![days])), "year");
         }
         Ok(())
     }
@@ -224,7 +252,7 @@ mod tests {
                 array.with_timezone("+09:00"),
             ] {
                 let expected = StringArray::from(vec![Some(expected), None]);
-                assert_eq!(timestamp_to_text("col", &array)?, expected);
+                assert_eq!(to_text("col", &array)?, expected);
             }
             Ok(())
         }
@@ -250,16 +278,16 @@ mod tests {
     #[test]
     fn rejects_timestamps_that_datetime_cannot_represent() {
         assert_unsupported(
-            timestamp_to_text("col", &TimestampMicrosecondArray::from(vec![MICROS + 1])),
+            to_text("col", &TimestampMicrosecondArray::from(vec![MICROS + 1])),
             "millisecond",
         );
         assert_unsupported(
-            timestamp_to_text("col", &TimestampNanosecondArray::from(vec![-1])),
+            to_text("col", &TimestampNanosecondArray::from(vec![-1])),
             "millisecond",
         );
         for seconds in [-62_167_219_201, 253_402_300_800, i64::MIN, i64::MAX] {
             assert_unsupported(
-                timestamp_to_text("col", &TimestampSecondArray::from(vec![seconds])),
+                to_text("col", &TimestampSecondArray::from(vec![seconds])),
                 "year",
             );
         }

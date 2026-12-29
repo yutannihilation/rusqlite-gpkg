@@ -105,18 +105,16 @@ impl ArrayBuilder {
             // A number is an error, because it can be a year, a Julian day, a Unix time, and so on.
             Self::Date(builder) => match value {
                 ValueRef::Null => builder.append_null(),
-                ValueRef::Text(t) => match datetime::parse_date32(t) {
-                    Some(days) => builder.append_value(days),
-                    None => return invalid("date (YYYY-MM-DD) or NULL"),
-                },
+                ValueRef::Text(t) if let Some(days) = datetime::parse_date32(t) => {
+                    builder.append_value(days);
+                }
                 _ => return invalid("date (YYYY-MM-DD) or NULL"),
             },
             Self::Datetime(builder) => match value {
                 ValueRef::Null => builder.append_null(),
-                ValueRef::Text(t) => match datetime::parse_timestamp(t) {
-                    Some(micros) => builder.append_value(micros),
-                    None => return invalid("date-time (YYYY-MM-DDTHH:MM:SS.SSSZ) or NULL"),
-                },
+                ValueRef::Text(t) if let Some(micros) = datetime::parse_timestamp(t) => {
+                    builder.append_value(micros);
+                }
                 _ => return invalid("date-time (YYYY-MM-DDTHH:MM:SS.SSSZ) or NULL"),
             },
             Self::Other(builder) => append_as_string(builder, value),

@@ -119,7 +119,7 @@ impl<'a> ArrowGpkgAttributeWriter<'a> {
         let columns: Vec<ColumnArray> = state
             .col_indices
             .iter()
-            .map(|&i| ColumnArray::new(batch.schema_ref().field(i).name(), batch.column(i)))
+            .map(|&i| ColumnArray::new(batch, i))
             .collect::<Result<_>>()?;
 
         for row_idx in 0..batch.num_rows() {

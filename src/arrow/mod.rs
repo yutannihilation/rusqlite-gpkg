@@ -98,14 +98,10 @@ use crate::ogc_sql::SQL_SELECT_GPKG_SPATIAL_REF_SYS;
 use crate::types::{ColumnSpec, ColumnType};
 use crate::{Gpkg, GpkgError};
 use arrow_array::cast::AsArray;
-use arrow_array::types::{
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
-};
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
-    StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch,
+    StringArray, StringViewArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use geoarrow_array::builder::WkbBuilder;
 use geoarrow_schema::{Crs, Metadata, WkbType};
@@ -174,8 +170,8 @@ const PRIMARY_KEY_METADATA_KEY: &str = "rusqlite_gpkg:primary_key";
 
 /// The column spec to read a primary key as. SQLite doesn't enforce the declared type of a key
 /// other than `INTEGER PRIMARY KEY`, and a value of another type (e.g., a binary UUID in a
-/// `VARCHAR` key) must not make the whole table unreadable. So, a text key is read like a
-/// `ColumnType::Other` column, which is also a string but accepts any value.
+/// `VARCHAR` key) must not make the whole table unreadable. So, a text, date, or date-time
+/// key is read as a string, like a `ColumnType::Other` column, which accepts any value.
 fn primary_key_to_read(primary_key: &ColumnSpec) -> ColumnSpec {
     let column_type = match primary_key.column_type {
         ColumnType::Varchar | ColumnType::Date | ColumnType::Datetime => ColumnType::Other,
@@ -209,7 +205,7 @@ fn primary_key_index(schema: &arrow_schema::Schema) -> Option<usize> {
 /// Check that all the rows of a batch have an id, if it has the primary key.
 ///
 /// SQLite would assign an id to a null, but it could be one that a later row has.
-fn check_primary_key_values(batch: &arrow_array::RecordBatch) -> crate::Result<()> {
+fn check_primary_key_values(batch: &RecordBatch) -> crate::Result<()> {
     if let Some(index) = primary_key_index(batch.schema_ref())
         && batch.column(index).null_count() > 0
     {
@@ -363,9 +359,10 @@ enum ColumnArray<'a> {
 }
 
 impl<'a> ColumnArray<'a> {
-    /// `column` is the name of the column, for the error.
-    fn new(column: &str, array: &'a dyn Array) -> crate::Result<Self> {
-        use arrow_schema::{DataType, TimeUnit};
+    fn new(batch: &'a RecordBatch, index: usize) -> crate::Result<Self> {
+        use arrow_schema::DataType;
+        let column = batch.schema_ref().field(index).name();
+        let array = batch.column(index).as_ref();
         Ok(match array.data_type() {
             DataType::Boolean => Self::Boolean(array.as_boolean()),
             DataType::Int8 => Self::Int8(array.as_primitive()),
@@ -384,26 +381,9 @@ impl<'a> ColumnArray<'a> {
             DataType::Binary => Self::Binary(array.as_binary()),
             DataType::LargeBinary => Self::LargeBinary(array.as_binary()),
             DataType::BinaryView => Self::BinaryView(array.as_binary_view()),
-            DataType::Date32 => {
-                Self::Datetime(datetime::date32_to_text(column, array.as_primitive())?)
+            DataType::Date32 | DataType::Timestamp(..) => {
+                Self::Datetime(datetime::to_text(column, array)?)
             }
-            DataType::Timestamp(unit, _) => Self::Datetime(match unit {
-                TimeUnit::Second => {
-                    datetime::timestamp_to_text::<TimestampSecondType>(column, array.as_primitive())
-                }
-                TimeUnit::Millisecond => datetime::timestamp_to_text::<TimestampMillisecondType>(
-                    column,
-                    array.as_primitive(),
-                ),
-                TimeUnit::Microsecond => datetime::timestamp_to_text::<TimestampMicrosecondType>(
-                    column,
-                    array.as_primitive(),
-                ),
-                TimeUnit::Nanosecond => datetime::timestamp_to_text::<TimestampNanosecondType>(
-                    column,
-                    array.as_primitive(),
-                ),
-            }?),
             // The writers reject the other types from the schema, before they read any value.
             other => unreachable!("unsupported Arrow data type: {other}"),
         })
@@ -479,7 +459,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        Array, Int64Array, RecordBatch, RecordBatchReader, TimestampMicrosecondArray,
+        ArrayRef, Int64Array, RecordBatch, RecordBatchReader, TimestampMicrosecondArray,
         TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema};
@@ -519,8 +499,9 @@ mod tests {
     #[test]
     fn column_array_rejects_uint64_above_i64_max() -> Result<()> {
         let max = i64::MAX as u64;
-        let array = UInt64Array::from(vec![max, max + 1]);
-        let column = ColumnArray::new("col", &array)?;
+        let array: ArrayRef = Arc::new(UInt64Array::from(vec![max, max + 1]));
+        let batch = RecordBatch::try_from_iter([("col", array)])?;
+        let column = ColumnArray::new(&batch, 0)?;
         assert_eq!(
             column.value(0)?,
             rusqlite::types::ValueRef::Integer(i64::MAX)
@@ -967,7 +948,7 @@ mod tests {
     fn timestamps_of_any_unit_and_time_zone_can_be_mixed() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         let mut writer = ArrowGpkgAttributeWriter::new(&gpkg, "attrs")?;
-        let arrays: [arrow_array::ArrayRef; 3] = [
+        let arrays: [ArrayRef; 3] = [
             Arc::new(TimestampSecondArray::from(vec![1_705_314_600])),
             Arc::new(
                 TimestampNanosecondArray::from(vec![1_705_314_600_000_000_000])
@@ -976,10 +957,8 @@ mod tests {
             // GeoPackage doesn't have microseconds.
             Arc::new(TimestampMicrosecondArray::from(vec![1_705_314_600_000_001])),
         ];
-        let [first, second, third] = arrays.map(|array| {
-            let field = Field::new("dt", array.data_type().clone(), true);
-            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array])
-        });
+        let [first, second, third] =
+            arrays.map(|array| RecordBatch::try_from_iter([("dt", array)]));
         writer.write(&first?)?;
         writer.write(&second?)?;
         let error = writer.write(&third?).expect_err("microseconds");
