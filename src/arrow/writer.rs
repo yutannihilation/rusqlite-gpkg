@@ -148,6 +148,11 @@ impl<'a> ArrowGpkgWriter<'a> {
     /// If reading or writing a batch fails, nothing of any batch is written,
     /// and the layer is not created either.
     ///
+    /// To copy a layer within a file, create the reader from the same [`Gpkg`]
+    /// as the writer. A reader with a connection of its own can fail with
+    /// "database is locked", because SQLite locks the file when the transaction
+    /// outgrows its cache.
+    ///
     /// The reader can be, for example, an [`ArrowGpkgReader`][crate::ArrowGpkgReader]
     /// or the reader of a Parquet file. For batches in memory, use
     /// [`RecordBatchIterator`][arrow_array::RecordBatchIterator]:
