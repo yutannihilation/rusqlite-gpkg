@@ -119,7 +119,7 @@ let layer = gpkg.get_layer(&layers[0])?;
 `GpkgLayer` represents a single feature table. You typically get it from
 `Gpkg::get_layer` (for existing data) or `Gpkg::create_layer` (for new data).
 It exposes the layer schema (geometry column name, property columns) and
-methods to iterate, insert, or update features. Insertions and updates accept
+methods to iterate, insert, update, or delete features. Insertions and updates accept
 any geometry that implements `geo_traits::GeometryTrait<T = f64>`, including
 common types from `geo_types` and parsed `wkt::Wkt`.
 

@@ -8,6 +8,7 @@
 - The readers can read only some of the property columns (#141). The other columns are not read from the database, which is several times faster for a layer with many columns or with long text or blob values.
   - `GpkgLayer::select_columns()` returns a `GpkgLayerReader`, which has the same methods for reading features as the layer: `features()`, `features_batch()`, `features_in_bbox()`, `for_each_feature()`, and so on.
   - `ArrowGpkgReader::new_with_columns()` and `ArrowGpkgAttributeReader::new_with_columns()` do the same for Arrow. The schema has only the primary key and the selected columns (and the geometry).
+- `GpkgLayer::delete()` and `GpkgAttributeTable::delete()` delete the feature or the row with the given ID, and return whether it existed (#109).
 - Spatial queries and layer statistics (#111).
   - `GpkgLayer::features_in_bbox()` returns the features whose bounding box intersects a box, `[min_x, min_y, max_x, max_y]`. It finds them through the R-tree spatial index. `for_each_feature_in_bbox()` and `try_for_each_feature_in_bbox()` visit them without collecting them.
   - `GpkgLayer::feature_count()` returns the number of features, and `GpkgLayer::extent()` the bounding box of all of them.
