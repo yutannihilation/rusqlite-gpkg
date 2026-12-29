@@ -56,6 +56,7 @@ impl InsertedRows {
 #[derive(Debug)]
 pub(super) struct CollectedRows {
     geometry_column: String,
+    primary_key: String,
     total_changes: u64,
     schema_version: i64,
     rows: InsertedRows,
@@ -79,6 +80,7 @@ impl CollectedRows {
         }
         Ok(Some(Self {
             geometry_column: layer.geometry_column.clone(),
+            primary_key: layer.primary_key.name.clone(),
             total_changes: conn.total_changes(),
             schema_version: schema_version(conn)?,
             rows: InsertedRows::default(),
@@ -87,9 +89,9 @@ impl CollectedRows {
 
     /// Whether the rows that a handle of the layer inserts can be collected. A
     /// handle that was opened before the table was changed can be for another
-    /// geometry column.
+    /// geometry column, or return the value of another column as the ID.
     pub(super) fn is_for(&self, layer: &GpkgLayer) -> bool {
-        self.geometry_column == layer.geometry_column
+        self.geometry_column == layer.geometry_column && self.primary_key == layer.primary_key.name
     }
 
     pub(super) fn add(&mut self, rowid: i64, bounds: Option<Bounds>) {

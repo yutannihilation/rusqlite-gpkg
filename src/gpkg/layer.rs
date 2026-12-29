@@ -2615,6 +2615,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn bulk_write_reads_the_table_if_a_stale_handle_has_another_primary_key() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let stale = redefine_points(
+            &gpkg,
+            "code INT PRIMARY KEY DEFAULT 70, geom POINT, value INTEGER",
+        )?;
+        let triggers = triggers(&stale)?;
+        gpkg.conn.execute_batch(
+            "DROP TABLE points;
+             CREATE TABLE points (
+               fid INTEGER PRIMARY KEY, geom POINT, value INTEGER, code INT DEFAULT 70
+             );",
+        )?;
+        for (_, sql) in triggers {
+            gpkg.conn.execute_batch(&sql)?;
+        }
+        let layer = gpkg.get_layer("points")?;
+
+        let reads_before = TABLE_READS.get();
+        layer.bulk_write(|| {
+            // The handle returns what it takes for the primary key.
+            assert_eq!(stale.insert(Point::new(1.0, 1.0), params![1])?, 70);
+            Ok(())
+        })?;
+        assert_eq!(TABLE_READS.get() - reads_before, 1);
+        let ids: Vec<i64> = rtree_rows(&layer)?.iter().map(|row| row.0).collect();
+        assert_eq!(ids, [1]);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        Ok(())
+    }
+
+    #[test]
     fn bulk_write_of_two_layers_builds_both_indexes() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         let expected = create_points(&gpkg, "expected")?;
