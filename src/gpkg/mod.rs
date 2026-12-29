@@ -11,6 +11,7 @@
 mod attribute_row;
 mod attribute_table;
 mod batch_iterator;
+mod contents;
 mod feature;
 mod feature_ref;
 #[allow(clippy::module_inception)]

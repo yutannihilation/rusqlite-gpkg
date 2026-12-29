@@ -1,14 +1,18 @@
 use crate::Value;
+use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_count_rows, sql_delete_all, sql_insert_row, sql_update_row};
-use crate::rtree::{drop_rtree_triggers, for_each_geometry_bounds, has_rtree, rebuild_rtree};
+use crate::rtree::{drop_rtree_triggers, geometry_extent, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
 use geo_traits::GeometryTrait;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::contents::ContentsState;
 use super::transaction::Transaction;
-use super::{GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry};
+use super::{
+    GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry, gpkg_geometry_bounds,
+};
 
 use crate::GpkgFeatureBatchIterator;
 use crate::GpkgFeatureRef;
@@ -31,6 +35,7 @@ pub struct GpkgLayer {
     pub(super) is_primary_key_assigned: bool,
     pub(super) insert_sql: String,
     pub(super) update_sql: String,
+    pub(super) contents_state: ContentsState,
 }
 
 impl GpkgLayer {
@@ -193,7 +198,12 @@ impl GpkgLayer {
     /// that is not empty.
     ///
     /// This is computed by reading every geometry of the layer. It is not the
-    /// extent recorded in `gpkg_contents`, which this crate doesn't maintain.
+    /// extent recorded in `gpkg_contents` for other tools, which can be larger:
+    /// [`insert()`](Self::insert) and [`update()`](Self::update) grow that one
+    /// to include the new geometry, but don't shrink it when a geometry is
+    /// replaced. [`bulk_write()`](Self::bulk_write) and
+    /// [`rebuild_spatial_index()`](Self::rebuild_spatial_index) make it exact.
+    /// Unlike this one, it leaves out infinite coordinates.
     ///
     /// Example:
     /// ```no_run
@@ -207,30 +217,13 @@ impl GpkgLayer {
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn extent(&self) -> Result<Option<[f64; 4]>> {
-        // `f64::min()` and `f64::max()` ignore NaN.
-        let mut extent = [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ];
-        for_each_geometry_bounds(
+        let extent = geometry_extent(
             &self.conn,
             &self.layer_name,
             &self.geometry_column,
             &self.primary_key.name,
-            |_, bounds| {
-                extent = [
-                    extent[0].min(bounds.minx),
-                    extent[1].min(bounds.miny),
-                    extent[2].max(bounds.maxx),
-                    extent[3].max(bounds.maxy),
-                ];
-            },
         )?;
-
-        let [min_x, min_y, max_x, max_y] = extent;
-        Ok((min_x <= max_x && min_y <= max_y).then_some(extent))
+        Ok(extent.map(Bounds::to_extent))
     }
 
     /// Return an iterator that yields features in batches.
@@ -443,7 +436,13 @@ impl GpkgLayer {
     pub fn truncate(&self) -> Result<usize> {
         self.ensure_writable()?;
         let sql = sql_delete_all(&self.layer_name);
-        Ok(self.conn.execute(&sql, [])?)
+        // Rolled back on drop unless committed.
+        let tx = self.contents_state.begin(&self.conn)?;
+        let deleted = tx.execute(&sql, [])?;
+        self.set_recorded_extent(None)?;
+        self.record_change(None)?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Insert a feature with geometry and ordered property values.
@@ -455,6 +454,11 @@ impl GpkgLayer {
     /// The ID of the feature is assigned by SQLite. If the primary key is not
     /// declared as `INTEGER PRIMARY KEY`, SQLite doesn't do so, and this returns
     /// [`GpkgError::PrimaryKeyNotAssigned`].
+    ///
+    /// This also updates `last_change` and the extent of the layer in
+    /// `gpkg_contents`. If the layer has features but no extent there (e.g. one
+    /// written by version 0.0.8 or older of this crate), the first call reads
+    /// every geometry of the layer to compute it.
     ///
     /// Example:
     /// ```no_run
@@ -494,10 +498,7 @@ impl GpkgLayer {
                 column: self.primary_key.name.clone(),
             });
         }
-        let params = params_from_geom_and_properties(geom, properties, None);
-        let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
-        stmt.execute(params)?;
-        Ok(())
+        self.write_feature(&self.insert_sql, geom, properties, None)
     }
 
     /// Update the feature with geometry and ordered property values.
@@ -528,10 +529,35 @@ impl GpkgLayer {
         }
 
         let geom = self.geom_from_geometry(geometry.into_option())?;
-        let params = params_from_geom_and_properties(geom, properties, Some(id));
-        let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
-        stmt.execute(params)?;
-        Ok(())
+        self.write_feature(&self.update_sql, geom, properties, Some(id))
+    }
+
+    /// Run the insert or update statement, and keep `gpkg_contents` in step.
+    fn write_feature(
+        &self,
+        sql: &str,
+        geom: Option<Vec<u8>>,
+        properties: Vec<&Value>,
+        id: Option<i64>,
+    ) -> Result<()> {
+        let bounds = match &geom {
+            Some(geom) => gpkg_geometry_bounds(geom)?,
+            None => None,
+        };
+        let params = params_from_geom_and_properties(geom, properties, id);
+        // Rolled back on drop unless committed. None is needed for a single
+        // statement, which it is if the change is recorded later.
+        let tx = (!self
+            .contents_state
+            .is_deferred(&self.conn, &self.layer_name))
+        .then(|| Transaction::begin(&self.conn))
+        .transpose()?;
+        let written = self.conn.prepare_cached(sql)?.execute(params)?;
+        // An update of a feature that doesn't exist changes nothing.
+        if written > 0 {
+            self.record_change(bounds)?;
+        }
+        tx.map_or(Ok(()), Transaction::commit)
     }
 
     /// Run `f` with the maintenance of the spatial index put off until `f`
@@ -542,7 +568,9 @@ impl GpkgLayer {
     /// feature. Within `bulk_write()`, the index is left alone while `f` runs.
     /// It is then rebuilt from the features of the layer all at once, which is
     /// faster for many features, and makes an index that is more compact and
-    /// faster to query. After that, changes update the index as usual.
+    /// faster to query. After that, changes update the index as usual. The
+    /// extent of the layer and `last_change` in `gpkg_contents` are put off and
+    /// updated in the same way.
     ///
     /// All of this is in one transaction: if `f` returns an error (or panics),
     /// or if the rebuild fails, everything is rolled back. This alone makes
@@ -559,7 +587,8 @@ impl GpkgLayer {
     ///   wrote, and holds about 45 bytes of memory per feature. For a few
     ///   changes to a large layer, the usual methods are faster.
     /// - On a layer without a spatial index (e.g. one created by another
-    ///   tool without it), this is only the transaction.
+    ///   tool without it), only the transaction and the update of
+    ///   `gpkg_contents` at the end remain.
     /// - Return database errors from `f` instead of ignoring them. After some
     ///   errors, such as a full disk, SQLite rolls back the whole transaction
     ///   by itself, and the later writes in `f` are committed one by one.
@@ -590,8 +619,12 @@ impl GpkgLayer {
     {
         self.ensure_writable()?;
         // Rolled back on drop unless committed.
-        let tx = Transaction::begin(&self.conn)?;
+        let tx = self.contents_state.begin(&self.conn)?;
         let trigger_sqls = drop_rtree_triggers(&tx, &self.layer_name, &self.geometry_column)?;
+
+        // `None` if this is nested in another `bulk_write()` of the layer, which
+        // then does the rest.
+        let deferral = self.contents_state.defer(&self.layer_name);
 
         let value = f()?;
 
@@ -600,16 +633,17 @@ impl GpkgLayer {
         if tx.is_autocommit() {
             return Err(GpkgError::TransactionRolledBack);
         }
-        if !trigger_sqls.is_empty() {
-            rebuild_rtree(
-                &tx,
-                &self.layer_name,
-                &self.geometry_column,
-                &self.primary_key.name,
-            )?;
+        let has_index = !trigger_sqls.is_empty();
+        if has_index {
+            self.rebuild_index(&tx)?;
             for sql in &trigger_sqls {
                 tx.execute_batch(sql)?;
             }
+        }
+        if let Some(deferral) = deferral {
+            // The rebuild has already set the exact extent.
+            let bounds = deferral.finish().filter(|_| !has_index);
+            self.record_change(bounds)?;
         }
         tx.commit()?;
         Ok(value)
@@ -622,6 +656,9 @@ impl GpkgLayer {
     /// compact again after many changes: the rebuilt index is packed, which
     /// makes it smaller and faster to query. [`bulk_write()`][Self::bulk_write]
     /// does this for you.
+    ///
+    /// This also sets the extent of the layer in `gpkg_contents` to the
+    /// bounding box of the features, without infinite coordinates.
     ///
     /// The rebuild is one transaction and needs about 45 bytes of memory per
     /// feature. It fails with [`GpkgError::MissingSpatialIndex`] if the layer
@@ -644,13 +681,19 @@ impl GpkgLayer {
                 layer_name: self.layer_name.clone(),
             });
         }
-        rebuild_rtree(
-            &tx,
+        self.rebuild_index(&tx)?;
+        tx.commit()
+    }
+
+    /// Rebuild the R-tree, and set the extent, which the rebuild computes.
+    fn rebuild_index(&self, tx: &Transaction<'_>) -> Result<()> {
+        let extent = rebuild_rtree(
+            tx,
             &self.layer_name,
             &self.geometry_column,
             &self.primary_key.name,
         )?;
-        tx.commit()
+        self.set_recorded_extent(extent)
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -1797,6 +1840,21 @@ pub(super) mod tests {
         assert_eq!(triggers(&layer)?, triggers_before);
         assert!(layer.conn.is_autocommit());
 
+        // So was the extent.
+        assert_eq!(recorded_extent(&layer)?, Some([0.0, 0.0, 2.0, 0.0]));
+
+        // `truncate()` and a nested `bulk_write()` aren't put off either.
+        let result = layer.bulk_write(|| {
+            let _ = layer.insert(Point::new(13.0, 0.0), params![13]);
+            layer.truncate()?;
+            assert_eq!(recorded_extent(&layer)?, None);
+            layer.bulk_write(|| layer.insert(Point::new(3.0, 1.0), params![3]))?;
+            assert_eq!(recorded_extent(&layer)?, Some([3.0, 1.0, 3.0, 1.0]));
+            layer.insert(Point::new(4.0, 1.0), params![4])
+        });
+        assert!(matches!(result, Err(GpkgError::TransactionRolledBack)));
+        assert_eq!(recorded_extent(&layer)?, Some([3.0, 1.0, 4.0, 1.0]));
+
         Ok(())
     }
 
@@ -2412,6 +2470,294 @@ pub(super) mod tests {
             Err(GpkgError::ReadOnly)
         ));
 
+        Ok(())
+    }
+
+    const OLD: &str = "2000-01-01T00:00:00.000Z";
+
+    /// Set `last_change` to a time in the past, to see whether it is updated.
+    fn reset_last_change(layer: &GpkgLayer) -> Result<()> {
+        let updated = layer.conn.execute(
+            "UPDATE gpkg_contents SET last_change = ?1 WHERE table_name = ?2",
+            [OLD, layer.layer_name()],
+        )?;
+        assert_eq!(updated, 1);
+        Ok(())
+    }
+
+    /// Whether `last_change` was updated since `reset_last_change()`.
+    fn is_last_change_updated(layer: &GpkgLayer) -> Result<bool> {
+        // `last_change` must be in the format of the spec, and recent.
+        let (last_change, is_recent): (String, bool) = layer.conn.query_row(
+            "SELECT last_change,
+               last_change = strftime('%Y-%m-%dT%H:%M:%fZ', last_change)
+               AND abs(julianday('now') - julianday(last_change)) < 1
+             FROM gpkg_contents WHERE table_name = ?1",
+            [layer.layer_name()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert!(is_recent || last_change == OLD, "{last_change}");
+        Ok(last_change != OLD)
+    }
+
+    fn recorded_extent(layer: &GpkgLayer) -> Result<Option<[f64; 4]>> {
+        let extent: [Option<f64>; 4] = layer.conn.query_row(
+            crate::ogc_sql::SQL_SELECT_GPKG_CONTENTS_EXTENT,
+            [layer.layer_name()],
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+        )?;
+        let known: Vec<f64> = extent.into_iter().flatten().collect();
+        assert!(known.is_empty() || known.len() == 4, "{extent:?}");
+        Ok(known.try_into().ok())
+    }
+
+    #[test]
+    fn writes_update_extent_and_last_change() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        let other = create_layer_of_any_geometry(&gpkg, "other")?;
+        reset_last_change(&other)?;
+        assert_eq!(recorded_extent(&layer)?, None);
+
+        // Features without bounds change the layer, but not the extent.
+        for geometry in [None, Some(Geometry::from(LineString::<f64>::new(vec![])))] {
+            reset_last_change(&layer)?;
+            layer.insert(geometry, params![])?;
+            assert!(is_last_change_updated(&layer)?);
+            assert_eq!(recorded_extent(&layer)?, None);
+        }
+
+        layer.insert(Point::new(0.1, 0.2), params![])?;
+        assert_eq!(recorded_extent(&layer)?, Some([0.1, 0.2, 0.1, 0.2]));
+        layer.insert(LineString::from(vec![(-1.0, 5.0), (3.0, 1.0)]), params![])?;
+        assert_eq!(recorded_extent(&layer)?, Some([-1.0, 0.2, 3.0, 5.0]));
+        layer.insert(None::<Point>, params![])?;
+        assert_eq!(recorded_extent(&layer)?, Some([-1.0, 0.2, 3.0, 5.0]));
+        // Only the side that is not NaN counts.
+        layer.insert(Point::new(f64::NAN, -2.0), params![])?;
+        assert_eq!(recorded_extent(&layer)?, Some([-1.0, -2.0, 3.0, 5.0]));
+        assert_eq!(recorded_extent(&layer)?, layer.extent()?);
+
+        // An update grows the extent, but doesn't shrink it.
+        reset_last_change(&layer)?;
+        layer.update(Point::new(10.0, 0.0), params![], 4)?;
+        assert!(is_last_change_updated(&layer)?);
+        assert_eq!(recorded_extent(&layer)?, Some([-1.0, -2.0, 10.0, 5.0]));
+
+        // An update of a feature that doesn't exist changes nothing.
+        reset_last_change(&layer)?;
+        layer.update(Point::new(99.0, 99.0), params![], 1000)?;
+        assert!(!is_last_change_updated(&layer)?);
+        assert_eq!(recorded_extent(&layer)?, Some([-1.0, -2.0, 10.0, 5.0]));
+
+        // The rebuild makes the extent exact, which is not a change of the layer.
+        layer.rebuild_spatial_index()?;
+        assert_eq!(recorded_extent(&layer)?, Some([0.1, -2.0, 10.0, 0.2]));
+        assert_eq!(recorded_extent(&layer)?, layer.extent()?);
+        assert!(!is_last_change_updated(&layer)?);
+
+        assert_eq!(layer.truncate()?, 6);
+        assert_eq!(recorded_extent(&layer)?, None);
+        assert!(is_last_change_updated(&layer)?);
+
+        assert_eq!(recorded_extent(&other)?, None);
+        assert!(!is_last_change_updated(&other)?);
+        assert!(gpkg.conn.is_autocommit());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_extent_is_computed_from_all_features() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        layer.insert(Point::new(5.0, 6.0), params![])?;
+        layer.set_recorded_extent(None)?;
+
+        // This says nothing about the extent of the others.
+        layer.insert(None::<Point>, params![])?;
+        assert_eq!(recorded_extent(&layer)?, None);
+        layer.insert(Point::new(3.0, 3.0), params![])?;
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 2.0, 5.0, 6.0]));
+
+        // A geometry that can't be read leaves the extent unknown, but doesn't
+        // prevent the write.
+        layer.set_recorded_extent(None)?;
+        gpkg.conn.execute_batch(
+            "DROP TRIGGER rtree_layer_geom_insert; INSERT INTO layer (geom) VALUES (x'00');",
+        )?;
+        layer.insert(Point::new(4.0, 4.0), params![])?;
+        assert_eq!(recorded_extent(&layer)?, None);
+        assert_eq!(layer.feature_count()?, 6);
+
+        // The scan is not repeated on every write, whichever handle is used. So,
+        // it's not noticed that the geometry is gone until the rebuild.
+        gpkg.conn
+            .execute_batch("DELETE FROM layer WHERE geom = x'00'")?;
+        gpkg.get_layer("layer")?
+            .insert(Point::new(4.0, 4.0), params![])?;
+        assert_eq!(recorded_extent(&layer)?, None);
+        layer.rebuild_spatial_index()?;
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 2.0, 5.0, 6.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_write_leaves_extent_and_last_change() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        layer.insert(Point::new(1.0, 1.0), params![])?;
+        reset_last_change(&layer)?;
+
+        let result: Result<()> = gpkg.transaction(|| {
+            layer.insert(Point::new(2.0, 2.0), params![])?;
+            Err(GpkgError::ReadOnly)
+        });
+        assert!(result.is_err());
+        let result: Result<()> = layer.bulk_write(|| {
+            layer.insert(Point::new(2.0, 2.0), params![])?;
+            Err(GpkgError::ReadOnly)
+        });
+        assert!(result.is_err());
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 1.0, 1.0, 1.0]));
+        assert!(!is_last_change_updated(&layer)?);
+
+        // The feature is not written if gpkg_contents can't be updated.
+        gpkg.conn.execute_batch(
+            "CREATE TEMP TRIGGER fails BEFORE UPDATE ON gpkg_contents
+             BEGIN SELECT RAISE(ABORT, 'expected failure'); END",
+        )?;
+        assert!(layer.insert(Point::new(2.0, 2.0), params![]).is_err());
+        assert_eq!(layer.feature_count()?, 1);
+        gpkg.conn.execute_batch("DROP TRIGGER fails")?;
+
+        // The failed `bulk_write()` doesn't keep the updates put off.
+        layer.insert(Point::new(3.0, 3.0), params![])?;
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 1.0, 3.0, 3.0]));
+        assert!(is_last_change_updated(&layer)?);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_updates_extent_and_last_change() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        let other = create_layer_of_any_geometry(&gpkg, "other")?;
+        layer.insert(Point::new(100.0, 100.0), params![])?;
+        reset_last_change(&layer)?;
+
+        layer.bulk_write(|| {
+            layer.update(Point::new(0.1, 0.2), params![], 1)?;
+            // Nested, and through another handle.
+            layer.bulk_write(|| layer.insert(Point::new(1.0, 7.0), params![]))?;
+            layer.insert(Point::new(3.0, 4.0), params![])?;
+            gpkg.get_layer("layer")?
+                .insert(Point::new(5.0, 6.0), params![])?;
+            // It is put off until the end.
+            assert!(!is_last_change_updated(&layer)?);
+            // Other layers are updated as usual.
+            other.insert(Point::new(8.0, 9.0), params![])
+        })?;
+        assert!(is_last_change_updated(&layer)?);
+        assert_eq!(recorded_extent(&layer)?, Some([0.1, 0.2, 5.0, 7.0]));
+        assert_eq!(recorded_extent(&other)?, Some([8.0, 9.0, 8.0, 9.0]));
+
+        layer.bulk_write(|| layer.truncate())?;
+        assert_eq!(recorded_extent(&layer)?, None);
+
+        // Without a spatial index, there is no rebuild to compute the extent.
+        drop_spatial_index(&layer)?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        reset_last_change(&layer)?;
+        layer.bulk_write(|| {
+            layer.insert(Point::new(3.0, 4.0), params![])?;
+            layer.bulk_write(|| layer.insert(Point::new(5.0, 0.0), params![]))?;
+            assert!(!is_last_change_updated(&layer)?);
+            Ok(())
+        })?;
+        assert!(is_last_change_updated(&layer)?);
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 0.0, 5.0, 4.0]));
+
+        // What was written before `truncate()` doesn't count.
+        layer.bulk_write(|| {
+            layer.insert(Point::new(99.0, 99.0), params![])?;
+            layer.truncate()?;
+            layer.insert(Point::new(1.0, 2.0), params![])
+        })?;
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 2.0, 1.0, 2.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_extent_leaves_out_infinite_coordinates() -> Result<()> {
+        const INF: f64 = f64::INFINITY;
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+
+        layer.insert(Point::new(INF, INF), params![])?;
+        assert_eq!(recorded_extent(&layer)?, None);
+        // This computes the extent from both.
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 2.0, 1.0, 2.0]));
+
+        // The finite sides count.
+        layer.insert(LineString::from(vec![(0.0, 3.0), (INF, 5.0)]), params![])?;
+        layer.insert(Point::new(-INF, 0.0), params![])?;
+        let expected = Some([0.0, 0.0, 1.0, 5.0]);
+        assert_eq!(recorded_extent(&layer)?, expected);
+
+        layer.rebuild_spatial_index()?;
+        assert_eq!(recorded_extent(&layer)?, expected);
+        layer.bulk_write(|| layer.insert(Point::new(INF, 1.0), params![]))?;
+        assert_eq!(recorded_extent(&layer)?, expected);
+        drop_spatial_index(&layer)?;
+        layer.bulk_write(|| layer.insert(Point::new(INF, 6.0), params![]))?;
+        assert_eq!(recorded_extent(&layer)?, Some([0.0, 0.0, 1.0, 6.0]));
+
+        assert_eq!(layer.extent()?, Some([-INF, 0.0, INF, INF]));
+        Ok(())
+    }
+
+    #[test]
+    fn new_layer_of_the_same_name_gets_extent() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        drop_spatial_index(&layer)?;
+        gpkg.conn
+            .execute_batch("INSERT INTO layer (geom) VALUES (x'00')")?;
+        layer.insert(Point::new(1.0, 1.0), params![])?;
+        assert_eq!(recorded_extent(&layer)?, None);
+
+        gpkg.delete_layer("layer")?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 2.0, 1.0, 2.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_work_without_gpkg_contents() -> Result<()> {
+        for sql in [
+            "DROP TABLE gpkg_contents",
+            // A view that can't be updated
+            "ALTER TABLE gpkg_contents RENAME TO contents;
+             CREATE VIEW gpkg_contents AS SELECT * FROM contents",
+        ] {
+            let gpkg = Gpkg::open_in_memory()?;
+            create_layer_of_any_geometry(&gpkg, "layer")?;
+            gpkg.conn
+                .execute_batch(&format!("PRAGMA foreign_keys = OFF; {sql};"))?;
+            let gpkg = Gpkg::from_bytes(gpkg.to_bytes()?)?;
+            gpkg.conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+
+            let layer = gpkg.get_layer("layer")?;
+            layer.insert(Point::new(1.0, 1.0), params![])?;
+            layer.update(Point::new(2.0, 2.0), params![], 1)?;
+            layer.bulk_write(|| layer.insert(Point::new(3.0, 3.0), params![]))?;
+            layer.rebuild_spatial_index()?;
+            assert_eq!(layer.extent()?, Some([2.0, 2.0, 3.0, 3.0]));
+            assert_eq!(layer.truncate()?, 2);
+        }
         Ok(())
     }
 }

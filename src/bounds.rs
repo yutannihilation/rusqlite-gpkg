@@ -29,6 +29,39 @@ impl Bounds {
     pub(crate) fn is_valid(&self) -> bool {
         self.minx <= self.maxx && self.miny <= self.maxy
     }
+
+    /// The bounds of both. NaN is ignored if the other has a value.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            minx: self.minx.min(other.minx),
+            maxx: self.maxx.max(other.maxx),
+            miny: self.miny.min(other.miny),
+            maxy: self.maxy.max(other.maxy),
+        }
+    }
+
+    /// Replace the infinite sides with NaN, which `union()` ignores.
+    pub(crate) fn finite_sides(self) -> Self {
+        let finite = |v: f64| if v.is_finite() { v } else { f64::NAN };
+        Self {
+            minx: finite(self.minx),
+            maxx: finite(self.maxx),
+            miny: finite(self.miny),
+            maxy: finite(self.maxy),
+        }
+    }
+
+    /// Grow the bounds to include the finite sides of another. `None` is the
+    /// bounds of nothing.
+    pub(crate) fn extend_finite(bounds: &mut Option<Self>, other: Self) {
+        let other = other.finite_sides();
+        *bounds = Some(bounds.map_or(other, |b| b.union(other)));
+    }
+
+    /// `[min_x, min_y, max_x, max_y]`, the order that the public API uses.
+    pub(crate) fn to_extent(self) -> [f64; 4] {
+        [self.minx, self.miny, self.maxx, self.maxy]
+    }
 }
 
 struct BoundsAccumulator {

@@ -42,8 +42,8 @@ CREATE TABLE gpkg_extensions (
 // name are expected, `ORDER BY table_name = ?1 DESC LIMIT 1` prefers the exact
 // spelling.
 //
-// `GpkgTilePyramid` and the Arrow writer hold the name as registered, so the
-// queries only they use compare it as is.
+// `GpkgLayer`, `GpkgTilePyramid`, and the Arrow writer hold the name as
+// registered, so the queries only they use compare it as is.
 
 pub(crate) const SQL_LIST_LAYERS: &str =
     "SELECT table_name FROM gpkg_contents WHERE data_type = 'features'";
@@ -911,6 +911,21 @@ pub(crate) const SQL_UPDATE_GPKG_CONTENTS_EXTENT: &str = "
 UPDATE gpkg_contents
 SET min_x = ?2, min_y = ?3, max_x = ?4, max_y = ?5
 WHERE table_name = ?1
+";
+
+// Set `last_change`, and grow the extent. A side whose parameter is NULL is left
+// as it is, and so is an extent that is not recorded, because `min(NULL, x)` is
+// NULL. This returns whether an extent is recorded. The format of the time is
+// that of the default value of `last_change`.
+pub(crate) const SQL_RECORD_CHANGE: &str = "
+UPDATE gpkg_contents
+SET last_change = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+  min_x = min(min_x, ifnull(?2, min_x)),
+  min_y = min(min_y, ifnull(?3, min_y)),
+  max_x = max(max_x, ifnull(?4, max_x)),
+  max_y = max(max_y, ifnull(?5, max_y))
+WHERE table_name = ?1
+RETURNING min_x IS NOT NULL AND min_y IS NOT NULL AND max_x IS NOT NULL AND max_y IS NOT NULL
 ";
 
 // A tile pyramid table name also appears inside the string literals of the
