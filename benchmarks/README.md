@@ -249,7 +249,9 @@ Reading is where it still loses time, most important first:
    also 1.3 to 1.5 times slower than `geopackage` on a single thread. No longer
    copying every value into a `rusqlite::types::Value`
    ([#102](https://github.com/yutannihilation/rusqlite-gpkg/issues/102)) made it
-   about 15% faster, but changes since then took back about half of that.
+   about 15% faster, but about half of that went into returning the primary key
+   as a column ([#173](https://github.com/yutannihilation/rusqlite-gpkg/pull/173)),
+   as GDAL and `geopackage` also do.
 2. **`features()` reaches about 75% of GDAL's speed**, and about 40% of the
    floor's. It allocates the geometry, every `Value`, and the whole result
    `Vec`. `features_batch()` with a small batch does not hold the whole layer in
