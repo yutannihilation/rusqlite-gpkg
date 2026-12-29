@@ -250,6 +250,11 @@ impl GpkgLayer {
     /// after the current position (e.g. by [`insert()`](Self::insert)) is
     /// returned by a later batch, unless the last batch was already returned.
     ///
+    /// If the file is damaged so that a batch goes back to features that were
+    /// already returned, the iterator returns an error (`SQLITE_CORRUPT`) and
+    /// ends. This does not find every damage; see
+    /// [Damaged files](crate#damaged-files).
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;

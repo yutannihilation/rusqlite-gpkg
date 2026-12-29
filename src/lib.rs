@@ -42,6 +42,15 @@
 //! `geo_traits::GeometryTrait<T = f64>` (for example `geo_types::Point`), or an
 //! `Option` of it. `None` is written as a NULL geometry.
 //!
+//! ## Damaged files
+//!
+//! Like SQLite itself, this crate does not verify a file when reading it, so a
+//! damaged file can give wrong, repeated, or missing rows without an error.
+//! Before reading a file that you don't trust, check it with SQLite's
+//! [`PRAGMA integrity_check`](https://www.sqlite.org/pragma.html#pragma_integrity_check),
+//! e.g. through `rusqlite` or the `sqlite3` command. It reads the whole file, so it
+//! can take long for a large one.
+//!
 //! ## Browser usage
 //!
 //! On `wasm32-unknown-unknown`, you can open with a custom writer (for example an OPFS-backed

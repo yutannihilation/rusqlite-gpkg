@@ -50,19 +50,30 @@ impl<'a> PagedQuery<'a> {
     /// Call `f` for each row of the current page. This visits the same page
     /// until [`advance()`](Self::advance) is called.
     ///
-    /// This returns `SQLITE_CORRUPT` if a row does not come after the previous
-    /// page. Otherwise, the pages could go back to the rows that were already
-    /// read, and never end.
+    /// This returns `SQLITE_CORRUPT` if the page goes back to the rows that were
+    /// already read, which happens only if the b-tree is corrupt. Otherwise,
+    /// the pages might never end.
+    ///
+    /// Only the first row and the last row of a full page are checked, because
+    /// reading the result of the check for every row is slow. The last one is
+    /// what ensures that the pages end: only a full page is followed by another
+    /// one, and it always ends at a greater key than the previous one. The
+    /// first one usually finds the problem a page earlier.
     pub(crate) fn for_each_row<F>(&mut self, mut f: F) -> Result<()>
     where
         F: FnMut(&rusqlite::Row<'_>) -> Result<()>,
     {
+        let page_size = self.page_size();
+        let mut n_rows = 0;
         let mut rows = match &self.last_key {
             None => self.first.query([])?,
             Some(key) => self.next.query([key])?,
         };
         while let Some(row) = rows.next()? {
-            check_order(row)?;
+            n_rows += 1;
+            if n_rows == 1 || n_rows == page_size {
+                check_order(row)?;
+            }
             f(row)?;
         }
         Ok(())
@@ -75,8 +86,7 @@ impl<'a> PagedQuery<'a> {
     }
 }
 
-/// Return an error if `row` does not come after the previous page, which
-/// happens only if the b-tree is corrupt.
+/// Return an error if `row` does not come after the previous page.
 fn check_order(row: &rusqlite::Row<'_>) -> Result<()> {
     // `RowRange` adds the result of the comparison as the last column.
     let is_after_previous_page: bool = row.get(row.as_ref().column_count() - 1)?;
