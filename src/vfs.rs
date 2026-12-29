@@ -470,7 +470,7 @@ impl VfsStore for HybridStore {
     fn delete_file(state: &HybridState, name: &str, _sync_dir: bool) -> VfsResult<()> {
         if state.files.borrow_mut().remove(name).is_none() {
             return Err(VfsError::new(
-                VfsErrorCode::IoDelete,
+                VfsErrorCode::IoDeleteNoEntry,
                 format!("{name} not found").into(),
             ));
         }
@@ -581,6 +581,26 @@ mod tests {
         handle.clear_files();
 
         assert!(state.files.borrow().is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn deleting_a_missing_file_reports_no_entry() {
+        let state = HybridState {
+            files: Rc::new(RefCell::new(HashMap::new())),
+            writer: Rc::new(RefCell::new(WriterState::new(Box::new(Cursor::new(
+                Vec::<u8>::new(),
+            ))))),
+        };
+        let name = "main.gpkg-journal";
+        state
+            .files
+            .borrow_mut()
+            .insert(name.to_string(), shared_file(MemFile::default()));
+
+        HybridStore::delete_file(&state, name, false).expect("the file exists");
+        let error = HybridStore::delete_file(&state, name, false).expect_err("already deleted");
+
+        assert_eq!(error.code(), VfsErrorCode::IoDeleteNoEntry);
     }
 
     #[wasm_bindgen_test]
