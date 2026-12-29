@@ -10,6 +10,9 @@ use wkb::reader::{Dimension, GeometryType, Wkb};
 #[repr(C)]
 pub enum ColumnType {
     /// Boolean value stored as an integer 0/1.
+    ///
+    /// Files written by other tools can have other integers. As in SQLite, all
+    /// of them but 0 convert to `true`.
     Boolean,
     /// UTF-8 text column.
     Varchar,
@@ -698,6 +701,7 @@ fn webp_size(data: &[u8]) -> Option<(u32, u32)> {
 /// - Integers: `i64`, `i32`, `u64`, etc. (`u64` and `usize` convert into `Value` with
 ///   `Value::try_from()`, because they can be above `i64::MAX`, the largest integer in SQLite)
 /// - Floats: `f64`, `f32`
+/// - Booleans: `bool` from an integer, where 0 is `false` and any other integer is `true`
 /// - Text: `String`, `&str`
 /// - Blob: `Vec<u8>`, `&[u8]`
 /// - Geometry: `wkb::reader::Wkb<'_>` from `Value::Geometry` or `Value::Blob`
@@ -1011,8 +1015,7 @@ impl TryFrom<&Value> for bool {
     #[inline]
     fn try_from(value: &Value) -> Result<Self, Self::Error> {
         match value {
-            Value::Integer(0) => Ok(false),
-            Value::Integer(1) => Ok(true),
+            Value::Integer(v) => Ok(*v != 0),
             _ => Err(invalid_type("bool", value)),
         }
     }
@@ -1200,6 +1203,22 @@ mod tests {
         let value = Value::Integer(7);
         let parsed: Option<i64> = value.try_into()?;
         assert_eq!(parsed, Some(7));
+        Ok(())
+    }
+
+    #[test]
+    fn non_zero_integers_convert_to_true() -> Result<(), GpkgError> {
+        for (value, expected) in [(0, false), (1, true), (2, true), (-1, true)] {
+            assert_eq!(bool::try_from(&Value::Integer(value))?, expected);
+            assert_eq!(bool::try_from(Value::Integer(value))?, expected);
+        }
+        assert!(matches!(
+            bool::try_from(Value::Real(1.0)),
+            Err(GpkgError::ValueTypeMismatch {
+                expected: "bool",
+                actual: "REAL"
+            })
+        ));
         Ok(())
     }
 

@@ -53,41 +53,52 @@ impl ArrayBuilder {
         }
     }
 
+    /// Append a value.
+    ///
+    /// SQLite allows a value of another type than the declared one. It is converted if nothing is
+    /// lost, and an error otherwise. `column` is the name of the column, for the error.
     #[inline]
-    pub(super) fn push(&mut self, value: ValueRef<'_>) -> Result<()> {
+    pub(super) fn push(&mut self, column: &str, value: ValueRef<'_>) -> Result<()> {
+        let invalid = |expected| {
+            Err(GpkgError::InvalidArrowValue {
+                column: column.to_string(),
+                expected,
+                actual: value.type_name(),
+            })
+        };
         match self {
-            Self::Boolean(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Integer(i) => builder.append_value(i == 1),
-                other => return Err(invalid_value("INTEGER or NULL", other)),
+            Self::Boolean(builder) => match value.try_into() {
+                Ok(v) => builder.append_option(v),
+                Err(_) => return invalid("INTEGER or NULL"),
             },
             Self::Varchar(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Text(t) => builder.append_value(t),
-                other => return Err(invalid_value("TEXT or NULL", other)),
+                ValueRef::Blob(_) => return invalid("TEXT, INTEGER, REAL, or NULL"),
+                // `DATE` and `DATETIME` columns store a text that looks like a number as a number.
+                _ => append_as_string(builder, value),
             },
-            Self::Double(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Real(f) => builder.append_value(f),
-                // NUMERIC and DECIMAL columns store whole numbers as integers.
-                ValueRef::Integer(i) => builder.append_value(i as f64),
-                other => return Err(invalid_value("REAL, INTEGER, or NULL", other)),
+            // NUMERIC and DECIMAL columns store whole numbers as integers, which convert to `f64`.
+            Self::Double(builder) => match value.try_into() {
+                Ok(v) => builder.append_option(v),
+                Err(_) => return invalid("REAL, INTEGER, or NULL"),
             },
             Self::Integer(builder) => match value {
                 ValueRef::Null => builder.append_null(),
                 ValueRef::Integer(i) => builder.append_value(i),
-                other => return Err(invalid_value("INTEGER or NULL", other)),
+                // SQLite keeps a large whole number (e.g., 1e16) as REAL.
+                ValueRef::Real(f) if is_whole_i64(f) => builder.append_value(f as i64),
+                _ => return invalid("whole number or NULL"),
             },
             Self::Blob(builder) => match value {
                 ValueRef::Null => builder.append_null(),
                 ValueRef::Blob(b) => builder.append_value(b),
-                other => return Err(invalid_value("BLOB or NULL", other)),
+                ValueRef::Text(t) => builder.append_value(t),
+                _ => return invalid("BLOB, TEXT, or NULL"),
             },
             Self::Other(builder) => append_as_string(builder, value),
             Self::Geometry(builder) => match value {
                 ValueRef::Null => builder.push_wkb(None)?,
                 ValueRef::Blob(b) => builder.push_wkb(Some(gpkg_geometry_to_wkb_bytes(b)?))?,
-                other => return Err(invalid_value("BLOB or NULL", other)),
+                _ => return invalid("BLOB or NULL"),
             },
         }
         Ok(())
@@ -128,15 +139,14 @@ pub(super) fn column_spec_to_field(spec: &ColumnSpec, wkb_type: Option<&WkbType>
     Field::new(&spec.name, data_type, true)
 }
 
-fn invalid_value(expected: &'static str, value: ValueRef<'_>) -> GpkgError {
-    GpkgError::InvalidArrowValue {
-        expected,
-        actual: value.type_name(),
-    }
+/// Whether a floating point number is equal to an `i64`.
+fn is_whole_i64(f: f64) -> bool {
+    // `i64::MAX` is not a `f64`, but the number after it, 2^63, is.
+    const MIN: f64 = i64::MIN as f64;
+    f.fract() == 0.0 && (MIN..-MIN).contains(&f)
 }
 
-/// Append a value of a `ColumnType::Other` column, which can be of any type, as
-/// a string. A BLOB is in hexadecimal, as `hex()` of SQLite returns it.
+/// Append a value of any type as a string. A BLOB is in hexadecimal, as `hex()` of SQLite returns it.
 fn append_as_string(builder: &mut StringBuilder, value: ValueRef<'_>) {
     const INFALLIBLE: &str = "writing to a StringBuilder never fails";
     match value {
@@ -157,4 +167,155 @@ fn append_as_string(builder: &mut StringBuilder, value: ValueRef<'_>) {
     }
     // This ends the value written above.
     builder.append_value("");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ArrayBuilder;
+    use crate::{
+        ArrowGpkgAttributeReader, ArrowGpkgReader, ColumnType, Gpkg, GpkgError, Result, ValueRef,
+    };
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{
+        ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    };
+    use arrow_schema::ArrowError;
+    use std::sync::Arc;
+
+    fn build(column_type: ColumnType, values: &[ValueRef<'_>]) -> Result<ArrayRef> {
+        let mut builder = ArrayBuilder::new(column_type, None, values.len());
+        for value in values {
+            builder.push("col", *value)?;
+        }
+        Ok(builder.finish())
+    }
+
+    /// The first batch of a layer and of an attribute table, both with a column `col` of the type
+    /// and the values.
+    fn read_both(
+        column_type: &str,
+        values: &str,
+    ) -> Result<[std::result::Result<RecordBatch, ArrowError>; 2]> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(&format!(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326), ('attrs', 'attributes', 'attrs', NULL);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);
+             CREATE TABLE pts (fid INTEGER PRIMARY KEY, geom POINT, col {column_type});
+             CREATE TABLE attrs (fid INTEGER PRIMARY KEY, col {column_type});
+             INSERT INTO pts (col) VALUES {values};
+             INSERT INTO attrs (col) VALUES {values};"
+        ))?;
+        Ok([
+            ArrowGpkgReader::new(&gpkg, "pts", 10)?.next().unwrap(),
+            ArrowGpkgAttributeReader::new(&gpkg, "attrs", 10)?
+                .next()
+                .unwrap(),
+        ])
+    }
+
+    #[test]
+    fn readers_convert_values_of_another_type() -> Result<()> {
+        let cases: [(&str, &str, ArrayRef); 5] = [
+            // SQLite converts 2.0 to an integer by itself, but not 1e16.
+            (
+                "INTEGER",
+                "(1), (2.0), (1e16), (NULL)",
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    Some(10_000_000_000_000_000),
+                    None,
+                ])),
+            ),
+            (
+                "NUMERIC",
+                "(1), (2.5), (NULL)",
+                Arc::new(Float64Array::from(vec![Some(1.0), Some(2.5), None])),
+            ),
+            (
+                "BOOLEAN",
+                "(0), (1), (2), (-1), (NULL)",
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                    Some(true),
+                    None,
+                ])),
+            ),
+            (
+                "DATE",
+                "('2024-01-02'), ('2024'), (0.5), (NULL)",
+                Arc::new(StringArray::from(vec![
+                    Some("2024-01-02"),
+                    Some("2024"),
+                    Some("0.5"),
+                    None,
+                ])),
+            ),
+            (
+                "BLOB",
+                "(x'00FF'), ('text'), (NULL)",
+                Arc::new(BinaryArray::from(vec![
+                    Some(&[0x00, 0xFF][..]),
+                    Some(b"text"),
+                    None,
+                ])),
+            ),
+        ];
+        for (column_type, values, expected) in cases {
+            for batch in read_both(column_type, values)? {
+                assert_eq!(&batch?["col"], &expected, "{column_type}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn readers_reject_values_that_cannot_be_converted() -> Result<()> {
+        for (column_type, value, actual_type) in [
+            ("INTEGER", "1.5", "REAL"),
+            ("INTEGER", "'text'", "TEXT"),
+            ("INTEGER", "x'00'", "BLOB"),
+            ("BOOLEAN", "0.5", "REAL"),
+            ("BOOLEAN", "'true'", "TEXT"),
+            ("DOUBLE", "'text'", "TEXT"),
+            ("TEXT", "x'00'", "BLOB"),
+            ("BLOB", "1", "INTEGER"),
+            ("BLOB", "1.5", "REAL"),
+        ] {
+            for batch in read_both(column_type, &format!("({value})"))? {
+                let Err(ArrowError::ExternalError(error)) = batch else {
+                    panic!("{value} in {column_type}: {batch:?}");
+                };
+                match error.downcast_ref::<GpkgError>() {
+                    Some(GpkgError::InvalidArrowValue { column, actual, .. }) => {
+                        assert_eq!((column.as_str(), *actual), ("col", actual_type));
+                    }
+                    other => panic!("{value} in {column_type}: {other:?}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_whole_numbers_in_range_become_integers() -> Result<()> {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        let array = build(
+            ColumnType::Integer,
+            &[ValueRef::Real(-3.0), ValueRef::Real(-TWO_POW_63)],
+        )?;
+        assert_eq!(array.as_primitive::<Int64Type>().values(), &[-3, i64::MIN]);
+
+        for value in [TWO_POW_63, 1e300, 0.1, f64::INFINITY, f64::NAN] {
+            assert!(matches!(
+                build(ColumnType::Integer, &[ValueRef::Real(value)]),
+                Err(GpkgError::InvalidArrowValue { actual: "REAL", .. })
+            ));
+        }
+        Ok(())
+    }
 }

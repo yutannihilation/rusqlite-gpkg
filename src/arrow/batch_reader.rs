@@ -94,7 +94,7 @@ impl<'a> BatchReader<'a> {
         let mut rows = self.query.query()?;
         while let Some(row) = rows.next()? {
             for (column, builder) in self.columns.iter().zip(&mut builders) {
-                builder.push(read_value(row, column.row_index)?)?;
+                builder.push(&column.spec.name, read_value(row, column.row_index)?)?;
             }
             n_rows += 1;
             // Only a full batch is followed by another one.

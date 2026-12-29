@@ -22,6 +22,21 @@
 //! The reader borrows the `Gpkg` because it holds a prepared `rusqlite::Statement`,
 //! so the `Gpkg` must outlive the reader.
 //!
+//! ## Values of another type than the column
+//!
+//! SQLite allows a column to have values of another type than the declared one, while an Arrow
+//! column has only one type. The readers convert such a value if nothing is lost:
+//!
+//! - Integer column: a floating point number that is whole and fits in `i64`.
+//! - Floating point column: an integer. One above 2^53 is rounded to the nearest `f64`.
+//! - Boolean column: any integer. 0 is `false`, and the others are `true`, as in SQLite.
+//! - Text, date, and date-time column: a number, as a string.
+//! - BLOB column: a text, as its UTF-8 bytes.
+//!
+//! Any other value (e.g., `1.5` in an integer column) is reported as
+//! [`GpkgError::InvalidArrowValue`], not replaced with a null. It has the name of the column, which
+//! can be left out with [`ArrowGpkgReader::new_with_columns`].
+//!
 //! ## Geometry handling
 //!
 //! Geometry columns are stored as WKB in the record batch. You can access the raw
@@ -286,6 +301,7 @@ fn non_null_primary_key(
 ) -> crate::Result<rusqlite::types::Value> {
     match row.get(index)? {
         rusqlite::types::Value::Null => Err(crate::GpkgError::InvalidArrowValue {
+            column: row.as_ref().column_name(index)?.to_string(),
             expected: "non-NULL primary key",
             actual: "NULL",
         }),
