@@ -143,6 +143,9 @@ impl Gpkg {
     /// The writer must implement `Seek` because SQLite writes pages at arbitrary
     /// offsets (page splits, journal replay, etc.) — a stream-only writer would
     /// receive pages in write-order and produce a corrupt file.
+    ///
+    /// A full copy of the database is also kept in memory. When there is no memory left for
+    /// it, writes return [`GpkgError::Sql`] with the SQLite error code `SQLITE_NOMEM`.
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     #[cfg_attr(docsrs, doc(cfg(all(target_family = "wasm", target_os = "unknown"))))]
     pub fn open_with_writer<P: AsRef<Path>, W: Write + Seek + 'static>(

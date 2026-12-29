@@ -3,13 +3,16 @@
 //! - Writes to the main database file are forwarded to a user-provided writer.
 //! - Writes to sidecar files (`-wal`, `-shm`, `-journal`) stay in memory.
 //! - This VFS intentionally does not validate filename intent.
+//! - A full copy of the main database also stays in memory, because SQLite reads
+//!   it back and the writer cannot be read. If the memory runs out, the write
+//!   fails with `SQLITE_NOMEM`.
 
 use crate::{Gpkg, GpkgError, Result as CrateResult};
 use sqlite_wasm_rs::WasmOsCallback;
 use sqlite_wasm_rs::vfs::{
-    AccessMode, LockLevel, OpenOptions, OpenRequest, OpenedFile, RegisterVfsError, SQLiteIoMethods,
-    SQLiteVfs, SyncOptions, VfsError, VfsErrorCode, VfsFile, VfsResult, VfsStore, ffi::sqlite3_vfs,
-    register_vfs,
+    AccessMode, LockLevel, MemChunksFile, OpenOptions, OpenRequest, OpenedFile, RegisterVfsError,
+    SQLiteIoMethods, SQLiteVfs, SyncOptions, VfsError, VfsErrorCode, VfsFile, VfsResult, VfsStore,
+    ffi::sqlite3_vfs, register_vfs,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -228,51 +231,38 @@ fn shared_file(data: impl FileData + 'static) -> SharedFile {
     Rc::new(RefCell::new(Some(Box::new(data))))
 }
 
-fn offset_to_usize(offset: u64, code: VfsErrorCode) -> VfsResult<usize> {
-    usize::try_from(offset)
-        .map_err(|_| VfsError::new(code, "offset exceeds the address space".into()))
-}
-
 /// The contents of one file.
 trait FileData {
     /// Copy the bytes available at `offset` into `buf`, zero-fill the rest, and
     /// return the number of bytes copied.
-    fn read(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+    fn read(&mut self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write(&mut self, buf: &[u8], offset: u64) -> VfsResult<()>;
     fn truncate(&mut self, size: u64) -> VfsResult<()>;
     fn flush(&mut self) -> VfsResult<()>;
     fn size(&self) -> VfsResult<u64>;
 }
 
-// Adapted from sqlite-wasm-rs example code:
-// https://github.com/Spxg/sqlite-wasm-rs/blob/master/examples/implement-a-vfs/src/lib.rs
+/// A file in memory. A write that needs more memory than available fails with
+/// `VfsErrorCode::NoMemory` and leaves the file as it was.
+///
+/// The data is in chunks and not in one `Vec<u8>`, which would need up to three
+/// times the size of the file while it moves the data to a larger allocation.
 #[derive(Default)]
-struct MemFile(Vec<u8>);
+struct MemFile(MemChunksFile);
 
 impl FileData for MemFile {
-    fn read(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let offset = offset_to_usize(offset, VfsErrorCode::IoRead)?;
-        let available = self.0.get(offset..).unwrap_or_default();
-        let read_size = available.len().min(buf.len());
-        buf[..read_size].copy_from_slice(&available[..read_size]);
+    fn read(&mut self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let read_size = self.0.read(buf, offset)?;
         buf[read_size..].fill(0);
         Ok(read_size)
     }
 
     fn write(&mut self, buf: &[u8], offset: u64) -> VfsResult<()> {
-        let offset = offset_to_usize(offset, VfsErrorCode::IoWrite)?;
-        let end = offset.saturating_add(buf.len());
-        if end > self.0.len() {
-            self.0.resize(end, 0);
-        }
-        self.0[offset..end].copy_from_slice(buf);
-        Ok(())
+        self.0.write(buf, offset)
     }
 
     fn truncate(&mut self, size: u64) -> VfsResult<()> {
-        self.0
-            .truncate(offset_to_usize(size, VfsErrorCode::IoTruncate)?);
-        Ok(())
+        self.0.truncate(size)
     }
 
     fn flush(&mut self) -> VfsResult<()> {
@@ -280,7 +270,7 @@ impl FileData for MemFile {
     }
 
     fn size(&self) -> VfsResult<u64> {
-        Ok(self.0.len() as u64)
+        self.0.size()
     }
 }
 
@@ -293,14 +283,15 @@ struct MainFile {
 impl MainFile {
     fn new(writer: SharedWriter) -> Self {
         Self {
-            mem: MemFile::default(),
+            // The first write is a database page, and so are the later ones.
+            mem: MemFile(MemChunksFile::waiting_for_write()),
             writer,
         }
     }
 }
 
 impl FileData for MainFile {
-    fn read(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+    fn read(&mut self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.mem.read(buf, offset)
     }
 
@@ -501,6 +492,7 @@ impl SQLiteVfs<HybridIoMethods> for HybridVfsImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ColumnSpec, ColumnType, Value};
     use std::io::{self, Cursor, Seek, Write};
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -648,5 +640,80 @@ mod tests {
         // Non-sequential write must seek again.
         file.write(&[9], 0).expect("backward write");
         assert_eq!(*seek_count.borrow(), 2);
+    }
+
+    /// Take almost all the memory that the wasm instance can have, leaving about
+    /// `free` bytes. The memory is only reserved, not touched, so this is cheap.
+    fn exhaust_memory(free: usize) -> Vec<Vec<u8>> {
+        let spare = Vec::<u8>::with_capacity(free);
+        let mut ballast = Vec::with_capacity(1024);
+        let mut size = 1 << 30;
+        while size >= 1024 {
+            let mut block = Vec::new();
+            if ballast.len() < ballast.capacity() && block.try_reserve_exact(size).is_ok() {
+                ballast.push(block);
+            } else {
+                size /= 2;
+            }
+        }
+        drop(spare);
+        ballast
+    }
+
+    #[wasm_bindgen_test]
+    fn out_of_memory_is_an_error_and_the_database_stays_usable() {
+        // The output is discarded, so only the VFS and SQLite use memory.
+        struct Discard;
+        impl Write for Discard {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Discard {
+            fn seek(&mut self, _pos: io::SeekFrom) -> io::Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let vfs = HybridVfsBuilder::new(Discard)
+            .register_reusable("test-out-of-memory", false)
+            .expect("register");
+        let gpkg = vfs.open_gpkg("oom.gpkg").expect("open");
+        let columns = [ColumnSpec {
+            name: "data".to_string(),
+            column_type: ColumnType::Blob,
+        }];
+        let table = gpkg
+            .create_attribute_table("t", &columns)
+            .expect("create table");
+        let row = [Value::from(vec![7_u8; 16 * 1024])];
+
+        let ballast = exhaust_memory(16 * 1024 * 1024);
+        let mut inserted = 0;
+        let error = loop {
+            match table.insert(&row) {
+                Ok(_) => inserted += 1,
+                Err(e) => break e,
+            }
+            assert!(inserted < 10_000, "memory should run out");
+        };
+        drop(ballast);
+
+        assert!(
+            matches!(
+                &error,
+                GpkgError::Sql(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OutOfMemory)
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(inserted > 0);
+
+        // Only the failed insert is lost.
+        table.insert(&row).expect("insert after memory is freed");
+        let rows = table.rows().expect("rows");
+        assert_eq!(rows.len(), inserted + 1);
     }
 }
