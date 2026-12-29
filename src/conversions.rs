@@ -1,5 +1,6 @@
 use crate::error::GpkgError;
 use crate::types::{ColumnType, GeometryTypeSpec};
+use geo_traits::GeometryTrait;
 
 #[inline]
 pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> &'static str {
@@ -16,6 +17,27 @@ pub(crate) fn geometry_type_to_str(geometry_type: GeometryTypeSpec) -> &'static 
         wkb::reader::GeometryType::MultiLineString => "MULTILINESTRING",
         wkb::reader::GeometryType::MultiPolygon => "MULTIPOLYGON",
         _ => unreachable!(),
+    }
+}
+
+/// The type as which `wkb::writer` encodes the geometry. WKB has no type for a
+/// line, a rectangle, and a triangle.
+#[inline]
+pub(crate) fn encoded_geometry_type<G>(geometry: &G) -> wkb::reader::GeometryType
+where
+    G: GeometryTrait<T = f64>,
+{
+    use geo_traits::GeometryType as GeoType;
+    use wkb::reader::GeometryType;
+
+    match geometry.as_type() {
+        GeoType::Point(_) => GeometryType::Point,
+        GeoType::LineString(_) | GeoType::Line(_) => GeometryType::LineString,
+        GeoType::Polygon(_) | GeoType::Rect(_) | GeoType::Triangle(_) => GeometryType::Polygon,
+        GeoType::MultiPoint(_) => GeometryType::MultiPoint,
+        GeoType::MultiLineString(_) => GeometryType::MultiLineString,
+        GeoType::MultiPolygon(_) => GeometryType::MultiPolygon,
+        GeoType::GeometryCollection(_) => GeometryType::GeometryCollection,
     }
 }
 
