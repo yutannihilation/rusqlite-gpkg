@@ -11,6 +11,7 @@
 mod attribute_row;
 mod attribute_table;
 mod batch_iterator;
+mod collected_rows;
 mod contents;
 mod feature;
 mod feature_ref;
@@ -39,6 +40,8 @@ pub use tile_pyramid::GpkgTilePyramid;
 
 #[cfg(all(test, feature = "arrow"))]
 pub(crate) use batch_iterator::tests::create_points;
+#[cfg(feature = "arrow")]
+pub(crate) use collected_rows::InsertedRows;
 #[cfg(all(test, feature = "arrow"))]
 pub(crate) use feature::tests::raw_wkb;
 #[cfg(feature = "arrow")]

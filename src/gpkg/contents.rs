@@ -3,8 +3,8 @@
 //!
 //! The extent is what other tools zoom to without scanning the layer. Writes
 //! only grow it, because shrinking it needs the geometries of all the features.
-//! It is made exact when they are read anyway, i.e. when the spatial index is
-//! rebuilt. Infinite coordinates don't count, as nothing can zoom to them.
+//! It is made exact when they are all known anyway, i.e. when the spatial index
+//! is rebuilt. Infinite coordinates don't count, as nothing can zoom to them.
 //!
 //! Updating the row costs more than writing a feature, so `bulk_write()` puts it
 //! off (see [`ContentsState::defer()`]).
@@ -14,12 +14,15 @@
 //! be opened without it.
 
 use super::GpkgLayer;
+use super::collected_rows::CollectedRows;
+#[cfg(feature = "arrow")]
+use super::collected_rows::InsertedRows;
 use super::primary_key::KeptInsertStatement;
 use super::transaction::Transaction;
 use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{SQL_RECORD_CHANGE, SQL_UPDATE_GPKG_CONTENTS_EXTENT, is_view, table_exists};
-use crate::rtree::for_each_geometry_bounds;
+use crate::rtree::{Cell, for_each_geometry_bounds};
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -49,6 +52,23 @@ struct Deferred {
     bounds: Option<Bounds>,
     /// The statement of the last `insert()`, for the next one.
     insert_statement: Option<KeptInsertStatement>,
+    /// The rows that were inserted, to build the spatial index from. `None` if
+    /// they are known not to be all the rows of the layer.
+    collected_rows: Option<CollectedRows>,
+}
+
+impl Deferred {
+    fn add_bounds(&mut self, bounds: Option<Bounds>) {
+        if let Some(bounds) = bounds {
+            Bounds::extend_finite(&mut self.bounds, bounds);
+        }
+    }
+
+    fn collected_rows_for(&mut self, layer: &GpkgLayer) -> Option<&mut CollectedRows> {
+        self.collected_rows
+            .as_mut()
+            .filter(|rows| rows.is_for(layer))
+    }
 }
 
 impl ContentsState {
@@ -88,32 +108,53 @@ impl ContentsState {
     }
 
     /// Add a change if the changes of the layer are put off. Returns whether
-    /// they are.
+    /// they are. The inserted rows are no longer collected after that; to go on,
+    /// use [`end_insert()`](Self::end_insert) or `record_inserted_rows()`.
     fn add(&self, layer_name: &str, bounds: Option<Bounds>) -> bool {
         let deferred = &mut self.0.borrow_mut().deferred;
         let Some(deferred) = deferred.get_mut(layer_name) else {
             return false;
         };
-        if let Some(bounds) = bounds {
-            Bounds::extend_finite(&mut deferred.bounds, bounds);
-        }
+        // This is only to free the memory early. That they are not complete would
+        // be found in the end, too.
+        deferred.collected_rows = None;
+        deferred.add_bounds(bounds);
         true
     }
 
-    /// Take the kept insert statement of a layer whose changes are put off, or
-    /// return `None` if there is none. It is taken out while it runs, so that
-    /// nothing is borrowed then.
-    fn take_insert_statement(&self, layer_name: &str) -> Option<KeptInsertStatement> {
+    /// Begin to insert a row if the changes of the layer are put off. Returns
+    /// `None` if they are not. Otherwise, returns the insert statement that was
+    /// kept, if any. It is taken out while it runs, so that nothing is borrowed
+    /// then.
+    fn begin_insert(
+        &self,
+        conn: &Connection,
+        layer_name: &str,
+    ) -> Option<Option<KeptInsertStatement>> {
+        self.forget_stale_deferrals(conn);
         let deferred = &mut self.0.borrow_mut().deferred;
-        deferred.get_mut(layer_name)?.insert_statement.take()
+        Some(deferred.get_mut(layer_name)?.insert_statement.take())
     }
 
-    /// Keep an insert statement for the next `insert()`. It is dropped with the
-    /// [`Deferral`] at the latest.
-    fn keep_insert_statement(&self, layer_name: &str, statement: KeptInsertStatement) {
+    /// Keep the insert statement for the next `insert()`, and add the row unless
+    /// the insertion failed. The statement is dropped with the [`Deferral`] at the
+    /// latest.
+    fn end_insert(
+        &self,
+        layer: &GpkgLayer,
+        statement: KeptInsertStatement,
+        inserted: Option<(i64, Option<Bounds>)>,
+    ) {
         let deferred = &mut self.0.borrow_mut().deferred;
-        if let Some(deferred) = deferred.get_mut(layer_name) {
-            deferred.insert_statement = Some(statement);
+        let Some(deferred) = deferred.get_mut(&layer.layer_name) else {
+            return;
+        };
+        deferred.insert_statement = Some(statement);
+        if let Some((id, bounds)) = inserted {
+            deferred.add_bounds(bounds);
+            if let Some(rows) = deferred.collected_rows_for(layer) {
+                rows.add(id, bounds);
+            }
         }
     }
 
@@ -131,11 +172,48 @@ pub(super) struct Deferral {
 }
 
 impl Deferral {
-    /// Stop putting the changes off, and return the bounds of what was written.
-    /// They can be too large, because they include what was rolled back.
-    pub(super) fn finish(self) -> Option<Bounds> {
+    /// Collect the rows that are inserted from now on.
+    pub(super) fn collect_rows(&self, rows: Option<CollectedRows>) {
         let deferred = &mut self.state.0.borrow_mut().deferred;
-        deferred.remove(&self.layer_name)?.bounds
+        if let Some(deferred) = deferred.get_mut(&self.layer_name) {
+            deferred.collected_rows = rows;
+        }
+    }
+
+    /// Stop putting the changes off, and return what was written.
+    pub(super) fn finish(self) -> DeferredChanges {
+        let deferred = &mut self.state.0.borrow_mut().deferred;
+        let deferred = deferred.remove(&self.layer_name).unwrap_or_default();
+        DeferredChanges {
+            bounds: deferred.bounds,
+            collected_rows: deferred.collected_rows,
+        }
+    }
+}
+
+/// What was written to a layer while its changes were put off.
+#[derive(Default)]
+pub(super) struct DeferredChanges {
+    /// The bounds of what was written. They can be too large, because they
+    /// include what was rolled back.
+    pub(super) bounds: Option<Bounds>,
+    collected_rows: Option<CollectedRows>,
+}
+
+impl DeferredChanges {
+    /// The entries of the spatial index and the extent of the layer, or `None` if
+    /// the table has to be read for them.
+    pub(super) fn into_complete_entries(
+        self,
+        conn: &Connection,
+        layer: &GpkgLayer,
+    ) -> Result<Option<(Vec<Cell>, Option<Bounds>)>> {
+        let Some(rows) = self.collected_rows else {
+            return Ok(None);
+        };
+        let entries = rows.into_complete_entries(conn, layer)?;
+        // Nothing else was written, so the bounds are exact as well.
+        Ok(entries.map(|entries| (entries, self.bounds.filter(Bounds::is_valid))))
     }
 }
 
@@ -173,24 +251,56 @@ impl GpkgLayer {
         params: impl rusqlite::Params,
         bounds: Option<Bounds>,
     ) -> Result<i64> {
-        if let Some(tx) = self.begin_unless_deferred()? {
+        let Some(kept) = self
+            .contents_state
+            .begin_insert(&self.conn, &self.layer_name)
+        else {
+            let tx = Transaction::begin(&self.conn)?;
             let id = self.insert_statement.run(&self.conn, params)?;
             self.record_change(bounds)?;
             tx.commit()?;
             return Ok(id);
-        }
+        };
 
-        let kept = self.contents_state.take_insert_statement(&self.layer_name);
         let mut statement = match kept {
             Some(kept) if kept.is_for(&self.insert_statement) => kept,
             _ => self.insert_statement.keep(&self.conn)?,
         };
         let result = self.insert_statement.run_kept(&mut statement, params);
-        self.contents_state
-            .keep_insert_statement(&self.layer_name, statement);
-        let id = result?;
-        self.record_change(bounds)?;
-        Ok(id)
+        let inserted = result.as_ref().ok().map(|&id| (id, bounds));
+        self.contents_state.end_insert(self, statement, inserted);
+        result
+    }
+
+    /// Whether [`record_inserted_rows()`](Self::record_inserted_rows) uses the
+    /// rows, i.e. whether they need to be collected.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn collects_inserted_rows(&self) -> bool {
+        let deferred = &mut self.contents_state.0.borrow_mut().deferred;
+        deferred
+            .get_mut(&self.layer_name)
+            .is_some_and(|deferred| deferred.collected_rows_for(self).is_some())
+    }
+
+    /// The same as [`record_change()`](Self::record_change), for a change that
+    /// was only the insertion of `rows` (`None` if they were not collected).
+    #[cfg(feature = "arrow")]
+    pub(crate) fn record_inserted_rows(
+        &self,
+        rows: Option<InsertedRows>,
+        bounds: Option<Bounds>,
+    ) -> Result<()> {
+        if let Some(rows) = rows {
+            let deferred = &mut self.contents_state.0.borrow_mut().deferred;
+            if let Some(deferred) = deferred.get_mut(&self.layer_name)
+                && let Some(collected_rows) = deferred.collected_rows_for(self)
+            {
+                collected_rows.append(rows);
+                deferred.add_bounds(bounds);
+                return Ok(());
+            }
+        }
+        self.record_change(bounds)
     }
 
     /// Begin the transaction of a write and the update of `gpkg_contents`.

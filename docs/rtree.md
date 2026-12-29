@@ -188,14 +188,16 @@ descents.
 2. Read the `CREATE TRIGGER` statements of the index from `sqlite_master`, and
    drop the triggers.
 3. Run the closure. Its inserts, updates and deletes change the feature table
-   only. The index is stale meanwhile.
+   only. The index is stale meanwhile. If the layer was empty at the start, the
+   id and the bounding box of every inserted row are collected on the way.
 4. Drop the R-tree and create it anew. Its entries are not read, so damage below
    the root node does not matter. If the root node itself is missing or
    truncated, SQLite cannot open the table to drop it, and the rebuild fails
    with that error.
-5. Read the id and the geometry of every row of the layer, and compute each
-   bounding box, rounded to `f32` exactly as SQLite rounds. A row whose
-   geometry is NULL or empty gets no entry, as with the triggers.
+5. Get the id and the bounding box of every row of the layer, rounded to `f32`
+   exactly as SQLite rounds. A row whose geometry is NULL or empty gets no
+   entry, as with the triggers. If the boxes collected in step 3 are known to be
+   those of all the rows, use them. Otherwise, read every geometry of the layer.
 6. Pack the boxes into a tree in memory (see below).
 7. Write the tree to the three shadow tables.
 8. Create the triggers again from the statements read in step 2.
@@ -210,7 +212,29 @@ returns `GpkgError::TransactionRolledBack` even if the closure returns `Ok`, but
 those later writes stay. So return database errors from the closure instead of
 ignoring them.
 
-`rebuild_spatial_index()` is the steps 1, 4, 5, 6, 7 and 9.
+`rebuild_spatial_index()` is the steps 1, 4, 5, 6, 7 and 9. It always reads
+every geometry.
+
+### When the collected boxes are complete
+
+A missing box, or one too many, would make an index that silently returns wrong
+results. The closure can do much more than insert: update, delete, roll back a
+part of its work, or fire a trigger that does any of these. Instead of watching
+for all of them, step 5 checks afterwards that none has happened:
+
+- SQLite counts the rows that are changed on a connection
+  (`sqlite3_total_changes64()`), including those that triggers and foreign keys
+  change. If the count went up by exactly the number of the collected rows,
+  nothing else wrote anything.
+- `PRAGMA schema_version` is the same as before the closure, so the table is still
+  the same one.
+- `SELECT count(*)` gives the number of the collected rows. SQLite doesn't count
+  the rows that a rollback to a savepoint or an `ON CONFLICT REPLACE` removes
+  as changes, but as nothing else inserted any, one that is gone shows here.
+
+The first check doesn't tell which table was changed, so writing to another
+table or layer in the closure also leads to reading the geometries. The result
+is the same, only slower.
 
 ### Packing a tree from the bottom up
 

@@ -20,6 +20,7 @@
   - `src/gpkg/attribute_table.rs` models attribute tables (no geometry) and their CRUD.
   - `src/gpkg/attribute_row.rs` models rows of attribute tables.
   - `src/gpkg/batch_iterator.rs` provides batched feature iteration.
+  - `src/gpkg/collected_rows.rs` collects the bounding boxes of the inserted rows during `bulk_write()`, and checks whether they are complete.
   - `src/gpkg/contents.rs` maintains the extent and `last_change` of feature layers in `gpkg_contents`.
   - `src/gpkg/primary_key.rs` inserts a row and returns its primary key.
   - `src/gpkg/paged_query.rs` reads a table in pages by primary key, for the batched readers.

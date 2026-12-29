@@ -17,8 +17,8 @@ use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
 use crate::gpkg::{
-    EWKB_FLAGS, EncodedGeometry, geometry_to_gpkg_geometry, parse_wkb, wkb_to_gpkg_geometry,
-    wkb_type_code,
+    EWKB_FLAGS, EncodedGeometry, InsertedRows, geometry_to_gpkg_geometry, parse_wkb,
+    wkb_to_gpkg_geometry, wkb_type_code,
 };
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{DimensionSpec, GeometryTypeSpec};
@@ -285,6 +285,10 @@ impl<'a> ArrowGpkgWriter<'a> {
         let mut has_z = false;
         let mut has_m = false;
         let mut batch_bounds = None;
+        let mut inserted_rows = state
+            .layer
+            .collects_inserted_rows()
+            .then(InsertedRows::default);
 
         let geom_array = batch.column(state.geom_index);
         // Use the field of this batch, because its encoding can differ from the first one.
@@ -304,12 +308,13 @@ impl<'a> ArrowGpkgWriter<'a> {
                     encode_native_geometry(array.as_ref(), row_idx, srs_id)?
                 }
             };
-            if let Some((geometry, dimensions)) = &geometry {
+            let bounds = geometry.as_ref().and_then(|(geometry, _)| geometry.bounds);
+            if let Some(bounds) = bounds {
+                Bounds::extend_finite(&mut batch_bounds, bounds);
+            }
+            if let Some((_, dimensions)) = &geometry {
                 has_z |= matches!(dimensions, Dimensions::Xyz | Dimensions::Xyzm);
                 has_m |= matches!(dimensions, Dimensions::Xym | Dimensions::Xyzm);
-                if let Some(bounds) = geometry.bounds {
-                    Bounds::extend_finite(&mut batch_bounds, bounds);
-                }
             }
             stmt.raw_bind_parameter(1, geometry.map(|(geometry, _)| geometry.blob))?;
 
@@ -317,17 +322,27 @@ impl<'a> ArrowGpkgWriter<'a> {
                 stmt.raw_bind_parameter(i + 2, column.value(row_idx)?)?;
             }
 
-            stmt.raw_execute()?;
+            let inserted = stmt.raw_execute()?;
+            if inserted == 1
+                && let Some(rows) = &mut inserted_rows
+            {
+                rows.add(self.gpkg.conn.last_insert_rowid(), bounds);
+            }
         }
 
         for (has_value, sql) in [(has_z, SQL_SET_Z_OPTIONAL), (has_m, SQL_SET_M_OPTIONAL)] {
             if has_value {
-                self.gpkg.conn.execute(sql, [&self.layer_name])?;
+                let changed = self.gpkg.conn.execute(sql, [&self.layer_name])?;
+                if let Some(rows) = &mut inserted_rows {
+                    rows.add_other_changes(changed);
+                }
             }
         }
 
         if batch.num_rows() > 0 {
-            state.layer.record_change(batch_bounds)?;
+            state
+                .layer
+                .record_inserted_rows(inserted_rows, batch_bounds)?;
         }
         Ok(())
     }
@@ -1642,6 +1657,56 @@ mod tests {
             .prepare("SELECT id, minx FROM rtree_points_geom ORDER BY id")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn write_all_reads_the_table_for_the_index_only_if_needed() -> Result<()> {
+        let table_reads = || crate::rtree::tests::TABLE_READS.get();
+
+        // The change of the dimension of the layer is known not to matter.
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "points")?;
+        let before = table_reads();
+        writer.write_all(wkt_reader(vec![
+            make_wkt_batch(&["POINT (1 2)", "POINT EMPTY"]),
+            make_wkt_batch(&["POINT Z (5 6 7)"]),
+            make_wkt_batch(&["POINT ZM (8 9 1 2)"]),
+        ]))?;
+        assert_eq!(table_reads() - before, 0);
+        assert_eq!(indexed(&gpkg)?, [(1, 1.0), (3, 5.0), (4, 8.0)]);
+        let layer = gpkg.get_layer("points")?;
+        layer.rebuild_spatial_index()?;
+        assert_eq!(indexed(&gpkg)?, [(1, 1.0), (3, 5.0), (4, 8.0)]);
+
+        // The layer has rows now.
+        let before = table_reads();
+        writer.write_all(wkt_reader(vec![make_wkt_batch(&["POINT (3 4)"])]))?;
+        assert_eq!(table_reads() - before, 1);
+        assert_eq!(indexed(&gpkg)?, [(1, 1.0), (3, 5.0), (4, 8.0), (5, 3.0)]);
+
+        // Mixed with `insert()`, and with a batch that is rolled back.
+        for (fails, reads) in [(false, 0), (true, 1)] {
+            layer.truncate()?;
+            let before = table_reads();
+            layer.bulk_write(|| {
+                layer.insert(geo_types::Point::new(1.0, 1.0), params![])?;
+                writer.write(&make_wkt_batch(&["POINT (2 2)"]))?;
+                if fails {
+                    let batch = make_failing_batch(&["POINT (9 9)"]);
+                    assert!(writer.write(&batch).is_err());
+                }
+                layer.insert(geo_types::Point::new(3.0, 3.0), params![])?;
+                Ok(())
+            })?;
+            assert_eq!(table_reads() - before, reads);
+            // The IDs go on after those of the deleted rows.
+            let (ids, minx): (Vec<i64>, Vec<f64>) = indexed(&gpkg)?.into_iter().unzip();
+            assert_eq!(minx, [1.0, 2.0, 3.0]);
+            let features = layer.features()?;
+            assert_eq!(ids, features.iter().map(|f| f.id()).collect::<Vec<_>>());
+            assert_eq!(layer.extent()?, Some([1.0, 1.0, 3.0, 3.0]));
+        }
+        Ok(())
     }
 
     #[test]

@@ -12,6 +12,10 @@
 //! The module is still needed to create the virtual table and to use the index
 //! afterwards.
 //!
+//! The bounding boxes are read from the feature table, or, if it was filled from
+//! empty within `bulk_write()`, collected during the insertions (see
+//! `src/gpkg/collected_rows.rs`).
+//!
 //! `docs/rtree.md` explains all of this at more length, with figures.
 //!
 //! # How SQLite stores an R-tree
@@ -499,12 +503,15 @@ pub(crate) fn geometry_extent(
 /// Read what the R-tree of a geometry column should contain: the bounding box
 /// of every row whose geometry is neither NULL nor empty. The second value is
 /// the bounding box of all of them without the infinite coordinates.
-fn read_entries(
+pub(crate) fn read_rtree_entries(
     conn: &Connection,
     table: &str,
     geom_column: &str,
     id_column: &str,
 ) -> Result<(Vec<Cell>, Option<Bounds>)> {
+    #[cfg(test)]
+    tests::TABLE_READS.set(tests::TABLE_READS.get() + 1);
+
     let mut entries = Vec::new();
     let mut extent = None;
     for_each_geometry_bounds(conn, table, geom_column, id_column, |row, b| {
@@ -515,17 +522,16 @@ fn read_entries(
     Ok((entries, extent.filter(Bounds::is_valid)))
 }
 
-/// Rebuild the R-tree of a geometry column from the rows of the feature table.
-/// Returns the bounding box of all the rows without the infinite coordinates,
-/// which is what `gpkg_contents` should have.
+/// Rebuild the R-tree of a geometry column from its entries, which are either
+/// read from the feature table by [`read_rtree_entries()`], or known otherwise.
 ///
-/// It needs about 45 bytes of memory per row.
+/// It needs about 45 bytes of memory per entry, including the entries.
 pub(crate) fn rebuild_rtree(
     conn: &Connection,
     table: &str,
     geom_column: &str,
-    id_column: &str,
-) -> Result<Option<Bounds>> {
+    entries: Vec<Cell>,
+) -> Result<()> {
     // Create the R-tree anew, so that it has the columns of the GeoPackage spec
     // and nothing of the old one, which may be damaged, matters.
     conn.execute_batch(&gpkg_rtree_drop_sql(table, geom_column))?;
@@ -533,9 +539,7 @@ pub(crate) fn rebuild_rtree(
 
     let rtree = rtree_name(table, geom_column);
     let node_size = rtree_node_size(conn, &rtree)?;
-    let (entries, extent) = read_entries(conn, table, geom_column, id_column)?;
-    write_packed_rtree(conn, &rtree, node_size, entries)?;
-    Ok(extent)
+    write_packed_rtree(conn, &rtree, node_size, entries)
 }
 
 /// Whether the feature table has triggers of the R-tree of the geometry
@@ -571,8 +575,13 @@ pub(crate) fn drop_rtree_triggers(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times `read_rtree_entries()` has read a table.
+        pub(crate) static TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     // A small pseudo random number generator (xorshift64*), so that the tests
     // don't need a dependency and always run on the same data.
