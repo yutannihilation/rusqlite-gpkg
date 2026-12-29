@@ -456,25 +456,25 @@ fn write_packed_rtree(
     Ok(())
 }
 
-/// Call a function with the primary key and the bounding box of every row
-/// whose geometry is neither NULL nor empty.
+/// Call a function with every row whose geometry is neither NULL nor empty, and
+/// the bounding box of the geometry. The first column of the row is the primary
+/// key, which can be of any type.
 pub(crate) fn for_each_geometry_bounds(
     conn: &Connection,
     table: &str,
     geom_column: &str,
     id_column: &str,
-    mut f: impl FnMut(i64, Bounds),
+    mut f: impl FnMut(&rusqlite::Row<'_>, Bounds) -> Result<()>,
 ) -> Result<()> {
     let mut stmt = conn.prepare(&sql_select_id_and_geometry(table, geom_column, id_column))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
         let geometry = row.get_ref(1)?;
         let blob = geometry.as_blob().map_err(|_| {
             rusqlite::Error::InvalidColumnType(1, geom_column.to_string(), geometry.data_type())
         })?;
         if let Some(bounds) = gpkg_geometry_bounds(blob)? {
-            f(id, bounds);
+            f(row, bounds)?;
         }
     }
     Ok(())
@@ -491,6 +491,7 @@ pub(crate) fn geometry_extent(
     let mut extent: Option<Bounds> = None;
     for_each_geometry_bounds(conn, table, geom_column, id_column, |_, bounds| {
         extent = Some(extent.map_or(bounds, |e| e.union(bounds)));
+        Ok(())
     })?;
     Ok(extent.filter(Bounds::is_valid))
 }
@@ -506,9 +507,10 @@ fn read_entries(
 ) -> Result<(Vec<Cell>, Option<Bounds>)> {
     let mut entries = Vec::new();
     let mut extent = None;
-    for_each_geometry_bounds(conn, table, geom_column, id_column, |id, b| {
-        entries.push(Cell::new(id, b.minx, b.maxx, b.miny, b.maxy));
+    for_each_geometry_bounds(conn, table, geom_column, id_column, |row, b| {
+        entries.push(Cell::new(row.get(0)?, b.minx, b.maxx, b.miny, b.maxy));
         Bounds::extend_finite(&mut extent, b);
+        Ok(())
     })?;
     Ok((entries, extent.filter(Bounds::is_valid)))
 }
