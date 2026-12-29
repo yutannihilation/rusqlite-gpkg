@@ -158,7 +158,9 @@ pub enum GpkgError {
     InvalidArrowValue {
         column: String,
         expected: &'static str,
-        actual: &'static str,
+        /// The SQLite type and the value, e.g. `REAL 1.5`. A long text is cut, and a BLOB has only
+        /// its length.
+        actual: String,
     },
     /// A batch passed to an Arrow writer does not have the same columns as the first batch.
     #[cfg(feature = "arrow")]
@@ -168,11 +170,19 @@ pub enum GpkgError {
     #[cfg(feature = "arrow")]
     InvalidPrimaryKeyColumn { column: String, reason: String },
     /// A column passed to an Arrow writer is of a data type that has no corresponding GeoPackage
-    /// column type (e.g., `Date32` or `Struct`).
+    /// column type (e.g., `Time32` or `Struct`).
     #[cfg(feature = "arrow")]
     UnsupportedArrowType {
         column: String,
         data_type: arrow_schema::DataType,
+    },
+    /// A column passed to an Arrow writer has a value that its GeoPackage column type cannot
+    /// represent without loss: a date or a timestamp whose year is not between 0 and 9999, or a
+    /// timestamp more precise than a microsecond.
+    #[cfg(feature = "arrow")]
+    UnsupportedArrowValue {
+        column: String,
+        reason: &'static str,
     },
     /// The geometry column passed to [`ArrowGpkgWriter`](crate::ArrowGpkgWriter) is in an encoding
     /// that it doesn't support (e.g., `geoarrow.wkt` or `geoarrow.box`).
@@ -411,6 +421,10 @@ impl fmt::Display for GpkgError {
                     f,
                     "unsupported Arrow data type for column '{column}': {data_type}"
                 )
+            }
+            #[cfg(feature = "arrow")]
+            Self::UnsupportedArrowValue { column, reason } => {
+                write!(f, "cannot store a value of column '{column}': {reason}")
             }
             #[cfg(feature = "arrow")]
             Self::UnsupportedGeometryEncoding { column, encoding } => write!(

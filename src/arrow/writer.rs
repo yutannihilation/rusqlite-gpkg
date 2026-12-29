@@ -222,8 +222,8 @@ impl<'a> ArrowGpkgWriter<'a> {
         let columns: Vec<ColumnArray> = state
             .col_indices
             .iter()
-            .map(|&i| ColumnArray::new(batch.column(i)))
-            .collect();
+            .map(|&i| ColumnArray::new(batch, i))
+            .collect::<Result<_>>()?;
         let mut has_z = false;
         let mut has_m = false;
         let mut batch_bounds = None;
@@ -233,7 +233,7 @@ impl<'a> ArrowGpkgWriter<'a> {
         let schema = batch.schema_ref();
         let geom_field = schema.field(state.geom_index);
         let geometry_column = if is_wkb_field(geom_field) {
-            GeometryColumn::Wkb(ColumnArray::new(geom_array))
+            GeometryColumn::Wkb(ColumnArray::new(batch, state.geom_index)?)
         } else {
             GeometryColumn::Native(from_arrow_array(geom_array, geom_field)?)
         };
@@ -557,9 +557,9 @@ mod tests {
     };
 
     use arrow_array::cast::AsArray;
-    use arrow_array::{Date32Array, Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray, Time32SecondArray};
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use geoarrow_array::GeoArrowArray;
     use geoarrow_array::array::WkbArray;
     use geoarrow_array::cast::from_wkb;
@@ -646,12 +646,12 @@ mod tests {
     #[test]
     fn write_rejects_unsupported_property_type() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
-        let date = Field::new("date", DataType::Date32, true);
+        let time = Field::new("time", DataType::Time32(TimeUnit::Second), true);
         let batch = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![wkb_field_4326(), date])),
+            Arc::new(Schema::new(vec![wkb_field_4326(), time])),
             vec![
                 make_wkb_array(&[(1.0, 2.0)]),
-                Arc::new(Date32Array::from(vec![1])),
+                Arc::new(Time32SecondArray::from(vec![1])),
             ],
         )
         .expect("valid batch");
@@ -662,8 +662,8 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                GpkgError::UnsupportedArrowType { column, data_type: DataType::Date32 }
-                    if column == "date"
+                GpkgError::UnsupportedArrowType { column, data_type: DataType::Time32(_) }
+                    if column == "time"
             ),
             "{err:?}"
         );

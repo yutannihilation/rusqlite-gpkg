@@ -111,8 +111,10 @@ mod tests {
     use crate::gpkg::Gpkg;
     use crate::params;
     use crate::types::{ColumnSpec, ColumnType, DimensionSpec};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Date32Type, TimestampMicrosecondType};
     use arrow_array::{BooleanArray, Float64Array, Int64Array, StringArray};
-    use arrow_schema::DataType;
+    use arrow_schema::{DataType, TimeUnit};
     use geo_types::Point;
     use geoarrow_array::GeoArrowArrayAccessor;
     use geoarrow_array::array::WkbArray;
@@ -359,22 +361,17 @@ mod tests {
         let schema = batch.schema();
         let fields = schema.fields();
         assert_eq!(fields[1].name(), "d");
-        assert_eq!(fields[1].data_type(), &DataType::Utf8);
+        assert_eq!(fields[1].data_type(), &DataType::Date32);
         assert_eq!(fields[2].name(), "dt");
-        assert_eq!(fields[2].data_type(), &DataType::Utf8);
+        assert_eq!(
+            fields[2].data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        );
 
-        let d = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("string array");
-        let dt = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("string array");
-        assert_eq!(d.value(0), "2024-01-15");
-        assert_eq!(dt.value(0), "2024-01-15T10:30:00.000Z");
+        let d = batch.column(1).as_primitive::<Date32Type>();
+        let dt = batch.column(2).as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(d.value(0), 19_737);
+        assert_eq!(dt.value(0), 1_705_314_600_000_000);
 
         Ok(())
     }
