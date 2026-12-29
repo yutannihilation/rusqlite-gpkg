@@ -2,7 +2,9 @@ use crate::Value;
 use crate::bounds::Bounds;
 use crate::conversions::encoded_geometry_type;
 use crate::error::{GpkgError, Result};
-use crate::ogc_sql::{sql_count_rows, sql_delete_all, sql_insert_row, sql_update_row};
+use crate::ogc_sql::{
+    SQL_SELECT_GEOMETRY_COLUMN_META, sql_count_rows, sql_delete_all, sql_insert_row, sql_update_row,
+};
 use crate::rtree::{drop_rtree_triggers, geometry_extent, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_row};
 use geo_traits::GeometryTrait;
@@ -67,6 +69,10 @@ impl GpkgLayer {
     }
 
     /// Whether the geometries of the layer have Z and M values.
+    ///
+    /// This is as of when the layer was opened. `ArrowGpkgWriter` can make Z and M
+    /// optional later, which [`insert()`](Self::insert) and
+    /// [`update()`](Self::update) take into account.
     pub fn geometry_dimension(&self) -> DimensionSpec {
         self.geometry_dimension
     }
@@ -515,6 +521,11 @@ impl GpkgLayer {
     /// sets the geometry to NULL; it does not keep the current one. As in `insert()`,
     /// the type and the dimension of the geometry must be the ones of the layer.
     ///
+    /// This also applies to a geometry that is already in the layer. A file written
+    /// by another tool can have a feature whose geometry doesn't match the layer. To
+    /// change only the properties of such a feature, use SQL, because this method
+    /// always writes the geometry as well.
+    ///
     /// Example:
     /// ```no_run
     /// use geo_types::Point;
@@ -781,13 +792,27 @@ impl GpkgLayer {
         }
 
         let actual = Dimension::try_from(geometry.dim())?;
-        if !self.geometry_dimension.allows(actual) {
-            return Err(GpkgError::GeometryDimensionMismatch {
-                expected: self.geometry_dimension,
-                actual,
-            });
+        if self.geometry_dimension.allows(actual) {
+            return Ok(());
         }
-        Ok(())
+        // `ArrowGpkgWriter` may have made Z or M optional since this layer was opened.
+        let expected = self.recorded_dimension()?;
+        if expected.allows(actual) {
+            return Ok(());
+        }
+        Err(GpkgError::GeometryDimensionMismatch { expected, actual })
+    }
+
+    /// The dimension currently in `gpkg_geometry_columns`.
+    ///
+    /// This is not kept in the layer, because the change that it reflects can
+    /// still be rolled back.
+    fn recorded_dimension(&self) -> Result<DimensionSpec> {
+        let (z, m) = self
+            .conn
+            .prepare_cached(SQL_SELECT_GEOMETRY_COLUMN_META)?
+            .query_one([&self.layer_name], |row| Ok((row.get("z")?, row.get("m")?)))?;
+        DimensionSpec::from_zm(z, m)
     }
 }
 
