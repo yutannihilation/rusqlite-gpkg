@@ -159,7 +159,8 @@ impl GpkgLayer {
     /// It is the bounding box of a feature that is compared, not its shape, so
     /// use this to narrow down the candidates for an exact test. A feature
     /// that only touches the box is returned. A feature without a geometry or
-    /// with an empty one is not.
+    /// with an empty one is not, and neither is a curve without an envelope (see
+    /// [`GeometryTypeSpec::Other`]).
     ///
     /// The features are found through the R-tree spatial index of the layer.
     /// Without one, the bounds of all the geometries are read instead, which
@@ -464,8 +465,9 @@ impl GpkgLayer {
     /// The geometry must be of the type and the dimension that the layer declares.
     /// Otherwise, this returns [`GpkgError::GeometryTypeMismatch`] or
     /// [`GpkgError::GeometryDimensionMismatch`]. A layer of
-    /// [`GeometryTypeSpec::Any`] accepts any type, and one whose Z or M is optional
-    /// (see [`DimensionSpec::from_zm()`]) accepts geometries with and without it.
+    /// [`GeometryTypeSpec::Any`] or [`GeometryTypeSpec::Other`] accepts any type, and
+    /// one whose Z or M is optional (see [`DimensionSpec::from_zm()`]) accepts
+    /// geometries with and without it.
     ///
     /// The ID of the feature is assigned by SQLite. If the primary key is not
     /// declared as `INTEGER PRIMARY KEY`, SQLite doesn't do so, and this returns
@@ -1025,7 +1027,7 @@ pub(super) mod tests {
             )?;
 
         assert_eq!(
-            geometry_type_name,
+            Some(geometry_type_name.as_str()),
             geometry_type_to_str(GeometryType::Point.into())
         );
         assert_eq!(srs_id, 4326);

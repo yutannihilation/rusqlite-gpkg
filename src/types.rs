@@ -246,6 +246,22 @@ pub enum GeometryTypeSpec {
     /// 1.2 allowed these subtypes in such a layer, but Requirement 32 no longer does
     /// since 1.3. To mix them, use [`Any`](Self::Any).
     Only(GeometryType),
+    /// A type that this crate does not support, such as the curve types of
+    /// GeoPackage (`CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`,
+    /// `MULTICURVE`, `MULTISURFACE`, `CURVE`, and `SURFACE`).
+    ///
+    /// The properties of such a layer can be read as usual. Reading a geometry
+    /// returns [`GpkgError::UnsupportedGeometryType`] if it is actually a
+    /// curve. It does not have to be: a `MULTISURFACE` layer can also contain
+    /// multipolygons, for example.
+    ///
+    /// The bounding box of a curve is known only if it has an envelope in the
+    /// GeoPackage geometry header. A curve without it is left out of the spatial
+    /// index, the extent, and the results of
+    /// [`GpkgLayer::features_in_bbox()`](crate::GpkgLayer::features_in_bbox).
+    ///
+    /// This is only for reading: a layer cannot be created with this type.
+    Other,
 }
 
 impl From<GeometryType> for GeometryTypeSpec {
@@ -1139,13 +1155,7 @@ impl<'a> TryFrom<&'a Value> for Wkb<'a> {
     fn try_from(value: &'a Value) -> Result<Self, Self::Error> {
         match value {
             Value::Geometry(bytes) => crate::gpkg::gpkg_geometry_to_wkb(bytes.as_slice()),
-            Value::Blob(bytes) => {
-                let bytes = bytes.as_slice();
-                if bytes.len() >= 4 && bytes[0] == 0x47 && bytes[1] == 0x50 {
-                    return crate::gpkg::gpkg_geometry_to_wkb(bytes);
-                }
-                Ok(Wkb::try_new(bytes)?)
-            }
+            Value::Blob(bytes) => crate::gpkg::ValueRef::Blob(bytes).try_into(),
             _ => Err(invalid_type("Wkb", value)),
         }
     }

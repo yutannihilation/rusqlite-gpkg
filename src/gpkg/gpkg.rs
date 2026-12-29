@@ -434,7 +434,8 @@ impl Gpkg {
         }
 
         let geometry_type = geometry_type.into();
-        let geometry_type_name = geometry_type_to_str(geometry_type);
+        let geometry_type_name = geometry_type_to_str(geometry_type)
+            .ok_or_else(|| GpkgError::UnsupportedGeometryType(format!("{geometry_type:?}")))?;
         let (z, m) = geometry_dimension.to_zm();
 
         let columns = std::iter::once((geometry_column, geometry_type_name))
@@ -1228,7 +1229,7 @@ impl Gpkg {
             });
         };
 
-        let geometry_type = geometry_type_from_str(&geometry_type_str)?;
+        let geometry_type = geometry_type_from_str(&geometry_type_str);
         let geometry_dimension = DimensionSpec::from_zm(z, m)?;
 
         Ok((geometry_column, geometry_type, geometry_dimension, srs_id))
@@ -1322,7 +1323,7 @@ mod tests {
     use crate::gpkg::transaction::tests::TempFile;
     use crate::ogc_sql::{initialize_gpkg, table_exists};
     use crate::params;
-    use crate::types::{ColumnSpec, ColumnType, DimensionSpec, TileMatrixSet};
+    use crate::types::{ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec, TileMatrixSet};
     use geo_types::Point;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2093,6 +2094,115 @@ mod tests {
         assert_eq!(types, expected_types);
         let rows = table.rows()?;
         assert!(rows[0].properties.iter().eq(expected_values));
+        Ok(())
+    }
+
+    #[test]
+    fn reads_layer_of_unsupported_geometry_type() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.create_layer(
+            "surfaces",
+            "geom",
+            GeometryType::MultiPolygon,
+            DimensionSpec::xy(),
+            4326,
+            &[ColumnSpec {
+                name: "name".to_string(),
+                column_type: ColumnType::Varchar,
+            }],
+        )?;
+        gpkg.conn.execute(
+            "UPDATE gpkg_geometry_columns SET geometry_type_name = 'MULTISURFACE'",
+            [],
+        )?;
+
+        // An empty MultiSurface, but with the envelope from (0, 0) to (2, 2)
+        let mut blob = b"GP\x00\x03".to_vec();
+        blob.extend_from_slice(&4326i32.to_le_bytes());
+        blob.extend([0.0f64, 2.0, 0.0, 2.0].iter().flat_map(|v| v.to_le_bytes()));
+        blob.extend([1, 12, 0, 0, 0, 0, 0, 0, 0]);
+        gpkg.conn.execute(
+            "INSERT INTO surfaces (geom, name) VALUES (?1, 'curve')",
+            [blob],
+        )?;
+
+        let layer = gpkg.get_layer("surfaces")?;
+        assert_eq!(layer.geometry_type(), GeometryTypeSpec::Other);
+        // The layer can contain geometries that are not curves.
+        let ring = vec![(5.0, 5.0), (6.0, 5.0), (6.0, 6.0), (5.0, 5.0)];
+        let polygon = geo_types::Polygon::new(ring.into(), vec![]);
+        layer.insert(geo_types::MultiPolygon::from(polygon), params!["polygon"])?;
+
+        let features = layer.features()?;
+        let names: Vec<_> = features.iter().map(|f| f.property("name")).collect();
+        assert_eq!(names, [Some("curve".into()), Some("polygon".into())]);
+        let result = features[0].geometry();
+        assert!(
+            matches!(result, Err(GpkgError::UnsupportedGeometryType(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            features[1].geometry()?.geometry_type(),
+            GeometryType::MultiPolygon
+        );
+
+        // The bounding box of the curve is known from its envelope.
+        assert_eq!(layer.extent()?, Some([0.0, 0.0, 6.0, 6.0]));
+        layer.rebuild_spatial_index()?;
+        let found = layer.features_in_bbox([1.0, 1.0, 3.0, 3.0])?;
+        assert_eq!(found.iter().map(|f| f.id()).collect::<Vec<_>>(), [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn curve_without_envelope_does_not_break_the_layer() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = gpkg.create_layer(
+            "l",
+            "geom",
+            GeometryTypeSpec::Any,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        )?;
+        // An empty MultiSurface, without the empty flag
+        let mut curve = b"GP\x00\x01\x00\x00\x00\x00".to_vec();
+        curve.extend([1, 12, 0, 0, 0, 0, 0, 0, 0]);
+        let insert_curve = "INSERT INTO l (geom) VALUES (?1)";
+        gpkg.conn.execute(insert_curve, [&curve])?;
+
+        let ids_in = |bbox| -> Result<Vec<i64>, GpkgError> {
+            let found = layer.features_in_bbox(bbox)?;
+            Ok(found.iter().map(|f| f.id()).collect())
+        };
+        let everywhere = [-100.0, -100.0, 100.0, 100.0];
+        assert!(ids_in(everywhere)?.is_empty());
+        assert_eq!(layer.extent()?, None);
+
+        // The curve can be replaced.
+        layer.update(Point::new(1.0, 5.0), params![], 1)?;
+        assert_eq!(ids_in(everywhere)?, [1]);
+
+        gpkg.conn.execute(insert_curve, [&curve])?;
+        layer.bulk_write(|| layer.insert(Point::new(9.0, 9.0), params![]))?;
+        assert_eq!(ids_in(everywhere)?, [1, 3]);
+        assert_eq!(layer.extent()?, Some([1.0, 5.0, 9.0, 9.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn layer_of_other_geometry_type_cannot_be_created() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let result = gpkg.create_layer(
+            "surfaces",
+            "geom",
+            GeometryTypeSpec::Other,
+            DimensionSpec::xy(),
+            4326,
+            &[],
+        );
+        assert!(matches!(result, Err(GpkgError::UnsupportedGeometryType(_))));
+        assert!(gpkg.list_layers()?.is_empty());
         Ok(())
     }
 

@@ -3,7 +3,7 @@ use std::fmt;
 
 use wkb::reader::{Dimension, GeometryType};
 
-use crate::conversions::geometry_type_to_str;
+use crate::conversions::geometry_type_name;
 use crate::types::DimensionSpec;
 
 /// Crate error type for GeoPackage operations.
@@ -28,7 +28,9 @@ pub enum GpkgError {
     #[cfg(feature = "image")]
     #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
     Image(image::ImageError),
-    /// A geometry type in metadata or WKB is not supported.
+    /// The type of a geometry is not supported (e.g., a curve), or a layer cannot be created
+    /// with the geometry type
+    /// ([`GeometryTypeSpec::Other`](crate::GeometryTypeSpec::Other)).
     UnsupportedGeometryType(String),
     /// A table cannot be created with a column of this type, because GeoPackage has no such
     /// type ([`ColumnType::Other`](crate::ColumnType::Other)).
@@ -225,8 +227,8 @@ impl fmt::Display for GpkgError {
             Self::GeometryTypeMismatch { expected, actual } => write!(
                 f,
                 "cannot write a geometry of type {} to a layer of type {}",
-                geometry_type_to_str((*actual).into()),
-                geometry_type_to_str((*expected).into())
+                geometry_type_name(*actual),
+                geometry_type_name(*expected)
             ),
             Self::GeometryDimensionMismatch { expected, actual } => write!(
                 f,

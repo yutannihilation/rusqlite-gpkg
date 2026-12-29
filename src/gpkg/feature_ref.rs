@@ -1,5 +1,5 @@
 use super::layer_reader::{GEOMETRY_INDEX, PRIMARY_INDEX, read_id};
-use super::{GpkgFeature, gpkg_geometry_to_wkb};
+use super::{GpkgFeature, gpkg_geometry_to_wkb, parse_wkb};
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::types::ColumnSpec;
@@ -73,6 +73,8 @@ impl<'a> GpkgFeatureRef<'a> {
     }
 
     /// Decode the geometry column into WKB.
+    ///
+    /// This returns [`GpkgError::UnsupportedGeometryType`] for a curve.
     ///
     /// The WKB borrows from the row, like the feature itself.
     pub fn geometry(&self) -> Result<Wkb<'a>> {
@@ -396,7 +398,7 @@ impl<'a> TryFrom<ValueRef<'a>> for Wkb<'a> {
                 if bytes.len() >= 4 && bytes[0] == 0x47 && bytes[1] == 0x50 {
                     return gpkg_geometry_to_wkb(bytes);
                 }
-                Ok(Wkb::try_new(bytes)?)
+                parse_wkb(bytes)
             }
             _ => Err(invalid_type("Wkb", value)),
         }

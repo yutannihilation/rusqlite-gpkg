@@ -35,6 +35,8 @@ impl GpkgFeature {
 
     /// Decode the geometry column into WKB.
     ///
+    /// This returns [`GpkgError::UnsupportedGeometryType`] for a curve.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -186,20 +188,105 @@ pub(crate) fn gpkg_geometry_to_wkb_bytes(b: &[u8]) -> Result<&[u8]> {
 }
 
 pub(crate) fn gpkg_geometry_to_wkb<'a>(b: &'a [u8]) -> Result<Wkb<'a>> {
-    Ok(Wkb::try_new(gpkg_geometry_to_wkb_bytes(b)?)?)
+    parse_wkb(gpkg_geometry_to_wkb_bytes(b)?)
+}
+
+/// Parse WKB, or return `UnsupportedGeometryType` if it is, or contains, a geometry
+/// that `Wkb` does not support, such as a curve.
+///
+/// This must be used instead of `Wkb::try_new()` for WKB from outside, because that
+/// looks only at the lowest 3 bits of the geometry type, and so misreads most curves
+/// as another type (e.g. a CurvePolygon, 10, as a LineString, 2).
+pub(crate) fn parse_wkb(b: &[u8]) -> Result<Wkb<'_>> {
+    // Check the types first, because `Wkb::try_new()` can also fail on a curve.
+    if check_wkb_type(b)? == Some(WKB_GEOMETRY_COLLECTION) {
+        check_member_types(b, 0)?;
+    }
+    Ok(Wkb::try_new(b)?)
+}
+
+/// The type of a GeometryCollection, without the dimension.
+const WKB_GEOMETRY_COLLECTION: u32 = 7;
+
+/// The same limit as that of the `wkb` crate.
+const MAX_WKB_NESTING_DEPTH: usize = 128;
+
+/// Check that the type of a geometry is supported, not looking at its members, and
+/// return it without the dimension. This is `None` if the header is invalid.
+fn check_wkb_type(b: &[u8]) -> Result<Option<u32>> {
+    let Some(code) = wkb_type_code(b) else {
+        return Ok(None);
+    };
+    let iso_code = code & !EWKB_FLAGS;
+    // The thousands are the dimension: XY, XYZ, XYM, and XYZM.
+    match (iso_code / 1000, iso_code % 1000) {
+        (0..=3, geometry_type @ 1..=7) => Ok(Some(geometry_type)),
+        _ => Err(GpkgError::UnsupportedGeometryType(format!(
+            "WKB geometry type {iso_code}"
+        ))),
+    }
+}
+
+/// Check the types of the members of a collection, and return the bytes after it.
+/// Those of Multi* geometries are fixed, so they are not checked.
+fn check_member_types(collection: &[u8], depth: usize) -> Result<&[u8]> {
+    if depth >= MAX_WKB_NESTING_DEPTH {
+        return Err(WkbError::NestingDepthExceeded(MAX_WKB_NESTING_DEPTH).into());
+    }
+
+    let has_srid = wkb_type_code(collection).is_some_and(|code| code & EWKB_FLAG_SRID != 0);
+    let count_offset = if has_srid { 9 } else { 5 };
+    let count = read_wkb_u32(collection, count_offset)
+        .ok_or_else(|| WkbError::General("the geometry collection is truncated".into()))?;
+    let mut rest = &collection[count_offset + 4..];
+    for _ in 0..count {
+        rest = if check_wkb_type(rest)? == Some(WKB_GEOMETRY_COLLECTION) {
+            check_member_types(rest, depth + 1)?
+        } else {
+            &rest[Wkb::try_new(rest)?.buf().len()..]
+        };
+    }
+    Ok(rest)
+}
+
+const EWKB_FLAG_SRID: u32 = 0x2000_0000;
+/// The flags in the geometry type of EWKB: Z, M, and SRID.
+pub(crate) const EWKB_FLAGS: u32 = 0xC000_0000 | EWKB_FLAG_SRID;
+
+/// Read the geometry type of WKB, including the dimension and the EWKB flags.
+/// Returns `None` if the header is invalid.
+pub(crate) fn wkb_type_code(b: &[u8]) -> Option<u32> {
+    read_wkb_u32(b, 1)
+}
+
+/// Read an integer in the byte order of the WKB. Returns `None` if the byte order is
+/// invalid or the WKB is too short.
+fn read_wkb_u32(b: &[u8], offset: usize) -> Option<u32> {
+    let bytes = *b.get(offset..)?.first_chunk()?;
+    match b[0] {
+        0 => Some(u32::from_be_bytes(bytes)),
+        1 => Some(u32::from_le_bytes(bytes)),
+        _ => None,
+    }
 }
 
 /// Get the XY bounds from the envelope in the header if available. Otherwise, compute
 /// them from the coordinates.
 ///
-/// Returns `None` if the geometry is empty. Both `ST_MinX()` etc., which the triggers
-/// that maintain the R-tree call, and the bulk build of the R-tree are based on this,
-/// so they agree with each other.
+/// Returns `None` if the geometry is empty, or if it is a curve without an envelope,
+/// whose bounds are unknown. Both `ST_MinX()` etc., which the triggers that maintain
+/// the R-tree call, and the bulk build of the R-tree are based on this, so they agree
+/// with each other.
 pub(crate) fn gpkg_geometry_bounds(b: &[u8]) -> Result<Option<Bounds>> {
     if let Some(envelope) = gpkg_geometry_envelope(b)? {
         return Ok(Some(envelope));
     }
-    Ok(Bounds::from_geometry(&gpkg_geometry_to_wkb(b)?))
+    match gpkg_geometry_to_wkb(b) {
+        Ok(wkb) => Ok(Bounds::from_geometry(&wkb)),
+        // One curve must not make the operations on the whole layer fail.
+        Err(GpkgError::UnsupportedGeometryType(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Read the XY bounds from the envelope in the header.
@@ -301,11 +388,12 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         geometry_to_gpkg_geometry, gpkg_geometry_bounds, gpkg_geometry_envelope,
-        gpkg_geometry_to_wkb, wkb_to_gpkg_geometry,
+        gpkg_geometry_to_wkb, parse_wkb, wkb_to_gpkg_geometry,
     };
+    use crate::GpkgError;
     use crate::Result;
     use crate::Value;
     use crate::bounds::Bounds;
@@ -412,13 +500,15 @@ mod tests {
         Ok(())
     }
 
+    /// The header of a GeoPackage geometry, without the WKB after it.
+    fn header(flags: u8, envelope: &[[u8; 8]]) -> Vec<u8> {
+        let mut header = vec![0x47, 0x50, 0x00, flags, 0, 0, 0, 0];
+        header.extend(envelope.iter().flatten());
+        header
+    }
+
     #[test]
     fn reads_envelope() -> Result<()> {
-        fn blob(flags: u8, envelope: &[[u8; 8]]) -> Vec<u8> {
-            let mut blob = vec![0x47, 0x50, 0x00, flags, 0, 0, 0, 0];
-            blob.extend(envelope.iter().flatten());
-            blob
-        }
         let expected = Some(Bounds {
             minx: 1.0,
             maxx: 2.0,
@@ -431,19 +521,19 @@ mod tests {
 
         // XY, XYZ, XYM, and XYZM
         for (code, len) in [(1, 4), (2, 6), (3, 6), (4, 8)] {
-            let le_blob = blob(code << 1 | 1, &le[..len]);
-            assert_eq!(gpkg_geometry_envelope(&le_blob)?, expected);
-            let be_blob = blob(code << 1, &be[..len]);
-            assert_eq!(gpkg_geometry_envelope(&be_blob)?, expected);
+            let le_header = header(code << 1 | 1, &le[..len]);
+            assert_eq!(gpkg_geometry_envelope(&le_header)?, expected);
+            let be_header = header(code << 1, &be[..len]);
+            assert_eq!(gpkg_geometry_envelope(&be_header)?, expected);
         }
 
         // No envelope, the empty geometry flag, and invalid values
-        assert_eq!(gpkg_geometry_envelope(&blob(0b0_0001, &[]))?, None);
-        assert_eq!(gpkg_geometry_envelope(&blob(0b1_0011, &le[..4]))?, None);
+        assert_eq!(gpkg_geometry_envelope(&header(0b0_0001, &[]))?, None);
+        assert_eq!(gpkg_geometry_envelope(&header(0b1_0011, &le[..4]))?, None);
         let nan = [f64::NAN.to_le_bytes(); 4];
-        assert_eq!(gpkg_geometry_envelope(&blob(0b0_0011, &nan))?, None);
+        assert_eq!(gpkg_geometry_envelope(&header(0b0_0011, &nan))?, None);
         let reversed = [le[1], le[0], le[2], le[3]];
-        assert_eq!(gpkg_geometry_envelope(&blob(0b0_0011, &reversed))?, None);
+        assert_eq!(gpkg_geometry_envelope(&header(0b0_0011, &reversed))?, None);
         Ok(())
     }
 
@@ -476,6 +566,74 @@ mod tests {
                 Bounds::from_geometry(&geometry),
                 "{geometry:?}"
             );
+        }
+        Ok(())
+    }
+
+    /// Little endian WKB with the type code, and the body.
+    pub(crate) fn raw_wkb(code: u32, body: &[&[u8]]) -> Vec<u8> {
+        let mut buf = vec![1];
+        buf.extend_from_slice(&code.to_le_bytes());
+        buf.extend(body.concat());
+        buf
+    }
+
+    #[test]
+    fn parse_wkb_rejects_curves() {
+        let [one, two] = [1u32, 2].map(u32::to_le_bytes);
+        let point = raw_wkb(1, &[&[0; 16]]);
+        // `Wkb` fails on a CircularString, and misreads a CurvePolygon.
+        let collections = [8, 10].map(|code| {
+            let curve = raw_wkb(code, &[&[0; 4]]);
+            raw_wkb(7, &[&two, &point, &curve])
+        });
+        let nested = collections.clone().map(|c| raw_wkb(7, &[&two, &point, &c]));
+        let with_srid = collections
+            .clone()
+            .map(|c| raw_wkb(0x2000_0007, &[&4326u32.to_le_bytes(), &one, &c]));
+        // From CircularString to Triangle, large enough to be parsed as any type
+        let curves = (8..=17)
+            .flat_map(|code| [code, code + 1000, code + 3000, code | 0x8000_0000])
+            .map(|code| raw_wkb(code, &[&[0; 32]]));
+        for wkb in curves.chain(collections).chain(nested).chain(with_srid) {
+            let result = parse_wkb(&wkb);
+            assert!(
+                matches!(result, Err(GpkgError::UnsupportedGeometryType(_))),
+                "{result:?}"
+            );
+        }
+
+        // Invalid WKB: too short, an invalid byte order, and a collection that has no
+        // count, has too few members, or is nested too deep
+        let mut too_deep = point.clone();
+        for _ in 0..200 {
+            too_deep = raw_wkb(7, &[&one, &too_deep]);
+        }
+        for wkb in [
+            &[][..],
+            &[1, 1, 0],
+            &[2, 1, 0, 0, 0],
+            &raw_wkb(7, &[]),
+            &raw_wkb(7, &[&two, &point]),
+            &too_deep,
+        ] {
+            let result = parse_wkb(wkb);
+            assert!(matches!(result, Err(GpkgError::Wkb(_))), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn bounds_of_a_curve_come_from_the_header() -> Result<()> {
+        let multi_surface = raw_wkb(12, &[&0u32.to_le_bytes()]);
+        let blob =
+            |flags, envelope: &[_]| [header(flags, envelope), multi_surface.clone()].concat();
+
+        let envelope = [1.0f64, 2.0, 3.0, 4.0].map(f64::to_le_bytes);
+        let bounds = gpkg_geometry_bounds(&blob(0b0_0011, &envelope))?;
+        assert_eq!(bounds.map(Bounds::to_extent), Some([1.0, 3.0, 2.0, 4.0]));
+        // Without an envelope, they are unknown.
+        for flags in [0b0_0001, 0b1_0001] {
+            assert_eq!(gpkg_geometry_bounds(&blob(flags, &[]))?, None);
         }
         Ok(())
     }
