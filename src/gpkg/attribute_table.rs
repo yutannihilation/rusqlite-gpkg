@@ -3,7 +3,7 @@ use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
     RowRange, sql_delete_all, sql_insert_row, sql_select_attribute_rows, sql_update_row,
 };
-use crate::types::{ColumnSpec, params_from_properties};
+use crate::types::{ColumnSpec, params_from_row};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -101,7 +101,7 @@ impl GpkgAttributeTable {
             });
         }
 
-        let params = params_from_properties(properties, None);
+        let params = params_from_row(None, properties, None);
         let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
         stmt.execute(params)?;
         Ok(())
@@ -121,7 +121,7 @@ impl GpkgAttributeTable {
 
         self.ensure_writable()?;
 
-        let params = params_from_properties(properties, Some(id));
+        let params = params_from_row(None, properties, Some(id));
         let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
         stmt.execute(params)?;
         Ok(())
@@ -151,16 +151,6 @@ impl GpkgAttributeTable {
             property_columns.iter().map(|spec| spec.name.as_str()),
             primary_key_column,
         )
-    }
-
-    pub(crate) fn build_property_index_by_name(
-        property_columns: &[ColumnSpec],
-    ) -> HashMap<String, usize> {
-        let mut map = HashMap::with_capacity(property_columns.len());
-        for (idx, column) in property_columns.iter().enumerate() {
-            map.insert(column.name.clone(), idx);
-        }
-        map
     }
 }
 

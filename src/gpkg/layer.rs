@@ -3,7 +3,7 @@ use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{sql_count_rows, sql_delete_all, sql_insert_row, sql_update_row};
 use crate::rtree::{drop_rtree_triggers, geometry_extent, has_rtree, rebuild_rtree};
-use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_geom_and_properties};
+use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_row};
 use geo_traits::GeometryTrait;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -544,7 +544,11 @@ impl GpkgLayer {
             Some(geom) => gpkg_geometry_bounds(geom)?,
             None => None,
         };
-        let params = params_from_geom_and_properties(geom, properties, id);
+        let params = params_from_row(
+            Some(geom.map_or(Value::Null, Value::Geometry)),
+            properties,
+            id,
+        );
         // Rolled back on drop unless committed. None is needed for a single
         // statement, which it is if the change is recorded later.
         let tx = (!self
@@ -735,16 +739,6 @@ impl GpkgLayer {
     ) -> impl Iterator<Item = &'a str> {
         std::iter::once(geometry_column)
             .chain(property_columns.iter().map(|spec| spec.name.as_str()))
-    }
-
-    pub(crate) fn build_property_index_by_name(
-        property_columns: &[ColumnSpec],
-    ) -> HashMap<String, usize> {
-        let mut property_index_by_name = HashMap::with_capacity(property_columns.len());
-        for (idx, column) in property_columns.iter().enumerate() {
-            property_index_by_name.insert(column.name.clone(), idx);
-        }
-        property_index_by_name
     }
 
     /// Encode the geometry. `None` is a NULL geometry.

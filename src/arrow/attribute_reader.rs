@@ -70,13 +70,7 @@ impl<'a> ArrowGpkgAttributeReader<'a> {
         })?;
 
         Ok(Self {
-            inner: BatchReader::new(
-                query,
-                batch_size,
-                table.primary_key(),
-                &property_columns,
-                None,
-            ),
+            inner: BatchReader::new(query, table.primary_key(), &property_columns, None),
         })
     }
 }

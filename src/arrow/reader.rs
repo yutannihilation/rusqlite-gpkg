@@ -77,7 +77,6 @@ impl<'a> ArrowGpkgReader<'a> {
         Ok(Self {
             inner: BatchReader::new(
                 query,
-                batch_size,
                 layer.primary_key(),
                 reader.property_columns(),
                 Some((layer.geometry_column(), wkb_type)),

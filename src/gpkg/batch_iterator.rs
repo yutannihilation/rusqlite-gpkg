@@ -14,7 +14,6 @@ pub struct GpkgFeatureBatchIterator<'a> {
     pub(super) query: PagedQuery<'a>,
     pub(super) property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
-    pub(super) batch_size: u32,
     pub(super) end_or_invalid_state: bool,
 }
 
@@ -48,7 +47,7 @@ impl<'a> Iterator for GpkgFeatureBatchIterator<'a> {
 
         // If the result is less than the batch size, it means it reached the end.
         let result_size = features.len();
-        if result_size < self.batch_size as usize {
+        if result_size < self.query.page_size() {
             self.end_or_invalid_state = true;
         }
 

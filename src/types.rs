@@ -1,6 +1,8 @@
 use crate::error::GpkgError;
+use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::ops::RangeInclusive;
+use std::rc::Rc;
 use wkb::reader::{Dimension, GeometryType, Wkb};
 
 /// Logical column types used by GeoPackage layers and DDL helpers.
@@ -64,6 +66,16 @@ pub(crate) fn select_columns(
                 })
         })
         .collect()
+}
+
+/// Map the names of the columns to their positions in `columns`.
+pub(crate) fn property_index_by_name(columns: &[ColumnSpec]) -> Rc<HashMap<String, usize>> {
+    let index = columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| (column.name.clone(), i))
+        .collect();
+    Rc::new(index)
 }
 
 /// Whether the geometries of a layer have values on an axis (`z` or `m` in
@@ -1113,28 +1125,20 @@ impl<'a> rusqlite::ToSql for SqlParam<'a> {
     }
 }
 
-pub(crate) fn params_from_geom_and_properties<'p, P>(
-    geom: Option<Vec<u8>>,
+/// The parameters of the insert and update statements. `geom` is `None` for a table without a
+/// geometry column, and `Some(Value::Null)` for a NULL geometry.
+pub(crate) fn params_from_row<'p, P>(
+    geom: Option<Value>,
     properties: P,
     id: Option<i64>,
 ) -> impl rusqlite::Params
 where
     P: IntoIterator<Item = &'p Value>,
 {
-    let params = std::iter::once(SqlParam::Owned(geom.map_or(Value::Null, Value::Geometry)))
-        .chain(properties.into_iter().map(SqlParam::Borrowed))
-        .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
-    rusqlite::params_from_iter(params)
-}
-
-/// The same as [`params_from_geom_and_properties`], for a table without a geometry column.
-pub(crate) fn params_from_properties<'p, P>(properties: P, id: Option<i64>) -> impl rusqlite::Params
-where
-    P: IntoIterator<Item = &'p Value>,
-{
-    let params = properties
+    let params = geom
         .into_iter()
-        .map(SqlParam::Borrowed)
+        .map(SqlParam::Owned)
+        .chain(properties.into_iter().map(SqlParam::Borrowed))
         .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
     rusqlite::params_from_iter(params)
 }

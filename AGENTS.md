@@ -31,7 +31,7 @@
   - `src/arrow/attribute_reader.rs` reads attribute tables (`ArrowGpkgAttributeReader`).
   - `src/arrow/attribute_writer.rs` writes to a new attribute table (`ArrowGpkgAttributeWriter`).
   - `src/arrow/batch_reader.rs` reads the rows of a table as `RecordBatch`es (`BatchReader`), for both readers.
-  - `src/arrow/array_builder.rs` builds the Arrow arrays from SQLite values, for `BatchReader`.
+  - `src/arrow/array_builder.rs` builds the Arrow arrays and fields from SQLite values and columns, for `BatchReader`.
 - `src/test/test_generated.gpkg` is the sample GeoPackage used by CLI/test workflows. `scripts/generate_test_gpkg.sh` generates it.
 - `examples/read_gpkg.rs` reads and prints a sample GeoPackage.
 - `examples/write_gpkg.rs` writes a sample GeoPackage.

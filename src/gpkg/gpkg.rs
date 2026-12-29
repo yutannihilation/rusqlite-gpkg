@@ -23,6 +23,7 @@ use crate::ogc_sql::{SQL_INSERT_EPSG_SRS_WITH_WKT2, ensure_crs_wkt_extension};
 use crate::sql_functions::register_spatial_functions;
 use crate::types::{
     ColumnSpec, ColumnType, DimensionSpec, GeometryTypeSpec, TileMatrix, TileMatrixSet,
+    property_index_by_name,
 };
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use crate::vfs::{HybridVfsBuilder, SetLen};
@@ -343,8 +344,7 @@ impl Gpkg {
             &primary_key.name,
             &other_columns,
         );
-        let property_index_by_name =
-            Rc::new(GpkgLayer::build_property_index_by_name(&other_columns));
+        let property_index_by_name = property_index_by_name(&other_columns);
 
         Ok(GpkgLayer {
             conn: self.conn.clone(),
@@ -461,8 +461,7 @@ impl Gpkg {
             GpkgLayer::build_insert_sql(layer_name, geometry_column, other_column_specs);
         let update_sql =
             GpkgLayer::build_update_sql(layer_name, geometry_column, "fid", other_column_specs);
-        let property_index_by_name =
-            Rc::new(GpkgLayer::build_property_index_by_name(other_column_specs));
+        let property_index_by_name = property_index_by_name(other_column_specs);
 
         Ok(GpkgLayer {
             conn: self.conn.clone(),
@@ -762,9 +761,7 @@ impl Gpkg {
         let insert_sql = GpkgAttributeTable::build_insert_sql(table_name, &other_columns);
         let update_sql =
             GpkgAttributeTable::build_update_sql(table_name, &primary_key.name, &other_columns);
-        let property_index_by_name = Rc::new(GpkgAttributeTable::build_property_index_by_name(
-            &other_columns,
-        ));
+        let property_index_by_name = property_index_by_name(&other_columns);
 
         Ok(GpkgAttributeTable {
             conn: self.conn.clone(),
@@ -830,9 +827,7 @@ impl Gpkg {
 
         let insert_sql = GpkgAttributeTable::build_insert_sql(table_name, column_specs);
         let update_sql = GpkgAttributeTable::build_update_sql(table_name, "fid", column_specs);
-        let property_index_by_name = Rc::new(GpkgAttributeTable::build_property_index_by_name(
-            column_specs,
-        ));
+        let property_index_by_name = property_index_by_name(column_specs);
 
         Ok(GpkgAttributeTable {
             conn: self.conn.clone(),
@@ -1205,7 +1200,15 @@ impl Gpkg {
                 Ok((spec, is_primary_key))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        ensure_table_has_columns(table_name, &columns)?;
+        // `pragma_table_info` returns no rows for a table that does not exist (and a table has at
+        // least one column), so an empty result means the table is missing. Without this check, a
+        // layer that is registered in the metadata but has no table would look like a table without
+        // a primary key.
+        if columns.is_empty() {
+            return Err(GpkgError::MissingTable {
+                table_name: table_name.to_string(),
+            });
+        }
 
         let mut primary_key = None;
         let mut other_columns = Vec::new();
@@ -1278,19 +1281,6 @@ fn column_definitions(column_specs: &[ColumnSpec]) -> Result<Vec<(&str, &'static
             Ok((spec.name.as_str(), declared_type))
         })
         .collect()
-}
-
-/// `pragma_table_info` returns no rows for a table that does not exist (and a table has at
-/// least one column), so an empty result means the table is missing. Without this check, a
-/// layer that is registered in the metadata but has no table would look like a table without
-/// a primary key.
-fn ensure_table_has_columns<T>(table_name: &str, columns: &[T]) -> Result<()> {
-    if columns.is_empty() {
-        return Err(GpkgError::MissingTable {
-            table_name: table_name.to_string(),
-        });
-    }
-    Ok(())
 }
 
 /// Attribute tables must not have geometry columns.
