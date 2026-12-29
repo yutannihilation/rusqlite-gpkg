@@ -2061,18 +2061,11 @@ mod tests {
             [],
         )?;
 
-        // With the envelope from (0, 0) to (2, 2):
-        // MULTISURFACE (CURVEPOLYGON (CIRCULARSTRING (0 1, 2 1, 0 1)))
+        // An empty MultiSurface, but with the envelope from (0, 0) to (2, 2)
         let mut blob = b"GP\x00\x03".to_vec();
         blob.extend_from_slice(&4326i32.to_le_bytes());
         blob.extend([0.0f64, 2.0, 0.0, 2.0].iter().flat_map(|v| v.to_le_bytes()));
-        for (code, count) in [(12u32, 1u32), (10, 1), (8, 3)] {
-            blob.push(1);
-            blob.extend_from_slice(&code.to_le_bytes());
-            blob.extend_from_slice(&count.to_le_bytes());
-        }
-        let coords = [0.0f64, 1.0, 2.0, 1.0, 0.0, 1.0];
-        blob.extend(coords.iter().flat_map(|v| v.to_le_bytes()));
+        blob.extend([1, 12, 0, 0, 0, 0, 0, 0, 0]);
         gpkg.conn.execute(
             "INSERT INTO surfaces (geom, name) VALUES (?1, 'curve')",
             [blob],

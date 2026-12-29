@@ -1109,13 +1109,7 @@ impl<'a> TryFrom<&'a Value> for Wkb<'a> {
     fn try_from(value: &'a Value) -> Result<Self, Self::Error> {
         match value {
             Value::Geometry(bytes) => crate::gpkg::gpkg_geometry_to_wkb(bytes.as_slice()),
-            Value::Blob(bytes) => {
-                let bytes = bytes.as_slice();
-                if bytes.len() >= 4 && bytes[0] == 0x47 && bytes[1] == 0x50 {
-                    return crate::gpkg::gpkg_geometry_to_wkb(bytes);
-                }
-                crate::gpkg::parse_wkb(bytes)
-            }
+            Value::Blob(bytes) => crate::gpkg::ValueRef::Blob(bytes).try_into(),
             _ => Err(invalid_type("Wkb", value)),
         }
     }
