@@ -2113,13 +2113,8 @@ mod tests {
         // An empty MultiSurface, without the empty flag
         let mut curve = b"GP\x00\x01\x00\x00\x00\x00".to_vec();
         curve.extend([1, 12, 0, 0, 0, 0, 0, 0, 0]);
-        for _ in 0..2 {
-            gpkg.conn
-                .execute("INSERT INTO l (geom) VALUES (?1)", [&curve])?;
-        }
-        // Another tool can know the bounds, and add the curve to the index.
-        let insert_entry = "INSERT INTO rtree_l_geom VALUES (1, 0, 2, 0, 2)";
-        gpkg.conn.execute(insert_entry, [])?;
+        let insert_curve = "INSERT INTO l (geom) VALUES (?1)";
+        gpkg.conn.execute(insert_curve, [&curve])?;
 
         let ids_in = |bbox| -> Result<Vec<i64>, GpkgError> {
             let found = layer.features_in_bbox(bbox)?;
@@ -2129,16 +2124,13 @@ mod tests {
         assert!(ids_in(everywhere)?.is_empty());
         assert_eq!(layer.extent()?, None);
 
-        // Replace the curves, the first of which is in the index, and the second not.
-        for id in [1, 2] {
-            layer.update(Point::new(id as f64, 5.0), params![], id)?;
-            assert_eq!(ids_in([id as f64, 5.0, id as f64, 5.0])?, [id]);
-        }
+        // The curve can be replaced.
+        layer.update(Point::new(1.0, 5.0), params![], 1)?;
+        assert_eq!(ids_in(everywhere)?, [1]);
 
-        gpkg.conn
-            .execute("INSERT INTO l (geom) VALUES (?1)", [&curve])?;
+        gpkg.conn.execute(insert_curve, [&curve])?;
         layer.bulk_write(|| layer.insert(Point::new(9.0, 9.0), params![]))?;
-        assert_eq!(ids_in(everywhere)?, [1, 2, 4]);
+        assert_eq!(ids_in(everywhere)?, [1, 3]);
         assert_eq!(layer.extent()?, Some([1.0, 5.0, 9.0, 9.0]));
         Ok(())
     }

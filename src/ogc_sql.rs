@@ -390,23 +390,6 @@ pub(crate) fn sql_delete_row(table_name: &str, primary_key_column: &str) -> Stri
     )
 }
 
-/// Delete the R-tree entry of the row `?1` if its geometry is not NULL, but
-/// `ST_IsEmpty()`. The triggers assume that such a row has no entry.
-pub(crate) fn sql_delete_rtree_entry_of_empty(
-    table: &str,
-    geom_column: &str,
-    id_column: &str,
-) -> String {
-    format!(
-        "DELETE FROM {rtree} WHERE id = ?1 \
-         AND EXISTS(SELECT 1 FROM {t} WHERE {i} = ?1 AND ST_IsEmpty({c}))",
-        rtree = rtree_identifier(table, geom_column, ""),
-        t = quote_identifier(table),
-        c = quote_identifier(geom_column),
-        i = quote_identifier(id_column),
-    )
-}
-
 /// Build `INSERT` that binds the columns to `?1`, `?2`, ... in order. Without
 /// any column, it inserts a row of default values.
 pub(crate) fn sql_insert_row<'a, I>(table_name: &str, columns: I) -> String
