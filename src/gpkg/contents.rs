@@ -14,6 +14,7 @@
 //! be opened without it.
 
 use super::GpkgLayer;
+use super::primary_key::KeptInsertStatement;
 use super::transaction::Transaction;
 use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
@@ -34,11 +35,20 @@ pub(super) struct ContentsState(Rc<RefCell<State>>);
 #[derive(Debug, Default)]
 struct State {
     /// The layers whose changes are recorded later, at the end of
-    /// `bulk_write()`, and the bounds of what was written to them so far.
-    deferred: HashMap<String, Option<Bounds>>,
+    /// `bulk_write()`.
+    deferred: HashMap<String, Deferred>,
     /// The layers whose extent can't be computed, because they have a geometry
     /// that this crate can't read. This is to not try it again on every write.
     without_extent: HashSet<String>,
+}
+
+/// What `bulk_write()` keeps for a layer until it ends.
+#[derive(Debug, Default)]
+struct Deferred {
+    /// The bounds of what was written so far.
+    bounds: Option<Bounds>,
+    /// The statement of the last `insert()`, for the next one.
+    insert_statement: Option<KeptInsertStatement>,
 }
 
 impl ContentsState {
@@ -65,7 +75,7 @@ impl ContentsState {
         if deferred.contains_key(layer_name) {
             return None;
         }
-        deferred.insert(layer_name.to_string(), None);
+        deferred.insert(layer_name.to_string(), Deferred::default());
         Some(Deferral {
             state: self.clone(),
             layer_name: layer_name.to_string(),
@@ -81,13 +91,30 @@ impl ContentsState {
     /// they are.
     fn add(&self, layer_name: &str, bounds: Option<Bounds>) -> bool {
         let deferred = &mut self.0.borrow_mut().deferred;
-        let Some(all_bounds) = deferred.get_mut(layer_name) else {
+        let Some(deferred) = deferred.get_mut(layer_name) else {
             return false;
         };
         if let Some(bounds) = bounds {
-            Bounds::extend_finite(all_bounds, bounds);
+            Bounds::extend_finite(&mut deferred.bounds, bounds);
         }
         true
+    }
+
+    /// Take the kept insert statement of a layer whose changes are put off, or
+    /// return `None` if there is none. It is taken out while it runs, so that
+    /// nothing is borrowed then.
+    fn take_insert_statement(&self, layer_name: &str) -> Option<KeptInsertStatement> {
+        let deferred = &mut self.0.borrow_mut().deferred;
+        deferred.get_mut(layer_name)?.insert_statement.take()
+    }
+
+    /// Keep an insert statement for the next `insert()`. It is dropped with the
+    /// [`Deferral`] at the latest.
+    fn keep_insert_statement(&self, layer_name: &str, statement: KeptInsertStatement) {
+        let deferred = &mut self.0.borrow_mut().deferred;
+        if let Some(deferred) = deferred.get_mut(layer_name) {
+            deferred.insert_statement = Some(statement);
+        }
     }
 
     /// Forget that the extent of a layer can't be computed, because the layer
@@ -108,7 +135,7 @@ impl Deferral {
     /// They can be too large, because they include what was rolled back.
     pub(super) fn finish(self) -> Option<Bounds> {
         let deferred = &mut self.state.0.borrow_mut().deferred;
-        deferred.remove(&self.layer_name).flatten()
+        deferred.remove(&self.layer_name)?.bounds
     }
 }
 
@@ -146,10 +173,23 @@ impl GpkgLayer {
         params: impl rusqlite::Params,
         bounds: Option<Bounds>,
     ) -> Result<i64> {
-        let tx = self.begin_unless_deferred()?;
-        let id = self.insert_statement.run(&self.conn, params)?;
+        if let Some(tx) = self.begin_unless_deferred()? {
+            let id = self.insert_statement.run(&self.conn, params)?;
+            self.record_change(bounds)?;
+            tx.commit()?;
+            return Ok(id);
+        }
+
+        let kept = self.contents_state.take_insert_statement(&self.layer_name);
+        let mut statement = match kept {
+            Some(kept) if kept.is_for(&self.insert_statement) => kept,
+            _ => self.insert_statement.keep(&self.conn)?,
+        };
+        let result = self.insert_statement.run_kept(&mut statement, params);
+        self.contents_state
+            .keep_insert_statement(&self.layer_name, statement);
+        let id = result?;
         self.record_change(bounds)?;
-        tx.map_or(Ok(()), Transaction::commit)?;
         Ok(id)
     }
 

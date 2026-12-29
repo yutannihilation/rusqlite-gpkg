@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use wkb::reader::Dimension;
 
-use super::contents::ContentsState;
+use super::contents::{ContentsState, Deferral};
 use super::primary_key::InsertStatement;
 use super::transaction::Transaction;
 use super::{
@@ -664,6 +664,8 @@ impl GpkgLayer {
         let deferral = self.contents_state.defer(&self.layer_name);
 
         let value = f()?;
+        // This also drops the insert statement that was kept for `f`.
+        let deferred_bounds = deferral.map(Deferral::finish);
 
         // If SQLite has rolled back the transaction by itself, the triggers are
         // already back, and the rebuild would be committed step by step.
@@ -677,10 +679,9 @@ impl GpkgLayer {
                 tx.execute_batch(sql)?;
             }
         }
-        if let Some(deferral) = deferral {
+        if let Some(bounds) = deferred_bounds {
             // The rebuild has already set the exact extent.
-            let bounds = deferral.finish().filter(|_| !has_index);
-            self.record_change(bounds)?;
+            self.record_change(bounds.filter(|_| !has_index))?;
         }
         tx.commit()?;
         Ok(value)
@@ -857,6 +858,7 @@ pub(super) mod tests {
         Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
         Polygon,
     };
+    use std::rc::Rc;
     use std::str::FromStr;
     use wkb::reader::{Dimension, GeometryType, Wkb};
     use wkt::Wkt;
@@ -2170,6 +2172,78 @@ pub(super) mod tests {
         };
         assert_eq!(boxes(&layer)?, boxes(&expected)?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_keeps_the_insert_statement_only_while_it_runs() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_points(&gpkg, "points")?;
+        let connections = Rc::strong_count(&gpkg.conn);
+
+        layer.bulk_write(|| {
+            layer.insert(Point::new(1.0, 1.0), params![1])?;
+            // The kept statement holds the connection.
+            assert_eq!(Rc::strong_count(&gpkg.conn), connections + 1);
+            assert!(!gpkg.conn.is_busy());
+
+            // Another handle, and one that was opened before the table changed.
+            let other = gpkg.get_layer("points")?;
+            other.insert(Point::new(2.0, 2.0), params![2])?;
+            gpkg.conn
+                .execute_batch("ALTER TABLE points ADD COLUMN note TEXT")?;
+            layer.insert(Point::new(3.0, 3.0), params![3])?;
+            let altered = gpkg.get_layer("points")?;
+            altered.insert(Point::new(4.0, 4.0), params![4, "note"])?;
+            layer.insert(Point::new(5.0, 5.0), params![5])?;
+
+            layer.bulk_write(|| layer.insert(Point::new(6.0, 6.0), params![6]))?;
+            assert_eq!(Rc::strong_count(&gpkg.conn), connections + 3);
+
+            // Savepoints can be rolled back while the statement is kept.
+            let undone: Result<()> = gpkg.transaction(|| {
+                layer.insert(Point::new(7.0, 7.0), params![7])?;
+                Err(GpkgError::NullGeometryValue)
+            });
+            assert!(undone.is_err());
+            Ok(())
+        })?;
+        assert_eq!(Rc::strong_count(&gpkg.conn), connections);
+        let layer = gpkg.get_layer("points")?;
+        let rows: Vec<(i64, Option<String>)> = layer
+            .features()?
+            .iter()
+            .map(|f| {
+                Ok((
+                    f.property("value").expect("value").try_into()?,
+                    f.property("note").expect("note").try_into()?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let note = Some("note".to_string());
+        assert_eq!(
+            rows,
+            [
+                (1, None),
+                (2, None),
+                (3, None),
+                (4, note),
+                (5, None),
+                (6, None)
+            ]
+        );
+        assert_eq!(rtreecheck(&layer)?, "ok");
+
+        // It is dropped when the closure fails, too.
+        let connections = Rc::strong_count(&gpkg.conn);
+        let result: Result<()> = layer.bulk_write(|| {
+            layer.insert(Point::new(8.0, 8.0), params![8, "note"])?;
+            Err(GpkgError::NullGeometryValue)
+        });
+        assert!(result.is_err());
+        assert_eq!(Rc::strong_count(&gpkg.conn), connections);
+        assert!(gpkg.conn.is_autocommit());
+        assert_eq!(feature_ids(&layer)?.len(), 6);
         Ok(())
     }
 

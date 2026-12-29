@@ -2,7 +2,8 @@ use super::layer_reader::read_id;
 use super::transaction::Transaction;
 use crate::error::Result;
 use crate::ogc_sql::sql_returning;
-use rusqlite::Connection;
+use rusqlite::{Connection, PrepFlags, Statement};
+use std::rc::Rc;
 
 /// Where the primary key of an inserted row comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +43,37 @@ impl InsertStatement {
     /// Insert a row, and return its primary key. If this fails, no row is
     /// inserted.
     pub(super) fn run(&self, conn: &Connection, params: impl rusqlite::Params) -> Result<i64> {
-        let mut stmt = conn.prepare_cached(&self.sql)?;
+        self.run_prepared(conn, &mut *conn.prepare_cached(&self.sql)?, params)
+    }
+
+    /// Prepare the statement to insert many rows.
+    pub(super) fn keep(&self, conn: &Rc<Connection>) -> Result<KeptInsertStatement> {
+        let stmt = StatementCell::try_new(conn.clone(), |conn| {
+            conn.prepare_with_flags(&self.sql, PrepFlags::SQLITE_PREPARE_PERSISTENT)
+        })?;
+        Ok(KeptInsertStatement {
+            sql: self.sql.clone(),
+            stmt,
+        })
+    }
+
+    /// The same as [`run()`](Self::run), with a statement that
+    /// [`keep()`](Self::keep) returned.
+    pub(super) fn run_kept(
+        &self,
+        kept: &mut KeptInsertStatement,
+        params: impl rusqlite::Params,
+    ) -> Result<i64> {
+        kept.stmt
+            .with_dependent_mut(|conn, stmt| self.run_prepared(conn, stmt, params))
+    }
+
+    fn run_prepared(
+        &self,
+        conn: &Connection,
+        stmt: &mut Statement<'_>,
+        params: impl rusqlite::Params,
+    ) -> Result<i64> {
         if self.source != PrimaryKeySource::Default {
             return Ok(stmt.insert(params)?);
         }
@@ -52,5 +83,41 @@ impl InsertStatement {
         let id = stmt.query_one(params, |row| Ok(read_id(row, 0)))??;
         tx.commit()?;
         Ok(id)
+    }
+}
+
+self_cell::self_cell!(
+    /// A prepared statement and the connection that it borrows from.
+    struct StatementCell {
+        owner: Rc<Connection>,
+        #[not_covariant]
+        dependent: Statement,
+    }
+);
+
+/// An [`InsertStatement`] that stays prepared between the rows. Looking it up in
+/// the statement cache of `rusqlite` for every row takes a noticeable part of
+/// the time of inserting one.
+///
+/// Between the rows, the statement is reset, so it doesn't prevent a commit, a
+/// rollback, or a change of the schema.
+pub(super) struct KeptInsertStatement {
+    sql: String,
+    stmt: StatementCell,
+}
+
+impl KeptInsertStatement {
+    /// Whether this was prepared from an equal statement. Two handles of a layer
+    /// can have different ones, if the table was changed after one was opened.
+    pub(super) fn is_for(&self, statement: &InsertStatement) -> bool {
+        self.sql == statement.sql
+    }
+}
+
+impl std::fmt::Debug for KeptInsertStatement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptInsertStatement")
+            .field("sql", &self.sql)
+            .finish_non_exhaustive()
     }
 }
