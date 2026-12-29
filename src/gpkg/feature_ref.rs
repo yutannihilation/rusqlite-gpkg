@@ -331,8 +331,7 @@ impl TryFrom<ValueRef<'_>> for bool {
     #[inline]
     fn try_from(value: ValueRef<'_>) -> Result<Self> {
         match value {
-            ValueRef::Integer(0) => Ok(false),
-            ValueRef::Integer(1) => Ok(true),
+            ValueRef::Integer(v) => Ok(v != 0),
             _ => Err(invalid_type("bool", value)),
         }
     }

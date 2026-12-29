@@ -65,6 +65,8 @@
   - Implement `set_len()` for your writer, e.g. with `truncate()` of an OPFS `FileSystemSyncAccessHandle`. It is already implemented for `Cursor<Vec<u8>>`.
   - `BufWriter` can no longer be used, because it tries to write the data of a failed write again, which made it impossible to roll back the change.
   - What the writer already contains is now discarded when a database is created.
+- **Breaking:** `GpkgError::InvalidArrowValue` has a new field `column`, the name of the column that has the value (#106).
+- `bool` is now converted from any integer in `Value`, not only from 0 and 1. As in SQLite, 0 is `false`, and the others are `true` (#106).
 - `z` or `m` other than `0`, `1`, and `2` is now reported as the new `GpkgError::InvalidAxisRequirement` instead of `InvalidDimension` (#77).
 - The message of `GpkgError::UnsupportedDataType` now says the `data_type` "is not supported by this method" instead of "is not supported yet", because `get_layer()` and `get_attribute_table()` return it for tile pyramids, which are supported now.
 - `ArrowGpkgWriter::write()` and `ArrowGpkgAttributeWriter::write()` now write each batch in a single transaction, which is much faster on a file. If a batch fails, none of its rows are written, and if it is the first batch, the table is not created. Previously, the rows before the failure were kept.
@@ -79,6 +81,8 @@
 
 ### Fixed
 
+- `ArrowGpkgReader` and `ArrowGpkgAttributeReader` now convert a value of another type than its column, which SQLite allows, if nothing is lost (#106): a whole floating point number in an integer column (SQLite keeps e.g. `1e16` as it is), a number in a date or date-time column, which becomes a string, and a text in a BLOB column. Previously, they returned an error. Any other value, such as `1.5` in an `INTEGER` column, is still `GpkgError::InvalidArrowValue`, not a null. Leave out the column with `new_with_columns()` to read the others.
+- `ArrowGpkgReader` and `ArrowGpkgAttributeReader` now read any integer other than 0 in a `BOOLEAN` column as `true`. Previously, those other than 1 were `false` (#106).
 - `ArrowGpkgAttributeReader` can now read an attribute table that has no column other than the primary key. Previously, it returned an error.
 - `Gpkg::get_layer()` and `Gpkg::get_attribute_table()` no longer fail with `UnsupportedColumnType` when a column has a declared type that GeoPackage does not define, which files written by other tools have (#103). The type is now determined by SQLite's type affinity rules: for example, `VARCHAR(10)` is `ColumnType::Varchar`, and `DOUBLE PRECISION` is `Double`. Common names are matched before that: `BIGINT`, `INT8`, and the like are `Integer`, `BOOL` is `Boolean`, and `NUMERIC` and `DECIMAL` are `Double`. If the type does not tell what the values are, as for `TIMESTAMP`, `JSON`, `INTERVAL`, or no declared type, it is the new `ColumnType::Other`, whose values are returned as they are stored. `ArrowGpkgReader` and `ArrowGpkgAttributeReader` return them as strings, and BLOBs in hexadecimal.
 - `GpkgLayer::insert()` and `GpkgAttributeTable::insert()` now return the new `GpkgError::PrimaryKeyNotAssigned` when the primary key is not declared as `INTEGER PRIMARY KEY` and has no default value, e.g. `INT PRIMARY KEY` or `BIGINT PRIMARY KEY`. SQLite does not assign a value to such a key, so previously, the row was inserted with a NULL key, after which the features of the layer could not be read anymore (#103).

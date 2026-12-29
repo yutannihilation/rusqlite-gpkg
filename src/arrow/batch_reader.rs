@@ -94,12 +94,17 @@ impl<'a> BatchReader<'a> {
         let mut rows = self.query.query()?;
         while let Some(row) = rows.next()? {
             for (column, builder) in self.columns.iter().zip(&mut builders) {
-                builder.push(read_value(row, column.row_index)?)?;
+                builder.push(&column.spec.name, read_value(row, column.row_index)?)?;
             }
             n_rows += 1;
             // Only a full batch is followed by another one.
             if n_rows == batch_size {
-                last_key = Some(super::non_null_primary_key(row, self.columns[0].row_index)?);
+                let key = &self.columns[0];
+                last_key = Some(super::non_null_primary_key(
+                    row,
+                    key.row_index,
+                    &key.spec.name,
+                )?);
             }
         }
         drop(rows);

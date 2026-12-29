@@ -147,9 +147,14 @@ pub enum GpkgError {
     NullGeometryValue,
     /// Hybrid/custom VFS registration or usage failed.
     Vfs(String),
-    /// Arrow reader observed a value type that did not match the expected Arrow builder type.
+    /// An Arrow reader got a value that cannot be converted to the Arrow type of its column without
+    /// loss (e.g., `1.5` in an `INTEGER` column), or a NULL primary key.
+    ///
+    /// To read the other columns, leave out this one with
+    /// [`ArrowGpkgReader::new_with_columns()`](crate::ArrowGpkgReader::new_with_columns).
     #[cfg(feature = "arrow")]
     InvalidArrowValue {
+        column: String,
         expected: &'static str,
         actual: &'static str,
     },
@@ -377,10 +382,14 @@ impl fmt::Display for GpkgError {
             Self::NullGeometryValue => write!(f, "feature has null geometry value"),
             Self::Vfs(err) => write!(f, "vfs error: {err}"),
             #[cfg(feature = "arrow")]
-            Self::InvalidArrowValue { expected, actual } => {
+            Self::InvalidArrowValue {
+                column,
+                expected,
+                actual,
+            } => {
                 write!(
                     f,
-                    "invalid value for Arrow conversion: expected {expected}, got {actual}"
+                    "invalid value for Arrow conversion in column '{column}': expected {expected}, got {actual}"
                 )
             }
             #[cfg(feature = "arrow")]
