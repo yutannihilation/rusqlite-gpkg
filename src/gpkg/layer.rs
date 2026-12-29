@@ -514,11 +514,12 @@ impl GpkgLayer {
                 column: self.primary_key.name.clone(),
             });
         }
-        self.write_feature(&self.insert_sql, geom, properties, None)
+        self.write_feature(&self.insert_sql, geom, properties, None)?;
+        Ok(())
     }
 
     /// Update the feature with the given ID with geometry and ordered property
-    /// values.
+    /// values. Returns whether the feature existed.
     ///
     /// The ID is a value of the primary key, usually an integer. For a layer
     /// whose primary key is of another type (e.g. text), pass a value of that
@@ -540,7 +541,9 @@ impl GpkgLayer {
     ///
     /// let gpkg = Gpkg::open("data/example.gpkg")?;
     /// let layer = gpkg.get_layer("points")?;
-    /// layer.update(Point::new(3.0, 4.0), params!["beta", false], 1)?;
+    /// if !layer.update(Point::new(3.0, 4.0), params!["beta", false], 1)? {
+    ///     println!("no such feature");
+    /// }
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
     pub fn update<'p, G, P, Kind>(
@@ -548,7 +551,7 @@ impl GpkgLayer {
         geometry: G,
         properties: P,
         id: impl Into<Value>,
-    ) -> Result<()>
+    ) -> Result<bool>
     where
         G: MaybeGeometry<Kind>,
         P: IntoIterator<Item = &'p Value>,
@@ -592,13 +595,14 @@ impl GpkgLayer {
     }
 
     /// Run the insert or update statement, and keep `gpkg_contents` in step.
+    /// Returns whether it wrote a row.
     fn write_feature(
         &self,
         sql: &str,
         geom: Option<Vec<u8>>,
         properties: Vec<&Value>,
         id: Option<Value>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let bounds = match &geom {
             Some(geom) => gpkg_geometry_bounds(geom)?,
             None => None,
@@ -610,8 +614,7 @@ impl GpkgLayer {
         );
         // Rolled back on drop unless committed. None is needed for a single
         // statement, which it is if the change is recorded later.
-        self.execute_and_record(sql, params, bounds)?;
-        Ok(())
+        Ok(self.execute_and_record(sql, params, bounds)? > 0)
     }
 
     /// Run `f` with the maintenance of the spatial index put off until `f`
@@ -1080,7 +1083,7 @@ pub(super) mod tests {
         let point_b = Point::new(4.0, 5.0);
         let name_b = "beta".to_string();
         let value_b = 9_i64;
-        layer.update(point_b, params![name_b, value_b], id)?;
+        assert!(layer.update(point_b, params![name_b, value_b], id)?);
 
         let (geom_blob, name, value): (Vec<u8>, String, i64) = layer.conn.query_row(
             "SELECT geom, name, value FROM points WHERE fid = ?1",
@@ -1321,7 +1324,7 @@ pub(super) mod tests {
 
             for (other, geometry) in &geometries {
                 let inserted = layer.insert(geometry, params![]);
-                let updated = layer.update(geometry, params![], id);
+                let updated = layer.update(geometry, params![], id).map(|_| ());
                 if other == declared {
                     inserted?;
                     updated?;
@@ -1380,7 +1383,7 @@ pub(super) mod tests {
                     let geometry = Wkt::<f64>::from_str(wkt).unwrap();
                     for result in [
                         layer.insert(&geometry, params![]),
-                        layer.update(&geometry, params![], 1),
+                        layer.update(&geometry, params![], 1).map(|_| ()),
                     ] {
                         if is_allowed(z, has_z) && is_allowed(m, has_m) {
                             result?;
@@ -2762,7 +2765,7 @@ pub(super) mod tests {
 
         // An update of a feature that doesn't exist changes nothing.
         reset_last_change(&layer)?;
-        layer.update(Point::new(99.0, 99.0), params![], 1000)?;
+        assert!(!layer.update(Point::new(99.0, 99.0), params![], 1000)?);
         assert!(!is_last_change_updated(&layer)?);
         assert_eq!(recorded_extent(&layer)?, Some([-1.0, -2.0, 10.0, 5.0]));
 
@@ -2825,8 +2828,8 @@ pub(super) mod tests {
         )?;
         let layer = gpkg.get_layer("pts")?;
 
-        layer.update(Point::new(1.0, 2.0), params![10], "a")?;
-        layer.update(Point::new(9.0, 9.0), params![90], "x")?;
+        assert!(layer.update(Point::new(1.0, 2.0), params![10], "a")?);
+        assert!(!layer.update(Point::new(9.0, 9.0), params![90], "x")?);
         assert!(layer.delete("b".to_string())?);
         assert!(!layer.delete("b")?);
         // NULL is not equal to anything.

@@ -108,11 +108,12 @@ impl GpkgAttributeTable {
         Ok(())
     }
 
-    /// Update the row with the given primary key.
+    /// Update the row with the given primary key. Returns whether the row
+    /// existed.
     ///
     /// The primary key is usually an integer. For a table whose primary key is
     /// of another type (e.g. text), pass a value of that type.
-    pub fn update<'p, P>(&self, properties: P, id: impl Into<Value>) -> Result<()>
+    pub fn update<'p, P>(&self, properties: P, id: impl Into<Value>) -> Result<bool>
     where
         P: IntoIterator<Item = &'p Value>,
     {
@@ -127,8 +128,7 @@ impl GpkgAttributeTable {
 
         let params = params_from_row(None, properties, Some(id.into()));
         let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
-        stmt.execute(params)?;
-        Ok(())
+        Ok(stmt.execute(params)? > 0)
     }
 
     /// Delete the row with the given primary key. Returns whether the row
@@ -351,7 +351,8 @@ mod tests {
         table.insert(params!["alpha", 7_i64])?;
         let id = table.conn.last_insert_rowid();
 
-        table.update(params!["beta", 9_i64], id)?;
+        assert!(table.update(params!["beta", 9_i64], id)?);
+        assert!(!table.update(params!["gamma", 10_i64], id + 1)?);
 
         let (name, value): (String, i64) = table.conn.query_row(
             "SELECT name, value FROM observations WHERE fid = ?1",
@@ -425,8 +426,9 @@ mod tests {
                 .execute("INSERT INTO attrs VALUES (?1, 1), (?2, 2)", [&a, &b])?;
             let table = gpkg.get_attribute_table("attrs")?;
 
-            table.update(params![10], a.clone())?;
+            assert!(table.update(params![10], a.clone())?, "{key_type}");
             assert!(table.delete(b.clone())?, "{key_type}");
+            assert!(!table.update(params![20], b.clone())?, "{key_type}");
             assert!(!table.delete(b)?, "{key_type}");
 
             let row: (Value, i64) =
