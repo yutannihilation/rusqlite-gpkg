@@ -1,9 +1,8 @@
 //! Single-file hybrid VFS for wasm.
 //!
 //! - Writes to the main database file are forwarded to a user-provided writer.
-//! - When SQLite shrinks the main database file, the writer is shrunk too if it
-//!   implements [`SetLen`] and was passed as such. A writer that is only
-//!   `Write + Seek` keeps the old pages past the end of the database.
+//! - Truncations of the main database file are forwarded too, if the writer was
+//!   passed as [`SetLen`].
 //! - Writes to sidecar files (`-wal`, `-shm`, `-journal`) stay in memory.
 //! - This VFS intentionally does not validate filename intent.
 //! - A full copy of the main database also stays in memory, because SQLite reads
@@ -32,7 +31,7 @@ impl<T: Write + Seek> HybridWriter for T {}
 /// SQLite shrinks the database file when it rolls back a transaction that had
 /// grown the file, and when `VACUUM` or `auto_vacuum` frees pages. A writer that
 /// is only `Write + Seek` cannot follow this, so its output keeps the old pages
-/// past the end of the database.
+/// past the end of the database. SQLite ignores them.
 ///
 /// For a wrapper around an OPFS `FileSystemSyncAccessHandle`, implement this with
 /// the `truncate()` method of the handle.
@@ -157,9 +156,7 @@ pub struct HybridVfsHandle {
 impl HybridVfsBuilder {
     /// Create a single-file hybrid VFS builder.
     ///
-    /// The output is never shrunk, so it can end with leftover pages, such as
-    /// those of a transaction that was rolled back. SQLite ignores them. To avoid
-    /// them, use [`new_with_set_len()`](Self::new_with_set_len).
+    /// The output is never shrunk; see [`SetLen`].
     pub fn new<W: Write + Seek + 'static>(writer: W) -> Self {
         Self {
             writer: MainWriter::WriteOnly(Box::new(writer)),
@@ -258,8 +255,7 @@ impl HybridVfsHandle {
     /// used before. Finish with the previous `Gpkg` first: if it is still alive,
     /// its reads and writes fail.
     ///
-    /// The output of the new writer is never shrunk, even if the previous writer
-    /// was passed as [`SetLen`]. See [`HybridVfsBuilder::new()`].
+    /// The output is never shrunk; see [`SetLen`].
     pub fn replace_writer<W: Write + Seek + 'static>(&self, writer: W) {
         self.replace_main_writer(MainWriter::WriteOnly(Box::new(writer)));
     }
@@ -584,7 +580,7 @@ impl SQLiteVfs<HybridIoMethods> for HybridVfsImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ColumnSpec, ColumnType, Value};
+    use crate::{ColumnSpec, ColumnType, GpkgAttributeTable, Value};
     use std::io::{self, Cursor, Seek, Write};
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -614,9 +610,27 @@ mod tests {
         }
     }
 
-    fn write_only(writer: impl Write + Seek + 'static) -> SharedWriter {
-        let writer = MainWriter::WriteOnly(Box::new(writer));
-        Rc::new(RefCell::new(WriterState::new(writer)))
+    /// `io::empty()` accepts every write, but fails to truncate.
+    impl SetLen for io::Empty {
+        fn set_len(&mut self, _len: u64) -> io::Result<()> {
+            Err(io::Error::other("cannot truncate"))
+        }
+    }
+
+    fn shared_writer(builder: HybridVfsBuilder) -> SharedWriter {
+        Rc::new(RefCell::new(WriterState::new(builder.writer)))
+    }
+
+    /// Create a table, and a row for it that takes several pages.
+    fn blob_table(gpkg: &Gpkg) -> (GpkgAttributeTable, [Value; 1]) {
+        let columns = [ColumnSpec {
+            name: "data".to_string(),
+            column_type: ColumnType::Blob,
+        }];
+        let table = gpkg
+            .create_attribute_table("t", &columns)
+            .expect("create table");
+        (table, [Value::from(vec![7_u8; 16 * 1024])])
     }
 
     #[wasm_bindgen_test]
@@ -655,7 +669,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn handle_clear_files_drops_entries_visible_to_state() {
-        let writer = write_only(Cursor::new(Vec::<u8>::new()));
+        let writer = shared_writer(HybridVfsBuilder::new(Cursor::new(Vec::<u8>::new())));
         let files: SharedFiles = Rc::new(RefCell::new(HashMap::new()));
         let state = HybridState {
             files: files.clone(),
@@ -682,7 +696,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn main_file_writes_forward_to_writer_at_offset() {
         let cursor = Rc::new(RefCell::new(Cursor::new(Vec::<u8>::new())));
-        let writer = write_only(SharedCursor(cursor.clone()));
+        let writer = shared_writer(HybridVfsBuilder::new(SharedCursor(cursor.clone())));
         let mut file = MainFile::new(writer);
 
         // The second write lands at offset 1, not appended at offset 3.
@@ -701,8 +715,8 @@ mod tests {
     #[wasm_bindgen_test]
     fn main_file_truncates_a_buffered_writer() {
         let cursor = Rc::new(RefCell::new(Cursor::new(Vec::<u8>::new())));
-        let writer = MainWriter::Resizable(Box::new(BufWriter::new(SharedCursor(cursor.clone()))));
-        let mut file = MainFile::new(Rc::new(RefCell::new(WriterState::new(writer))));
+        let writer = BufWriter::new(SharedCursor(cursor.clone()));
+        let mut file = MainFile::new(shared_writer(HybridVfsBuilder::new_with_set_len(writer)));
 
         file.write(&[1, 2, 3, 4], 0).expect("write should succeed");
         // The data is still in the buffer here.
@@ -719,28 +733,8 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn main_file_keeps_its_size_when_the_writer_fails_to_truncate() {
-        struct FailingSetLen(Cursor<Vec<u8>>);
-        impl Write for FailingSetLen {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.write(buf)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                self.0.flush()
-            }
-        }
-        impl Seek for FailingSetLen {
-            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
-                self.0.seek(pos)
-            }
-        }
-        impl SetLen for FailingSetLen {
-            fn set_len(&mut self, _len: u64) -> io::Result<()> {
-                Err(io::Error::other("cannot truncate"))
-            }
-        }
-
-        let writer = MainWriter::Resizable(Box::new(FailingSetLen(Cursor::default())));
-        let mut file = MainFile::new(Rc::new(RefCell::new(WriterState::new(writer))));
+        let writer = shared_writer(HybridVfsBuilder::new_with_set_len(io::empty()));
+        let mut file = MainFile::new(writer);
         file.write(&[1, 2, 3, 4], 0).expect("write should succeed");
 
         assert!(file.truncate(2).is_err());
@@ -750,14 +744,7 @@ mod tests {
     /// Grow the database and shrink it again, by a rollback and by `VACUUM`. After
     /// each, `check` gets the database as SQLite sees it.
     fn shrink_database(gpkg: &Gpkg, check: impl Fn(&[u8])) {
-        let columns = [ColumnSpec {
-            name: "data".to_string(),
-            column_type: ColumnType::Blob,
-        }];
-        let table = gpkg
-            .create_attribute_table("t", &columns)
-            .expect("create table");
-        let row = [Value::from(vec![7_u8; 16 * 1024])];
+        let (table, row) = blob_table(gpkg);
         let conn = &gpkg.conn;
 
         // With a tiny cache, SQLite writes the pages before the transaction ends.
@@ -835,10 +822,10 @@ mod tests {
     #[wasm_bindgen_test]
     fn main_file_skips_seek_for_sequential_writes() {
         let seek_count = Rc::new(RefCell::new(0_usize));
-        let writer = write_only(CountingSeek {
+        let writer = shared_writer(HybridVfsBuilder::new(CountingSeek {
             inner: Cursor::new(Vec::<u8>::new()),
             seek_count: seek_count.clone(),
-        });
+        }));
         let mut file = MainFile::new(writer);
 
         file.write(&[1, 2, 3], 0).expect("first write");
@@ -874,33 +861,11 @@ mod tests {
     #[wasm_bindgen_test]
     fn out_of_memory_is_an_error_and_the_database_stays_usable() {
         // The output is discarded, so only the VFS and SQLite use memory.
-        struct Discard;
-        impl Write for Discard {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        impl Seek for Discard {
-            fn seek(&mut self, _pos: io::SeekFrom) -> io::Result<u64> {
-                Ok(0)
-            }
-        }
-
-        let vfs = HybridVfsBuilder::new(Discard)
+        let vfs = HybridVfsBuilder::new(io::empty())
             .register_reusable("test-out-of-memory", false)
             .expect("register");
         let gpkg = vfs.open_gpkg("oom.gpkg").expect("open");
-        let columns = [ColumnSpec {
-            name: "data".to_string(),
-            column_type: ColumnType::Blob,
-        }];
-        let table = gpkg
-            .create_attribute_table("t", &columns)
-            .expect("create table");
-        let row = [Value::from(vec![7_u8; 16 * 1024])];
+        let (table, row) = blob_table(&gpkg);
 
         let ballast = exhaust_memory(16 * 1024 * 1024);
         let mut inserted = 0;

@@ -151,9 +151,8 @@ impl Gpkg {
     /// offsets (page splits, journal replay, etc.) — a stream-only writer would
     /// receive pages in write-order and produce a corrupt file.
     ///
-    /// The output is never shrunk, so it can end with leftover pages after a rollback or
-    /// `VACUUM`. To avoid them, use [`HybridVfsBuilder::new_with_set_len()`] and
-    /// [`HybridVfsBuilder::open_gpkg()`].
+    /// The output is never shrunk. To shrink it with the database, use
+    /// [`HybridVfsBuilder::new_with_set_len()`].
     ///
     /// A full copy of the database is also kept in memory. When there is no memory left for
     /// it, writes return [`GpkgError::Sql`] with the SQLite error code `SQLITE_NOMEM`.
