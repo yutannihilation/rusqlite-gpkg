@@ -109,8 +109,8 @@ pub enum GpkgError {
     /// Attempted to use a tile pyramid method (e.g., `get_tile_pyramid()`) on a table that is
     /// not a tile pyramid (use `get_layer()` or `get_attribute_table()` instead).
     NotATilePyramid { table_name: String },
-    /// The content is an SQL view, but the called method changes tables only (e.g.,
-    /// `delete_tile_pyramid()` on a tile pyramid defined as a view).
+    /// The content is an SQL view, but the called method supports tables only (e.g., `get_layer()`
+    /// on a layer defined as a view, or `delete_tile_pyramid()` on such a tile pyramid).
     NotATable { table_name: String },
     /// Table has a `data_type` in `gpkg_contents` that the called method does not support
     /// (e.g., `get_layer()` on a table of `"tiles"`), or that this crate does not support at all.
@@ -330,7 +330,7 @@ impl fmt::Display for GpkgError {
             Self::NotATable { table_name } => {
                 write!(
                     f,
-                    "'{table_name}' is a view, not a table; this method only changes tile pyramids stored as tables"
+                    "'{table_name}' is a view, not a table; this method does not support views"
                 )
             }
             Self::InvalidTileMatrixSet { reason } => {

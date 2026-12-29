@@ -261,6 +261,9 @@ impl Gpkg {
 
     /// List the names of the feature layers (tables with `data_type = 'features'`).
     ///
+    /// This includes the layers defined as SQL views, which [`Gpkg::get_layer()`]
+    /// cannot open.
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -278,6 +281,9 @@ impl Gpkg {
     }
 
     /// List the names of the attribute tables (tables with `data_type = 'attributes'`).
+    ///
+    /// This includes the attribute tables defined as SQL views, which
+    /// [`Gpkg::get_attribute_table()`] cannot open.
     ///
     /// Example:
     /// ```no_run
@@ -300,6 +306,9 @@ impl Gpkg {
     /// The name is matched ignoring ASCII case, as SQLite does for table
     /// names. The returned layer has the name as registered in `gpkg_contents`.
     /// If there is no such layer, this returns [`GpkgError::TableNotFound`].
+    ///
+    /// A layer defined as an SQL view is not supported: this returns
+    /// [`GpkgError::NotATable`].
     ///
     /// Example:
     /// ```no_run
@@ -690,6 +699,9 @@ impl Gpkg {
     /// names. The returned table has the name as registered in `gpkg_contents`.
     /// If there is no such table, this returns [`GpkgError::TableNotFound`].
     ///
+    /// An attribute table defined as an SQL view is not supported: this returns
+    /// [`GpkgError::NotATable`].
+    ///
     /// Example:
     /// ```no_run
     /// use rusqlite_gpkg::Gpkg;
@@ -1068,11 +1080,7 @@ impl Gpkg {
         }
 
         self.ensure_tile_pyramid(table_name)?;
-        if is_view(&self.conn, table_name)? {
-            return Err(GpkgError::NotATable {
-                table_name: table_name.to_string(),
-            });
-        }
+        self.ensure_not_view(table_name)?;
 
         let tx = Transaction::begin(&self.conn)?;
 
@@ -1096,6 +1104,16 @@ impl Gpkg {
                 data_type,
             }),
         }
+    }
+
+    /// Check that a table is not an SQL view.
+    fn ensure_not_view(&self, table_name: &str) -> Result<()> {
+        if is_view(&self.conn, table_name)? {
+            return Err(GpkgError::NotATable {
+                table_name: table_name.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Check whether a table name already exists in `gpkg_contents` (any data_type).
@@ -1132,6 +1150,10 @@ impl Gpkg {
     /// Resolve the columns of a table and map their declared types. Returns the primary key, and the
     /// other columns.
     fn get_column_specs(&self, table_name: &str) -> Result<(ColumnSpec, Vec<ColumnSpec>)> {
+        // SQLite reports no primary key for a view, so without this check, a valid view would look
+        // like a table that lacks one.
+        self.ensure_not_view(table_name)?;
+
         let columns = self
             .conn
             .prepare_cached(SQL_TABLE_COLUMNS)?
@@ -1991,6 +2013,39 @@ mod tests {
             matches!(&err, GpkgError::MissingPrimaryKeyColumn { layer_name } if layer_name == "attrs"),
             "{err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn views_are_listed_but_cannot_be_opened() -> Result<(), GpkgError> {
+        let gpkg = Gpkg::open_in_memory()?;
+        register_without_tables(&gpkg)?;
+        gpkg.conn.execute_batch(
+            "CREATE TABLE pts_data (id INTEGER PRIMARY KEY, geom POINT, name TEXT);
+             CREATE VIEW pts AS SELECT * FROM pts_data;
+             CREATE TABLE attrs_data (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE VIEW attrs AS SELECT * FROM attrs_data;",
+        )?;
+
+        assert_eq!(gpkg.list_layers()?, ["pts"]);
+        assert_eq!(gpkg.list_attribute_tables()?, ["attrs"]);
+
+        for name in ["pts", "PTS"] {
+            let err = gpkg.get_layer(name).expect_err("a view is not supported");
+            assert!(
+                matches!(&err, GpkgError::NotATable { table_name } if table_name == "pts"),
+                "{err:?}"
+            );
+        }
+        for name in ["attrs", "ATTRS"] {
+            let err = gpkg
+                .get_attribute_table(name)
+                .expect_err("a view is not supported");
+            assert!(
+                matches!(&err, GpkgError::NotATable { table_name } if table_name == "attrs"),
+                "{err:?}"
+            );
+        }
         Ok(())
     }
 
