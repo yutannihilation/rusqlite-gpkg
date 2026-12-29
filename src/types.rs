@@ -237,8 +237,11 @@ impl TryFrom<DimensionSpec> for Dimension {
 pub enum GeometryTypeSpec {
     /// Geometries of any type (`GEOMETRY`).
     Any,
-    /// Geometries of this type. Note that `GeometryType::GeometryCollection`
-    /// means geometry collections (`GEOMETRYCOLLECTION`), not any type.
+    /// Geometries of exactly this type. Note that `GeometryType::GeometryCollection`
+    /// means geometry collections (`GEOMETRYCOLLECTION`), not any type. It doesn't
+    /// include `MULTIPOINT`, `MULTILINESTRING`, and `MULTIPOLYGON`, either: GeoPackage
+    /// 1.2 allowed these subtypes in such a layer, but Requirement 32 no longer does
+    /// since 1.3. To mix them, use [`Any`](Self::Any).
     Only(GeometryType),
 }
 
