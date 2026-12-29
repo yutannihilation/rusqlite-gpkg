@@ -210,9 +210,12 @@ pub enum GeometryTypeSpec {
     /// The properties of such a layer can be read as usual. Reading a geometry
     /// returns [`GpkgError::UnsupportedGeometryType`] if it is actually a
     /// curve. It does not have to be: a `MULTISURFACE` layer can also contain
-    /// multipolygons, for example. The spatial index and
-    /// [`GpkgLayer::extent()`](crate::GpkgLayer::extent) work if the curves have
-    /// an envelope in the GeoPackage geometry header.
+    /// multipolygons, for example.
+    ///
+    /// The bounding box of a curve is known only if it has an envelope in the
+    /// GeoPackage geometry header. A curve without it is left out of the spatial
+    /// index, the extent, and the results of
+    /// [`GpkgLayer::features_in_bbox()`](crate::GpkgLayer::features_in_bbox).
     ///
     /// This is only for reading: a layer cannot be created with this type.
     Other,
@@ -1115,7 +1118,7 @@ impl<'a> TryFrom<&'a Value> for Wkb<'a> {
     }
 }
 
-// When inserting or updating, geom and id are owned values, while the rest are borrowed values.
+// When inserting or updating, id is an owned value, while the rest are borrowed values.
 // This is a utility to handle these transparently.
 enum SqlParam<'a> {
     Owned(Value),
@@ -1133,9 +1136,9 @@ impl<'a> rusqlite::ToSql for SqlParam<'a> {
 }
 
 /// The parameters of the insert and update statements. `geom` is `None` for a table without a
-/// geometry column, and `Some(Value::Null)` for a NULL geometry.
+/// geometry column, and `Some(&Value::Null)` for a NULL geometry.
 pub(crate) fn params_from_row<'p, P>(
-    geom: Option<Value>,
+    geom: Option<&'p Value>,
     properties: P,
     id: Option<i64>,
 ) -> impl rusqlite::Params
@@ -1144,8 +1147,8 @@ where
 {
     let params = geom
         .into_iter()
-        .map(SqlParam::Owned)
-        .chain(properties.into_iter().map(SqlParam::Borrowed))
+        .chain(properties)
+        .map(SqlParam::Borrowed)
         .chain(id.into_iter().map(|i| SqlParam::Owned(Value::Integer(i))));
     rusqlite::params_from_iter(params)
 }

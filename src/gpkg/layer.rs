@@ -2,11 +2,13 @@ use crate::Value;
 use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    sql_count_rows, sql_delete_all, sql_delete_row, sql_insert_row, sql_update_row,
+    sql_count_rows, sql_delete_all, sql_delete_row, sql_delete_rtree_entry_of_empty,
+    sql_insert_row, sql_update_row,
 };
 use crate::rtree::{drop_rtree_triggers, geometry_extent, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_row};
 use geo_traits::GeometryTrait;
+use rusqlite::ErrorCode;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -152,7 +154,8 @@ impl GpkgLayer {
     /// It is the bounding box of a feature that is compared, not its shape, so
     /// use this to narrow down the candidates for an exact test. A feature
     /// that only touches the box is returned. A feature without a geometry or
-    /// with an empty one is not.
+    /// with an empty one is not, and neither is a curve without an envelope (see
+    /// [`GeometryTypeSpec::Other`]).
     ///
     /// The features are found through the R-tree spatial index of the layer.
     /// Without one, the bounds of all the geometries are read instead, which
@@ -571,15 +574,42 @@ impl GpkgLayer {
             Some(geom) => gpkg_geometry_bounds(geom)?,
             None => None,
         };
-        let params = params_from_row(
-            Some(geom.map_or(Value::Null, Value::Geometry)),
-            properties,
-            id,
-        );
-        // Rolled back on drop unless committed. None is needed for a single
-        // statement, which it is if the change is recorded later.
-        self.execute_and_record(sql, params, bounds)?;
+        let geom = geom.map_or(Value::Null, Value::Geometry);
+        let write = || {
+            let params = params_from_row(Some(&geom), properties.iter().copied(), id);
+            self.execute_and_record(sql, params, bounds)
+        };
+
+        match (write(), id) {
+            (Err(GpkgError::Sql(err)), Some(id))
+                if err.sqlite_error_code() == Some(ErrorCode::ConstraintViolation)
+                    && self.delete_index_entry_of_curve(id)? =>
+            {
+                write()?;
+            }
+            (result, _) => {
+                result?;
+            }
+        }
         Ok(())
+    }
+
+    /// Delete the entry of a feature in the spatial index if the geometry is a
+    /// curve whose bounds are unknown. Returns whether there was one.
+    ///
+    /// This crate leaves such a curve out of the index, but another tool that
+    /// knows the bounds can have added it. The triggers then fail to replace the
+    /// geometry, because they take it for an empty one, which has no entry.
+    fn delete_index_entry_of_curve(&self, id: i64) -> Result<bool> {
+        if !has_rtree(&self.conn, &self.layer_name, &self.geometry_column)? {
+            return Ok(false);
+        }
+        let sql = sql_delete_rtree_entry_of_empty(
+            &self.layer_name,
+            &self.geometry_column,
+            &self.primary_key.name,
+        );
+        Ok(self.conn.execute(&sql, [id])? > 0)
     }
 
     /// Run `f` with the maintenance of the spatial index put off until `f`
