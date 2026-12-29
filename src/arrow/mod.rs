@@ -298,11 +298,10 @@ fn check_same_columns(
 fn non_null_primary_key(
     row: &rusqlite::Row<'_>,
     index: usize,
-    column: &str,
 ) -> crate::Result<rusqlite::types::Value> {
     match row.get(index)? {
         rusqlite::types::Value::Null => Err(crate::GpkgError::InvalidArrowValue {
-            column: column.to_string(),
+            column: row.as_ref().column_name(index)?.to_string(),
             expected: "non-NULL primary key",
             actual: "NULL",
         }),

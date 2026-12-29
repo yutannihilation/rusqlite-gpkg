@@ -99,12 +99,7 @@ impl<'a> BatchReader<'a> {
             n_rows += 1;
             // Only a full batch is followed by another one.
             if n_rows == batch_size {
-                let key = &self.columns[0];
-                last_key = Some(super::non_null_primary_key(
-                    row,
-                    key.row_index,
-                    &key.spec.name,
-                )?);
+                last_key = Some(super::non_null_primary_key(row, self.columns[0].row_index)?);
             }
         }
         drop(rows);

@@ -59,48 +59,46 @@ impl ArrayBuilder {
     /// lost, and an error otherwise. `column` is the name of the column, for the error.
     #[inline]
     pub(super) fn push(&mut self, column: &str, value: ValueRef<'_>) -> Result<()> {
-        let invalid_value = |expected, value| Err(invalid_value(column, expected, value));
+        let invalid = |expected| {
+            Err(GpkgError::InvalidArrowValue {
+                column: column.to_string(),
+                expected,
+                actual: value.type_name(),
+            })
+        };
         match self {
-            Self::Boolean(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Integer(i) => builder.append_value(i != 0),
-                other => return invalid_value("INTEGER or NULL", other),
+            Self::Boolean(builder) => match value.try_into() {
+                Ok(v) => builder.append_option(v),
+                Err(_) => return invalid("INTEGER or NULL"),
             },
             Self::Varchar(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Text(t) => builder.append_value(t),
+                ValueRef::Blob(_) => return invalid("TEXT, INTEGER, REAL, or NULL"),
                 // `DATE` and `DATETIME` columns store a text that looks like a number as a number.
-                ValueRef::Integer(_) | ValueRef::Real(_) => append_as_string(builder, value),
-                other => return invalid_value("TEXT, INTEGER, REAL, or NULL", other),
+                _ => append_as_string(builder, value),
             },
-            Self::Double(builder) => match value {
-                ValueRef::Null => builder.append_null(),
-                ValueRef::Real(f) => builder.append_value(f),
-                // NUMERIC and DECIMAL columns store whole numbers as integers.
-                ValueRef::Integer(i) => builder.append_value(i as f64),
-                other => return invalid_value("REAL, INTEGER, or NULL", other),
+            // NUMERIC and DECIMAL columns store whole numbers as integers, which convert to `f64`.
+            Self::Double(builder) => match value.try_into() {
+                Ok(v) => builder.append_option(v),
+                Err(_) => return invalid("REAL, INTEGER, or NULL"),
             },
             Self::Integer(builder) => match value {
                 ValueRef::Null => builder.append_null(),
                 ValueRef::Integer(i) => builder.append_value(i),
                 // SQLite keeps a large whole number (e.g., 1e16) as REAL.
-                ValueRef::Real(f) => match whole_number(f) {
-                    Some(i) => builder.append_value(i),
-                    None => return invalid_value("whole number or NULL", value),
-                },
-                other => return invalid_value("whole number or NULL", other),
+                ValueRef::Real(f) if is_whole_i64(f) => builder.append_value(f as i64),
+                _ => return invalid("whole number or NULL"),
             },
             Self::Blob(builder) => match value {
                 ValueRef::Null => builder.append_null(),
                 ValueRef::Blob(b) => builder.append_value(b),
                 ValueRef::Text(t) => builder.append_value(t),
-                other => return invalid_value("BLOB, TEXT, or NULL", other),
+                _ => return invalid("BLOB, TEXT, or NULL"),
             },
             Self::Other(builder) => append_as_string(builder, value),
             Self::Geometry(builder) => match value {
                 ValueRef::Null => builder.push_wkb(None)?,
                 ValueRef::Blob(b) => builder.push_wkb(Some(gpkg_geometry_to_wkb_bytes(b)?))?,
-                other => return invalid_value("BLOB or NULL", other),
+                _ => return invalid("BLOB or NULL"),
             },
         }
         Ok(())
@@ -141,19 +139,11 @@ pub(super) fn column_spec_to_field(spec: &ColumnSpec, wkb_type: Option<&WkbType>
     Field::new(&spec.name, data_type, true)
 }
 
-/// The integer equal to a floating point number, if there is one.
-fn whole_number(f: f64) -> Option<i64> {
+/// Whether a floating point number is equal to an `i64`.
+fn is_whole_i64(f: f64) -> bool {
     // `i64::MAX` is not a `f64`, but the number after it, 2^63, is.
     const MIN: f64 = i64::MIN as f64;
-    (f.fract() == 0.0 && (MIN..-MIN).contains(&f)).then_some(f as i64)
-}
-
-fn invalid_value(column: &str, expected: &'static str, value: ValueRef<'_>) -> GpkgError {
-    GpkgError::InvalidArrowValue {
-        column: column.to_string(),
-        expected,
-        actual: value.type_name(),
-    }
+    f.fract() == 0.0 && (MIN..-MIN).contains(&f)
 }
 
 /// Append a value of any type as a string. A BLOB is in hexadecimal, as `hex()` of SQLite returns it.
@@ -186,9 +176,12 @@ mod tests {
         ArrowGpkgAttributeReader, ArrowGpkgReader, ColumnType, Gpkg, GpkgError, Result, ValueRef,
     };
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float64Type, Int64Type};
-    use arrow_array::{ArrayRef, RecordBatch};
+    use arrow_array::types::Int64Type;
+    use arrow_array::{
+        ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    };
     use arrow_schema::ArrowError;
+    use std::sync::Arc;
 
     fn build(column_type: ColumnType, values: &[ValueRef<'_>]) -> Result<ArrayRef> {
         let mut builder = ArrayBuilder::new(column_type, None, values.len());
@@ -224,42 +217,58 @@ mod tests {
 
     #[test]
     fn readers_convert_values_of_another_type() -> Result<()> {
-        // SQLite converts 2.0 to an integer by itself, but not 1e16.
-        for batch in read_both("INTEGER", "(1), (2.0), (1e16), (NULL)")? {
-            assert_eq!(
-                batch?["col"]
-                    .as_primitive::<Int64Type>()
-                    .iter()
-                    .collect::<Vec<_>>(),
-                [Some(1), Some(2), Some(10_000_000_000_000_000), None]
-            );
-        }
-        for batch in read_both("BOOLEAN", "(0), (1), (2), (-1), (NULL)")? {
-            assert_eq!(
-                batch?["col"].as_boolean().iter().collect::<Vec<_>>(),
-                [Some(false), Some(true), Some(true), Some(true), None]
-            );
-        }
-        for batch in read_both("DATE", "('2024-01-02'), ('2024'), (0.5), (NULL)")? {
-            assert_eq!(
-                batch?["col"].as_string::<i32>().iter().collect::<Vec<_>>(),
-                [Some("2024-01-02"), Some("2024"), Some("0.5"), None]
-            );
-        }
-        for batch in read_both("BLOB", "(x'00FF'), ('text'), (NULL)")? {
-            assert_eq!(
-                batch?["col"].as_binary::<i32>().iter().collect::<Vec<_>>(),
-                [Some(&[0x00, 0xFF][..]), Some(b"text"), None]
-            );
-        }
-        for batch in read_both("NUMERIC", "(1), (2.5), (NULL)")? {
-            assert_eq!(
-                batch?["col"]
-                    .as_primitive::<Float64Type>()
-                    .iter()
-                    .collect::<Vec<_>>(),
-                [Some(1.0), Some(2.5), None]
-            );
+        let cases: [(&str, &str, ArrayRef); 5] = [
+            // SQLite converts 2.0 to an integer by itself, but not 1e16.
+            (
+                "INTEGER",
+                "(1), (2.0), (1e16), (NULL)",
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    Some(10_000_000_000_000_000),
+                    None,
+                ])),
+            ),
+            (
+                "NUMERIC",
+                "(1), (2.5), (NULL)",
+                Arc::new(Float64Array::from(vec![Some(1.0), Some(2.5), None])),
+            ),
+            (
+                "BOOLEAN",
+                "(0), (1), (2), (-1), (NULL)",
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                    Some(true),
+                    None,
+                ])),
+            ),
+            (
+                "DATE",
+                "('2024-01-02'), ('2024'), (0.5), (NULL)",
+                Arc::new(StringArray::from(vec![
+                    Some("2024-01-02"),
+                    Some("2024"),
+                    Some("0.5"),
+                    None,
+                ])),
+            ),
+            (
+                "BLOB",
+                "(x'00FF'), ('text'), (NULL)",
+                Arc::new(BinaryArray::from(vec![
+                    Some(&[0x00, 0xFF][..]),
+                    Some(b"text"),
+                    None,
+                ])),
+            ),
+        ];
+        for (column_type, values, expected) in cases {
+            for batch in read_both(column_type, values)? {
+                assert_eq!(&batch?["col"], &expected, "{column_type}");
+            }
         }
         Ok(())
     }
