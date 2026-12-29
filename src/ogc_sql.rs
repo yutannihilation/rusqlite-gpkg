@@ -110,8 +110,9 @@ WHERE table_name = (
 )
 ";
 
-// SQL used by `Gpkg::delete_layer()` to remove everything that refers to a
-// layer. It follows what GDAL's GeoPackage driver does on layer deletion.
+// SQL used by `Gpkg::delete_layer()`, `delete_attribute_table()`, and
+// `delete_tile_pyramid()` to remove everything that refers to a table. It
+// follows what GDAL's GeoPackage driver does on layer deletion.
 
 // Some GeoPackage tables are optional, so check before touching them.
 const SQL_TABLE_EXISTS: &str = "
