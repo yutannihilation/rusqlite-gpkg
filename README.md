@@ -595,6 +595,12 @@ geometry. The Arrow writers store this primary key as the `fid` of the new
 layer, so a copy keeps the ids. An id can't be written twice, so remove the
 column (e.g. `batch.remove_column(0)`) to combine layers whose ids overlap.
 
+A `DATE` column is a `Date32`, and a `DATETIME` column is a
+`Timestamp(Microsecond, "UTC")`. The Arrow writers store a `Date32` or a
+`Timestamp` column of any unit as `DATE` or `DATETIME`. `DATETIME` is in
+milliseconds and in UTC, so a more precise timestamp is an error (cast the
+column to milliseconds first), and one without a time zone is regarded as UTC.
+
 ### Arrow writer
 
 > [!WARNING]

@@ -30,8 +30,12 @@ pub enum ColumnType {
     /// Raw binary data column (SQLite BLOB).
     Blob,
     /// ISO 8601 date stored as TEXT (`YYYY-MM-DD`).
+    ///
+    /// The Arrow readers and writers convert it from and to `Date32`.
     Date,
-    /// ISO 8601 date-time stored as TEXT (`YYYY-MM-DDTHH:MM:SS.SSSZ`).
+    /// ISO 8601 date-time in UTC stored as TEXT (`YYYY-MM-DDTHH:MM:SS.SSSZ`).
+    ///
+    /// The Arrow readers and writers convert it from and to `Timestamp`.
     Datetime,
     /// Column whose declared type does not tell what the values are, such as
     /// `TIMESTAMP`, `JSON`, or no type at all.

@@ -30,12 +30,33 @@
 //! - Integer column: a floating point number that is whole and fits in `i64`.
 //! - Floating point column: an integer. One above 2^53 is rounded to the nearest `f64`.
 //! - Boolean column: any integer. 0 is `false`, and the others are `true`, as in SQLite.
-//! - Text, date, and date-time column: a number, as a string.
 //! - BLOB column: a text, as its UTF-8 bytes.
 //!
 //! Any other value (e.g., `1.5` in an integer column) is reported as
 //! [`GpkgError::InvalidArrowValue`], not replaced with a null. It has the name of the column, which
 //! can be left out with [`ArrowGpkgReader::new_with_columns`].
+//!
+//! ## Dates and date-times
+//!
+//! GeoPackage stores them as texts. The readers return a `DATE` column as `Date32`, and a `DATETIME`
+//! column as `Timestamp(Microsecond, "UTC")`. The writers store a `Date32` column as `DATE`, and a
+//! `Timestamp` one of any unit as `DATETIME`.
+//!
+//! The readers also accept the other forms of ISO 8601 that files written by other tools have:
+//!
+//! - A time without seconds, or with up to 6 digits of fractional seconds.
+//! - A space instead of `T`, as in `CURRENT_TIMESTAMP` of SQLite.
+//! - An offset other than `Z`. The time is converted to UTC. Without an offset, it is in UTC, as in
+//!   SQLite.
+//! - A date in a `DATETIME` column, which is at midnight, and a date-time at midnight in a `DATE` one.
+//!
+//! A leap second (`:60`) is read as `:59`. Any other text, and a number, is reported as
+//! [`GpkgError::InvalidArrowValue`].
+//!
+//! `DATETIME` is always in UTC, so the writers don't keep the time zone of a `Timestamp` column, only
+//! the instant. One without a time zone is regarded as UTC. A value that GeoPackage cannot represent
+//! is reported as [`GpkgError::UnsupportedArrowValue`]: a year not between 0 and 9999, or a time more
+//! precise than a millisecond.
 //!
 //! ## Geometry handling
 //!
@@ -69,6 +90,7 @@ mod array_builder;
 pub mod attribute_reader;
 pub mod attribute_writer;
 mod batch_reader;
+mod datetime;
 pub mod reader;
 pub mod writer;
 
@@ -76,6 +98,10 @@ use crate::ogc_sql::SQL_SELECT_GPKG_SPATIAL_REF_SYS;
 use crate::types::{ColumnSpec, ColumnType};
 use crate::{Gpkg, GpkgError};
 use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
+};
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
@@ -211,6 +237,8 @@ fn arrow_type_to_column_type(dt: &arrow_schema::DataType) -> Option<ColumnType> 
         DataType::Float32 | DataType::Float64 => Some(ColumnType::Double),
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Some(ColumnType::Varchar),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => Some(ColumnType::Blob),
+        DataType::Date32 => Some(ColumnType::Date),
+        DataType::Timestamp(..) => Some(ColumnType::Datetime),
         _ => None,
     }
 }
@@ -330,12 +358,15 @@ enum ColumnArray<'a> {
     Binary(&'a BinaryArray),
     LargeBinary(&'a LargeBinaryArray),
     BinaryView(&'a BinaryViewArray),
+    /// The dates or the timestamps, converted to the texts to store.
+    Datetime(StringArray),
 }
 
 impl<'a> ColumnArray<'a> {
-    fn new(array: &'a dyn Array) -> Self {
-        use arrow_schema::DataType;
-        match array.data_type() {
+    /// `column` is the name of the column, for the error.
+    fn new(column: &str, array: &'a dyn Array) -> crate::Result<Self> {
+        use arrow_schema::{DataType, TimeUnit};
+        Ok(match array.data_type() {
             DataType::Boolean => Self::Boolean(array.as_boolean()),
             DataType::Int8 => Self::Int8(array.as_primitive()),
             DataType::Int16 => Self::Int16(array.as_primitive()),
@@ -353,13 +384,33 @@ impl<'a> ColumnArray<'a> {
             DataType::Binary => Self::Binary(array.as_binary()),
             DataType::LargeBinary => Self::LargeBinary(array.as_binary()),
             DataType::BinaryView => Self::BinaryView(array.as_binary_view()),
+            DataType::Date32 => {
+                Self::Datetime(datetime::date32_to_text(column, array.as_primitive())?)
+            }
+            DataType::Timestamp(unit, _) => Self::Datetime(match unit {
+                TimeUnit::Second => {
+                    datetime::timestamp_to_text::<TimestampSecondType>(column, array.as_primitive())
+                }
+                TimeUnit::Millisecond => datetime::timestamp_to_text::<TimestampMillisecondType>(
+                    column,
+                    array.as_primitive(),
+                ),
+                TimeUnit::Microsecond => datetime::timestamp_to_text::<TimestampMicrosecondType>(
+                    column,
+                    array.as_primitive(),
+                ),
+                TimeUnit::Nanosecond => datetime::timestamp_to_text::<TimestampNanosecondType>(
+                    column,
+                    array.as_primitive(),
+                ),
+            }?),
             // The writers reject the other types from the schema, before they read any value.
             other => unreachable!("unsupported Arrow data type: {other}"),
-        }
+        })
     }
 
     /// Borrow the value of a row, to bind it to a parameter.
-    fn value(&self, row_idx: usize) -> crate::Result<rusqlite::types::ValueRef<'a>> {
+    fn value(&self, row_idx: usize) -> crate::Result<rusqlite::types::ValueRef<'_>> {
         use rusqlite::types::ValueRef;
 
         macro_rules! value {
@@ -373,7 +424,7 @@ impl<'a> ColumnArray<'a> {
             };
         }
 
-        Ok(match *self {
+        Ok(match self {
             Self::Boolean(a) => value!(a, v => ValueRef::Integer(v.into())),
             Self::Int8(a) => value!(a, v => ValueRef::Integer(v.into())),
             Self::Int16(a) => value!(a, v => ValueRef::Integer(v.into())),
@@ -393,6 +444,7 @@ impl<'a> ColumnArray<'a> {
             Self::Binary(a) => value!(a, v => ValueRef::Blob(v)),
             Self::LargeBinary(a) => value!(a, v => ValueRef::Blob(v)),
             Self::BinaryView(a) => value!(a, v => ValueRef::Blob(v)),
+            Self::Datetime(a) => value!(a, v => ValueRef::Text(v.as_bytes())),
         })
     }
 }
@@ -426,7 +478,10 @@ mod tests {
     };
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
-    use arrow_array::{Int64Array, RecordBatch, RecordBatchReader, UInt64Array};
+    use arrow_array::{
+        Array, Int64Array, RecordBatch, RecordBatchReader, TimestampMicrosecondArray,
+        TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+    };
     use arrow_schema::{DataType, Field, Schema};
     use geo_types::Point;
     use geoarrow_schema::{Crs, CrsType, Metadata};
@@ -465,7 +520,7 @@ mod tests {
     fn column_array_rejects_uint64_above_i64_max() -> Result<()> {
         let max = i64::MAX as u64;
         let array = UInt64Array::from(vec![max, max + 1]);
-        let column = ColumnArray::new(&array);
+        let column = ColumnArray::new("col", &array)?;
         assert_eq!(
             column.value(0)?,
             rusqlite::types::ValueRef::Integer(i64::MAX)
@@ -856,6 +911,90 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(read_ids(&gpkg, "layer")?, rows([1, 2, 3]));
+        Ok(())
+    }
+
+    /// The columns `d` and `dt` of a table. The first row is their declared types.
+    fn read_dates(gpkg: &Gpkg, table_name: &str) -> Result<Vec<[Option<String>; 2]>> {
+        let sql = format!(
+            "SELECT (SELECT type FROM pragma_table_info('{table_name}') WHERE name = 'd'),
+                    (SELECT type FROM pragma_table_info('{table_name}') WHERE name = 'dt')
+             UNION ALL SELECT d, dt FROM (SELECT * FROM {table_name} ORDER BY fid)"
+        );
+        let mut stmt = gpkg.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| Ok([row.get(0)?, row.get(1)?]))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn copy_keeps_date_and_datetime_columns() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            "INSERT INTO gpkg_contents (table_name, data_type, identifier, srs_id)
+             VALUES ('pts', 'features', 'pts', 4326), ('attrs', 'attributes', 'attrs', NULL);
+             INSERT INTO gpkg_geometry_columns VALUES ('pts', 'geom', 'POINT', 4326, 0, 0);
+             CREATE TABLE pts (fid INTEGER PRIMARY KEY, geom POINT, d DATE, dt DATETIME);
+             CREATE TABLE attrs (fid INTEGER PRIMARY KEY, d DATE, dt DATETIME);
+             INSERT INTO attrs (d, dt) VALUES
+                 ('2024-01-15', '2024-01-15T10:30:00.120Z'),
+                 ('0000-01-01', '0000-01-01T00:00:00.000Z'),
+                 ('9999-12-31', '9999-12-31T23:59:59.999Z'),
+                 (NULL, NULL);
+             INSERT INTO pts (d, dt) SELECT d, dt FROM attrs;",
+        )?;
+
+        let mut writer = ArrowGpkgWriter::new(&gpkg, "pts_copy")?;
+        for batch in ArrowGpkgReader::new(&gpkg, "pts", 3)? {
+            writer.write(&batch?)?;
+        }
+        let mut writer = ArrowGpkgAttributeWriter::new(&gpkg, "attrs_copy")?;
+        for batch in ArrowGpkgAttributeReader::new(&gpkg, "attrs", 3)? {
+            writer.write(&batch?)?;
+        }
+
+        let expected = read_dates(&gpkg, "attrs")?;
+        assert_eq!(
+            expected[0],
+            ["DATE", "DATETIME"].map(|v| Some(v.to_string()))
+        );
+        assert_eq!(expected.len(), 5);
+        assert_eq!(read_dates(&gpkg, "pts_copy")?, expected);
+        assert_eq!(read_dates(&gpkg, "attrs_copy")?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn timestamps_of_any_unit_and_time_zone_can_be_mixed() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut writer = ArrowGpkgAttributeWriter::new(&gpkg, "attrs")?;
+        let arrays: [arrow_array::ArrayRef; 3] = [
+            Arc::new(TimestampSecondArray::from(vec![1_705_314_600])),
+            Arc::new(
+                TimestampNanosecondArray::from(vec![1_705_314_600_000_000_000])
+                    .with_timezone("Asia/Tokyo"),
+            ),
+            // GeoPackage doesn't have microseconds.
+            Arc::new(TimestampMicrosecondArray::from(vec![1_705_314_600_000_001])),
+        ];
+        let [first, second, third] = arrays.map(|array| {
+            let field = Field::new("dt", array.data_type().clone(), true);
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array])
+        });
+        writer.write(&first?)?;
+        writer.write(&second?)?;
+        let error = writer.write(&third?).expect_err("microseconds");
+        assert!(
+            matches!(&error, GpkgError::UnsupportedArrowValue { column, .. } if column == "dt"),
+            "{error:?}"
+        );
+
+        let values: Vec<String> = gpkg
+            .get_attribute_table("attrs")?
+            .rows()?
+            .iter()
+            .map(|row| row.property("dt").expect("dt").try_into())
+            .collect::<Result<_>>()?;
+        assert_eq!(values, ["2024-01-15T10:30:00.000Z"; 2]);
         Ok(())
     }
 }

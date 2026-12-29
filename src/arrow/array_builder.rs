@@ -2,12 +2,14 @@ use std::fmt::Write;
 
 use arrow_array::ArrayRef;
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
+    BinaryBuilder, BooleanBuilder, Date32Builder, Float64Builder, Int64Builder, StringBuilder,
+    TimestampMicrosecondBuilder,
 };
 use arrow_schema::{DataType, Field};
 use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
 use geoarrow_schema::WkbType;
 
+use super::datetime;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::gpkg_geometry_to_wkb_bytes;
 use crate::{ColumnSpec, ColumnType, ValueRef};
@@ -19,6 +21,8 @@ pub(super) enum ArrayBuilder {
     Double(Float64Builder),
     Integer(Int64Builder),
     Blob(BinaryBuilder),
+    Date(Date32Builder),
+    Datetime(TimestampMicrosecondBuilder),
     /// A `ColumnType::Other` column, whose values are converted to strings.
     Other(StringBuilder),
     // Note: Since WkbBuilder doesn't implement ArrayBuilder trait, we cannot use Box<dyn ArrayBuilder> to unify this
@@ -39,9 +43,12 @@ impl ArrayBuilder {
         let blob_builder = || BinaryBuilder::with_capacity(capacity, 8 * capacity);
         match column_type {
             ColumnType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
-            ColumnType::Varchar | ColumnType::Date | ColumnType::Datetime => {
-                Self::Varchar(string_builder())
-            }
+            ColumnType::Varchar => Self::Varchar(string_builder()),
+            ColumnType::Date => Self::Date(Date32Builder::with_capacity(capacity)),
+            ColumnType::Datetime => Self::Datetime(
+                TimestampMicrosecondBuilder::with_capacity(capacity)
+                    .with_data_type(datetime::timestamp_data_type()),
+            ),
             ColumnType::Other => Self::Other(string_builder()),
             ColumnType::Double => Self::Double(Float64Builder::with_capacity(capacity)),
             ColumnType::Integer => Self::Integer(Int64Builder::with_capacity(capacity)),
@@ -72,9 +79,10 @@ impl ArrayBuilder {
                 Err(_) => return invalid("INTEGER or NULL"),
             },
             Self::Varchar(builder) => match value {
-                ValueRef::Blob(_) => return invalid("TEXT, INTEGER, REAL, or NULL"),
-                // `DATE` and `DATETIME` columns store a text that looks like a number as a number.
-                _ => append_as_string(builder, value),
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Text(t) => builder.append_value(t),
+                // SQLite stores a number in a text column as a text.
+                _ => return invalid("TEXT or NULL"),
             },
             // NUMERIC and DECIMAL columns store whole numbers as integers, which convert to `f64`.
             Self::Double(builder) => match value.try_into() {
@@ -93,6 +101,23 @@ impl ArrayBuilder {
                 ValueRef::Blob(b) => builder.append_value(b),
                 ValueRef::Text(t) => builder.append_value(t),
                 _ => return invalid("BLOB, TEXT, or NULL"),
+            },
+            // A number is an error, because it can be a year, a Julian day, a Unix time, and so on.
+            Self::Date(builder) => match value {
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Text(t) => match datetime::parse_date32(t) {
+                    Some(days) => builder.append_value(days),
+                    None => return invalid("date (YYYY-MM-DD) or NULL"),
+                },
+                _ => return invalid("date (YYYY-MM-DD) or NULL"),
+            },
+            Self::Datetime(builder) => match value {
+                ValueRef::Null => builder.append_null(),
+                ValueRef::Text(t) => match datetime::parse_timestamp(t) {
+                    Some(micros) => builder.append_value(micros),
+                    None => return invalid("date-time (YYYY-MM-DDTHH:MM:SS.SSSZ) or NULL"),
+                },
+                _ => return invalid("date-time (YYYY-MM-DDTHH:MM:SS.SSSZ) or NULL"),
             },
             Self::Other(builder) => append_as_string(builder, value),
             Self::Geometry(builder) => match value {
@@ -116,6 +141,8 @@ impl ArrayBuilder {
             Self::Double(builder) => finish(builder),
             Self::Integer(builder) => finish(builder),
             Self::Blob(builder) => finish(builder),
+            Self::Date(builder) => finish(builder),
+            Self::Datetime(builder) => finish(builder),
             Self::Geometry(builder) => builder.finish().into_array_ref(),
         }
     }
@@ -125,9 +152,9 @@ impl ArrayBuilder {
 pub(super) fn column_spec_to_field(spec: &ColumnSpec, wkb_type: Option<&WkbType>) -> Field {
     let data_type = match spec.column_type {
         ColumnType::Boolean => DataType::Boolean,
-        ColumnType::Varchar | ColumnType::Date | ColumnType::Datetime | ColumnType::Other => {
-            DataType::Utf8
-        }
+        ColumnType::Varchar | ColumnType::Other => DataType::Utf8,
+        ColumnType::Date => DataType::Date32,
+        ColumnType::Datetime => datetime::timestamp_data_type(),
         ColumnType::Double => DataType::Float64,
         ColumnType::Integer => DataType::Int64,
         ColumnType::Blob => DataType::Binary,
@@ -178,7 +205,8 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_array::{
-        ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+        ArrayRef, BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, RecordBatch,
+        TimestampMicrosecondArray,
     };
     use arrow_schema::ArrowError;
     use std::sync::Arc;
@@ -217,7 +245,7 @@ mod tests {
 
     #[test]
     fn readers_convert_values_of_another_type() -> Result<()> {
-        let cases: [(&str, &str, ArrayRef); 5] = [
+        let cases: [(&str, &str, ArrayRef); 6] = [
             // SQLite converts 2.0 to an integer by itself, but not 1e16.
             (
                 "INTEGER",
@@ -247,13 +275,22 @@ mod tests {
             ),
             (
                 "DATE",
-                "('2024-01-02'), ('2024'), (0.5), (NULL)",
-                Arc::new(StringArray::from(vec![
-                    Some("2024-01-02"),
-                    Some("2024"),
-                    Some("0.5"),
-                    None,
-                ])),
+                "('2024-01-15'), ('2024-01-15T00:00:00Z'), (NULL)",
+                Arc::new(Date32Array::from(vec![Some(19_737), Some(19_737), None])),
+            ),
+            (
+                "DATETIME",
+                "('2024-01-15T10:30:00.000Z'), ('2024-01-15 10:30:00'),
+                 ('2024-01-15T19:30:00.000001+09:00'), (NULL)",
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![
+                        Some(1_705_314_600_000_000),
+                        Some(1_705_314_600_000_000),
+                        Some(1_705_314_600_000_001),
+                        None,
+                    ])
+                    .with_timezone("UTC"),
+                ),
             ),
             (
                 "BLOB",
@@ -283,6 +320,17 @@ mod tests {
             ("BOOLEAN", "'true'", "TEXT"),
             ("DOUBLE", "'text'", "TEXT"),
             ("TEXT", "x'00'", "BLOB"),
+            ("DATE", "'2024/01/15'", "TEXT"),
+            // The time would be lost.
+            ("DATE", "'2024-01-15T10:30:00Z'", "TEXT"),
+            // SQLite stores this as a number.
+            ("DATE", "'2024'", "INTEGER"),
+            ("DATE", "0.5", "REAL"),
+            ("DATE", "x'00'", "BLOB"),
+            ("DATETIME", "'10:30:00'", "TEXT"),
+            // More precise than a microsecond
+            ("DATETIME", "'2024-01-15T10:30:00.1234567Z'", "TEXT"),
+            ("DATETIME", "1705314600", "INTEGER"),
             ("BLOB", "1", "INTEGER"),
             ("BLOB", "1.5", "REAL"),
         ] {
