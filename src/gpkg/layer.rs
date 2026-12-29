@@ -14,6 +14,7 @@ use std::rc::Rc;
 use wkb::reader::Dimension;
 
 use super::contents::ContentsState;
+use super::primary_key::InsertStatement;
 use super::transaction::Transaction;
 use super::{
     GpkgFeature, GpkgLayerReader, MaybeGeometry, geometry_to_gpkg_geometry, gpkg_geometry_bounds,
@@ -36,9 +37,7 @@ pub struct GpkgLayer {
     pub(super) srs_id: i32,
     pub(super) property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
-    /// Whether an inserted row gets a primary key by itself.
-    pub(super) is_primary_key_assigned: bool,
-    pub(super) insert_sql: String,
+    pub(super) insert_statement: InsertStatement,
     pub(super) update_sql: String,
     pub(super) contents_state: ContentsState,
 }
@@ -461,7 +460,8 @@ impl GpkgLayer {
         Ok(deleted)
     }
 
-    /// Insert a feature with geometry and ordered property values.
+    /// Insert a feature with geometry and ordered property values. Returns the ID
+    /// of the new feature, e.g. for [`update()`][Self::update].
     ///
     /// The geometry can be an `Option` (see [`MaybeGeometry`]). `None` is written
     /// as a NULL geometry, for which [`GpkgFeature::geometry()`] returns
@@ -474,9 +474,15 @@ impl GpkgLayer {
     /// one whose Z or M is optional (see [`DimensionSpec::from_zm()`]) accepts
     /// geometries with and without it.
     ///
-    /// The ID of the feature is assigned by SQLite. If the primary key is not
-    /// declared as `INTEGER PRIMARY KEY`, SQLite doesn't do so, and this returns
+    /// SQLite assigns the ID of the feature if the primary key is declared as
+    /// `INTEGER PRIMARY KEY`. For any other key, the ID is its default value. If
+    /// that is not an integer, this returns [`GpkgError::NonIntegerPrimaryKey`]
+    /// and inserts nothing. If there is none, this returns
     /// [`GpkgError::PrimaryKeyNotAssigned`].
+    ///
+    /// If SQLite skips the row, because of a constraint with `ON CONFLICT IGNORE`
+    /// or a trigger with `RAISE(IGNORE)`, there is no ID to return, so this
+    /// returns an error ([`GpkgError::Sql`]).
     ///
     /// This also updates `last_change` and the extent of the layer in
     /// `gpkg_contents`. If the layer has features but no extent there (e.g. one
@@ -491,7 +497,8 @@ impl GpkgLayer {
     /// let gpkg = Gpkg::open("data/example.gpkg")?;
     /// let layer = gpkg.get_layer("points")?;
     ///
-    /// layer.insert(Point::new(1.0, 2.0), params!["alpha", 1])?;
+    /// let id = layer.insert(Point::new(1.0, 2.0), params!["alpha", 1])?;
+    /// layer.update(Point::new(1.0, 2.5), params!["alpha", 1], id)?;
     ///
     /// // Some of the geometries are missing.
     /// for geometry in [Some(Point::new(3.0, 4.0)), None] {
@@ -502,7 +509,7 @@ impl GpkgLayer {
     /// layer.insert(None::<Point>, params!["gamma", 3])?;
     /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
     /// ```
-    pub fn insert<'p, G, P, Kind>(&self, geometry: G, properties: P) -> Result<()>
+    pub fn insert<'p, G, P, Kind>(&self, geometry: G, properties: P) -> Result<i64>
     where
         G: MaybeGeometry<Kind>,
         P: IntoIterator<Item = &'p Value>,
@@ -515,14 +522,14 @@ impl GpkgLayer {
         }
 
         let geom = self.geom_from_geometry(geometry.into_option())?;
-        if !self.is_primary_key_assigned {
+        if !self.insert_statement.assigns_primary_key() {
             return Err(GpkgError::PrimaryKeyNotAssigned {
                 table_name: self.layer_name.clone(),
                 column: self.primary_key.name.clone(),
             });
         }
-        self.write_feature(&self.insert_sql, geom, properties, None)?;
-        Ok(())
+        let (params, bounds) = feature_params(geom, properties, None)?;
+        self.insert_and_record(params, bounds)
     }
 
     /// Update the feature with the given ID with geometry and ordered property
@@ -571,7 +578,8 @@ impl GpkgLayer {
         }
 
         let geom = self.geom_from_geometry(geometry.into_option())?;
-        self.write_feature(&self.update_sql, geom, properties, Some(id.into()))
+        let (params, bounds) = feature_params(geom, properties, Some(id.into()))?;
+        Ok(self.execute_and_record(&self.update_sql, params, bounds)? > 0)
     }
 
     /// Delete the feature with the given ID. Returns whether the feature
@@ -599,29 +607,6 @@ impl GpkgLayer {
         self.ensure_writable()?;
         let sql = sql_delete_row(&self.layer_name, &self.primary_key.name);
         Ok(self.execute_and_record(&sql, [id.into()], None)? > 0)
-    }
-
-    /// Run the insert or update statement, and keep `gpkg_contents` in step.
-    /// Returns whether it wrote a row.
-    fn write_feature(
-        &self,
-        sql: &str,
-        geom: Option<Vec<u8>>,
-        properties: Vec<&Value>,
-        id: Option<Value>,
-    ) -> Result<bool> {
-        let bounds = match &geom {
-            Some(geom) => gpkg_geometry_bounds(geom)?,
-            None => None,
-        };
-        let params = params_from_row(
-            Some(geom.map_or(Value::Null, Value::Geometry)),
-            properties,
-            id,
-        );
-        // Rolled back on drop unless committed. None is needed for a single
-        // statement, which it is if the change is recorded later.
-        Ok(self.execute_and_record(sql, params, bounds)? > 0)
     }
 
     /// Run `f` with the maintenance of the spatial index put off until `f`
@@ -856,6 +841,21 @@ impl GpkgLayer {
     }
 }
 
+/// The parameters of the insert and update statements, and the bounds of the
+/// geometry.
+fn feature_params(
+    geom: Option<Vec<u8>>,
+    properties: Vec<&Value>,
+    id: Option<Value>,
+) -> Result<(impl rusqlite::Params, Option<Bounds>)> {
+    let bounds = match &geom {
+        Some(geom) => gpkg_geometry_bounds(geom)?,
+        None => None,
+    };
+    let geom = geom.map_or(Value::Null, Value::Geometry);
+    Ok((params_from_row(Some(geom), properties, id), bounds))
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use crate::GpkgError;
@@ -1084,8 +1084,7 @@ pub(super) mod tests {
         let point_a = Point::new(1.0, 2.0);
         let name_a = "alpha".to_string();
         let value_a = 7_i64;
-        layer.insert(point_a, params![name_a, value_a])?;
-        let id = layer.conn.last_insert_rowid();
+        let id = layer.insert(point_a, params![name_a, value_a])?;
 
         let point_b = Point::new(4.0, 5.0);
         let name_b = "beta".to_string();
@@ -1330,7 +1329,7 @@ pub(super) mod tests {
             let id = layer.features()?[0].id();
 
             for (other, geometry) in &geometries {
-                let inserted = layer.insert(geometry, params![]);
+                let inserted = layer.insert(geometry, params![]).map(|_| ());
                 let updated = layer.update(geometry, params![], id).map(|_| ());
                 if other == declared {
                     inserted?;
@@ -1389,7 +1388,7 @@ pub(super) mod tests {
                 for (wkt, has_z, has_m) in geometries {
                     let geometry = Wkt::<f64>::from_str(wkt).unwrap();
                     for result in [
-                        layer.insert(&geometry, params![]),
+                        layer.insert(&geometry, params![]).map(|_| ()),
                         layer.update(&geometry, params![], 1).map(|_| ()),
                     ] {
                         if is_allowed(z, has_z) && is_allowed(m, has_m) {
@@ -1484,8 +1483,7 @@ pub(super) mod tests {
         )?;
 
         let point_a = Point::new(1.5, -2.0);
-        layer.insert(point_a, std::iter::empty::<&Value>())?;
-        let id = layer.conn.last_insert_rowid();
+        let id = layer.insert(point_a, std::iter::empty::<&Value>())?;
 
         let (minx, maxx, miny, maxy): (f64, f64, f64, f64) = layer.conn.query_row(
             "SELECT minx, maxx, miny, maxy FROM rtree_rtree_points_geom WHERE id = ?1",
@@ -1938,8 +1936,7 @@ pub(super) mod tests {
         assert!(layer.conn.is_autocommit());
 
         // Changes after the bulk write update the index.
-        layer.insert(Point::new(1000.5, 2000.5), params![])?;
-        let id = layer.conn.last_insert_rowid();
+        let id = layer.insert(Point::new(1000.5, 2000.5), params![])?;
         assert_eq!(
             rtree_window(&layer, [1000.0, 1001.0, 2000.0, 2001.0])?,
             [id]
@@ -2642,7 +2639,8 @@ pub(super) mod tests {
             layer.insert(
                 Point::new(1.0, 2.0),
                 params!["bulk", 1_i64, 0.5_f64, true, "note"],
-            )
+            )?;
+            Ok(())
         };
         let is_busy = |result: &Result<()>| {
             matches!(

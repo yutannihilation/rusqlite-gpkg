@@ -20,6 +20,7 @@ mod layer;
 mod layer_reader;
 mod maybe_geometry;
 mod paged_query;
+mod primary_key;
 mod tile;
 mod tile_pyramid;
 mod transaction;

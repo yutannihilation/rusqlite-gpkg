@@ -1601,7 +1601,7 @@ mod tests {
         let layer = gpkg.get_layer("points")?;
         let point_z = Wkt::<f64>::from_str("POINT Z (3 4 5)").unwrap();
         let point_m = Wkt::<f64>::from_str("POINT M (3 4 5)").unwrap();
-        let is_rejected = |result: Result<()>, zm| {
+        let is_rejected = |result: Result<i64>, zm| {
             matches!(
                 result,
                 Err(GpkgError::GeometryDimensionMismatch { expected, .. })

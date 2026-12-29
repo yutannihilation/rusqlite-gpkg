@@ -167,8 +167,7 @@ pub(crate) mod tests {
             &[],
         )?;
         for id in ids {
-            layer.insert(Point::new(0.0, 0.0), std::iter::empty::<&Value>())?;
-            let rowid = gpkg.conn.last_insert_rowid();
+            let rowid = layer.insert(Point::new(0.0, 0.0), std::iter::empty::<&Value>())?;
             gpkg.conn
                 .execute("UPDATE points SET fid = ?1 WHERE fid = ?2", [*id, rowid])?;
         }

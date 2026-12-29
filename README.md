@@ -271,6 +271,15 @@ let count = 7_u64;
 layer.insert(Point::new(0.0, 0.0), params![1.0_f64, Value::try_from(count)?])?;
 ```
 
+`insert()` returns the ID of the new feature, which `update()` and `delete()`
+take:
+
+```rs
+let id = layer.insert(Point::new(0.0, 0.0), params![1.0_f64, 2_i64])?;
+layer.update(Point::new(1.0, 1.0), params![1.0_f64, 3_i64], id)?;
+layer.delete(id)?;
+```
+
 The geometry can be an `Option` as well. `None` is written as a NULL geometry.
 Again, `None` alone needs a type annotation:
 

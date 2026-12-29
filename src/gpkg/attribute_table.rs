@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use super::attribute_row::GpkgAttributeRow;
 use super::layer_reader::read_id;
+use super::primary_key::InsertStatement;
 
 #[derive(Debug)]
 /// A GeoPackage attribute table (non-spatial, no geometry column).
@@ -21,9 +22,7 @@ pub struct GpkgAttributeTable {
     pub(super) primary_key: ColumnSpec,
     pub(super) property_columns: Vec<ColumnSpec>,
     pub(super) property_index_by_name: Rc<HashMap<String, usize>>,
-    /// Whether an inserted row gets a primary key by itself.
-    pub(super) is_primary_key_assigned: bool,
-    pub(super) insert_sql: String,
+    pub(super) insert_statement: InsertStatement,
     pub(super) update_sql: String,
 }
 
@@ -78,12 +77,19 @@ impl GpkgAttributeTable {
         Ok(self.conn.execute(&sql, [])?)
     }
 
-    /// Insert a row with ordered property values (no geometry).
+    /// Insert a row with ordered property values (no geometry). Returns the ID
+    /// of the new row, e.g. for [`update()`](Self::update).
     ///
-    /// The ID of the row is assigned by SQLite. If the primary key is not
-    /// declared as `INTEGER PRIMARY KEY`, SQLite doesn't do so, and this returns
+    /// SQLite assigns the ID of the row if the primary key is declared as
+    /// `INTEGER PRIMARY KEY`. For any other key, the ID is its default value. If
+    /// that is not an integer, this returns [`GpkgError::NonIntegerPrimaryKey`]
+    /// and inserts nothing. If there is none, this returns
     /// [`GpkgError::PrimaryKeyNotAssigned`].
-    pub fn insert<'p, P>(&self, properties: P) -> Result<()>
+    ///
+    /// If SQLite skips the row, because of a constraint with `ON CONFLICT IGNORE`
+    /// or a trigger with `RAISE(IGNORE)`, there is no ID to return, so this
+    /// returns an error ([`GpkgError::Sql`]).
+    pub fn insert<'p, P>(&self, properties: P) -> Result<i64>
     where
         P: IntoIterator<Item = &'p Value>,
     {
@@ -95,7 +101,7 @@ impl GpkgAttributeTable {
         }
 
         self.ensure_writable()?;
-        if !self.is_primary_key_assigned {
+        if !self.insert_statement.assigns_primary_key() {
             return Err(GpkgError::PrimaryKeyNotAssigned {
                 table_name: self.table_name.clone(),
                 column: self.primary_key.name.clone(),
@@ -103,9 +109,7 @@ impl GpkgAttributeTable {
         }
 
         let params = params_from_row(None, properties, None);
-        let mut stmt = self.conn.prepare_cached(&self.insert_sql)?;
-        stmt.execute(params)?;
-        Ok(())
+        self.insert_statement.run(&self.conn, params)
     }
 
     /// Update the row with the given primary key. Returns whether the row
@@ -348,8 +352,7 @@ mod tests {
         ];
 
         let table = gpkg.create_attribute_table("observations", &columns)?;
-        table.insert(params!["alpha", 7_i64])?;
-        let id = table.conn.last_insert_rowid();
+        let id = table.insert(params!["alpha", 7_i64])?;
 
         assert!(table.update(params!["beta", 9_i64], id)?);
         assert!(!table.update(params!["gamma", 10_i64], id + 1)?);
@@ -624,8 +627,7 @@ mod tests {
         let table = gpkg.create_attribute_table("empty_cols", &[])?;
 
         // Insert with no properties should succeed.
-        table.insert(std::iter::empty::<&crate::Value>())?;
-        let id = table.conn.last_insert_rowid();
+        let id = table.insert(std::iter::empty::<&crate::Value>())?;
 
         // Update with no properties should succeed (no-op).
         table.update(std::iter::empty::<&crate::Value>(), id)?;

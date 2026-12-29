@@ -247,13 +247,12 @@ pub(crate) fn sql_drop_table(layer_name: &str) -> String {
 
 pub(crate) const SQL_TABLE_COLUMNS: &str = "SELECT name, type, pk FROM pragma_table_info(?1)";
 
-// Whether the primary key gets a value when an INSERT doesn't give one. SQLite
-// makes an index for every primary key but an alias of the rowid, which is the
-// one that it assigns a value to. Any other key needs a default value.
-pub(crate) const SQL_PRIMARY_KEY_IS_ASSIGNED: &str = "
+// Whether the primary key is an alias of the rowid, and whether it has a default
+// value. SQLite makes an index for every primary key but an alias of the rowid.
+pub(crate) const SQL_PRIMARY_KEY_SOURCE: &str = "
 SELECT
-  NOT EXISTS (SELECT 1 FROM pragma_index_list(?1) WHERE origin = 'pk')
-  OR EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk != 0 AND dflt_value IS NOT NULL)
+  NOT EXISTS (SELECT 1 FROM pragma_index_list(?1) WHERE origin = 'pk'),
+  EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE pk != 0 AND dflt_value IS NOT NULL)
 ";
 
 /// The rows that a `SELECT` statement returns, in the order of the primary key.
@@ -419,6 +418,11 @@ where
         "INSERT INTO {table_name} ({}) VALUES ({placeholders})",
         columns.join(",")
     )
+}
+
+/// Build the clause that makes an `INSERT` statement return a column.
+pub(crate) fn sql_returning(column: &str) -> String {
+    format!(" RETURNING {}", quote_identifier(column))
 }
 
 /// Build `UPDATE` that sets the columns to `?1`, `?2`, ... in order and

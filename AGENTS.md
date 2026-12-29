@@ -21,6 +21,7 @@
   - `src/gpkg/attribute_row.rs` models rows of attribute tables.
   - `src/gpkg/batch_iterator.rs` provides batched feature iteration.
   - `src/gpkg/contents.rs` maintains the extent and `last_change` of feature layers in `gpkg_contents`.
+  - `src/gpkg/primary_key.rs` inserts a row and returns its primary key.
   - `src/gpkg/paged_query.rs` reads a table in pages by primary key, for the batched readers.
   - `src/gpkg/tile_pyramid.rs` models tile pyramids (raster tiles) and tile-level access.
   - `src/gpkg/tile.rs` models individual tiles with encoded bytes and metadata.
