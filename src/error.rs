@@ -3,7 +3,7 @@ use std::fmt;
 
 use wkb::reader::{Dimension, GeometryType};
 
-use crate::conversions::geometry_type_to_str;
+use crate::conversions::geometry_type_name;
 use crate::types::DimensionSpec;
 
 /// Crate error type for GeoPackage operations.
@@ -28,7 +28,9 @@ pub enum GpkgError {
     #[cfg(feature = "image")]
     #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
     Image(image::ImageError),
-    /// A geometry type in metadata or WKB is not supported.
+    /// The type of a geometry is not supported (e.g., a curve), or a layer cannot be created
+    /// with the geometry type
+    /// ([`GeometryTypeSpec::Other`](crate::GeometryTypeSpec::Other)).
     UnsupportedGeometryType(String),
     /// A table cannot be created with a column of this type, because GeoPackage has no such
     /// type ([`ColumnType::Other`](crate::ColumnType::Other)).
@@ -109,8 +111,8 @@ pub enum GpkgError {
     /// Attempted to use a tile pyramid method (e.g., `get_tile_pyramid()`) on a table that is
     /// not a tile pyramid (use `get_layer()` or `get_attribute_table()` instead).
     NotATilePyramid { table_name: String },
-    /// The content is an SQL view, but the called method changes tables only (e.g.,
-    /// `delete_tile_pyramid()` on a tile pyramid defined as a view).
+    /// The content is an SQL view, but the called method supports tables only (e.g., `get_layer()`
+    /// on a layer defined as a view, or `delete_tile_pyramid()` on such a tile pyramid).
     NotATable { table_name: String },
     /// Table has a `data_type` in `gpkg_contents` that the called method does not support
     /// (e.g., `get_layer()` on a table of `"tiles"`), or that this crate does not support at all.
@@ -147,11 +149,18 @@ pub enum GpkgError {
     NullGeometryValue,
     /// Hybrid/custom VFS registration or usage failed.
     Vfs(String),
-    /// Arrow reader observed a value type that did not match the expected Arrow builder type.
+    /// An Arrow reader got a value that cannot be converted to the Arrow type of its column without
+    /// loss (e.g., `1.5` in an `INTEGER` column), or a NULL primary key.
+    ///
+    /// To read the other columns, leave out this one with
+    /// [`ArrowGpkgReader::new_with_columns()`](crate::ArrowGpkgReader::new_with_columns).
     #[cfg(feature = "arrow")]
     InvalidArrowValue {
+        column: String,
         expected: &'static str,
-        actual: &'static str,
+        /// The SQLite type and the value, e.g. `REAL 1.5`. A long text is cut, and a BLOB has only
+        /// its length.
+        actual: String,
     },
     /// A batch passed to an Arrow writer does not have the same columns as the first batch.
     #[cfg(feature = "arrow")]
@@ -161,11 +170,19 @@ pub enum GpkgError {
     #[cfg(feature = "arrow")]
     InvalidPrimaryKeyColumn { column: String, reason: String },
     /// A column passed to an Arrow writer is of a data type that has no corresponding GeoPackage
-    /// column type (e.g., `Date32` or `Struct`).
+    /// column type (e.g., `Time32` or `Struct`).
     #[cfg(feature = "arrow")]
     UnsupportedArrowType {
         column: String,
         data_type: arrow_schema::DataType,
+    },
+    /// A column passed to an Arrow writer has a value that its GeoPackage column type cannot
+    /// represent without loss: a date or a timestamp whose year is not between 0 and 9999, or a
+    /// timestamp more precise than a microsecond.
+    #[cfg(feature = "arrow")]
+    UnsupportedArrowValue {
+        column: String,
+        reason: &'static str,
     },
     /// The geometry column passed to [`ArrowGpkgWriter`](crate::ArrowGpkgWriter) is in an encoding
     /// that it doesn't support (e.g., `geoarrow.wkt` or `geoarrow.box`).
@@ -220,8 +237,8 @@ impl fmt::Display for GpkgError {
             Self::GeometryTypeMismatch { expected, actual } => write!(
                 f,
                 "cannot write a geometry of type {} to a layer of type {}",
-                geometry_type_to_str((*actual).into()),
-                geometry_type_to_str((*expected).into())
+                geometry_type_name(*actual),
+                geometry_type_name(*expected)
             ),
             Self::GeometryDimensionMismatch { expected, actual } => write!(
                 f,
@@ -330,7 +347,7 @@ impl fmt::Display for GpkgError {
             Self::NotATable { table_name } => {
                 write!(
                     f,
-                    "'{table_name}' is a view, not a table; this method only changes tile pyramids stored as tables"
+                    "'{table_name}' is a view, not a table; this method does not support views"
                 )
             }
             Self::InvalidTileMatrixSet { reason } => {
@@ -377,10 +394,14 @@ impl fmt::Display for GpkgError {
             Self::NullGeometryValue => write!(f, "feature has null geometry value"),
             Self::Vfs(err) => write!(f, "vfs error: {err}"),
             #[cfg(feature = "arrow")]
-            Self::InvalidArrowValue { expected, actual } => {
+            Self::InvalidArrowValue {
+                column,
+                expected,
+                actual,
+            } => {
                 write!(
                     f,
-                    "invalid value for Arrow conversion: expected {expected}, got {actual}"
+                    "invalid value for Arrow conversion in column '{column}': expected {expected}, got {actual}"
                 )
             }
             #[cfg(feature = "arrow")]
@@ -400,6 +421,10 @@ impl fmt::Display for GpkgError {
                     f,
                     "unsupported Arrow data type for column '{column}': {data_type}"
                 )
+            }
+            #[cfg(feature = "arrow")]
+            Self::UnsupportedArrowValue { column, reason } => {
+                write!(f, "cannot store a value of column '{column}': {reason}")
             }
             #[cfg(feature = "arrow")]
             Self::UnsupportedGeometryEncoding { column, encoding } => write!(

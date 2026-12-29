@@ -95,12 +95,13 @@ From a `Gpkg`, you can discover or create content:
 
 Feature layers:
 - `list_layers()` returns the feature layer names.
-- `get_layer(name)` loads a `GpkgLayer` by name.
+- `get_layer(name)` loads a `GpkgLayer` by name. Layers defined as SQL views are not supported.
 - `create_layer(...)` creates a new feature layer and returns a `GpkgLayer`.
 
 Attribute tables:
 - `list_attribute_tables()` returns the attribute table names.
-- `get_attribute_table(name)` loads a `GpkgAttributeTable` by name.
+- `get_attribute_table(name)` loads a `GpkgAttributeTable` by name. Attribute tables defined as SQL
+  views are not supported.
 - `create_attribute_table(...)` creates a new attribute table and returns a `GpkgAttributeTable`.
 
 Tile pyramids:
@@ -594,6 +595,13 @@ The first column is the primary key (usually `fid`), and the last one is the
 geometry. The Arrow writers store this primary key as the `fid` of the new
 layer, so a copy keeps the ids. An id can't be written twice, so remove the
 column (e.g. `batch.remove_column(0)`) to combine layers whose ids overlap.
+
+A `DATE` column is a `Date32`, and a `DATETIME` column is a
+`Timestamp(Microsecond, "UTC")`. The Arrow writers store a `Date32` or a
+`Timestamp` column of any unit as `DATE` or `DATETIME`. `DATETIME` is in UTC, so
+a timestamp without a time zone is regarded as UTC. The format of GeoPackage has
+milliseconds, but microseconds are stored, too, if there are any. To avoid that,
+cast the column to milliseconds first. A more precise timestamp is an error.
 
 ### Arrow writer
 

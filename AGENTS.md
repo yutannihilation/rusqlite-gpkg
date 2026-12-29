@@ -31,11 +31,13 @@
   - `src/arrow/attribute_reader.rs` reads attribute tables (`ArrowGpkgAttributeReader`).
   - `src/arrow/attribute_writer.rs` writes to a new attribute table (`ArrowGpkgAttributeWriter`).
   - `src/arrow/batch_reader.rs` reads the rows of a table as `RecordBatch`es (`BatchReader`), for both readers.
+  - `src/arrow/datetime.rs` converts between the texts of `DATE` / `DATETIME` columns and the values of `Date32` / `Timestamp` arrays.
   - `src/arrow/array_builder.rs` builds the Arrow arrays and fields from SQLite values and columns, for `BatchReader`.
 - `src/test/test_generated.gpkg` is the sample GeoPackage used by CLI/test workflows. `scripts/generate_test_gpkg.sh` generates it.
 - `examples/read_gpkg.rs` reads and prints a sample GeoPackage.
 - `examples/write_gpkg.rs` writes a sample GeoPackage.
 - `benchmarks/` holds the speed benchmarks against GDAL and other implementations (separate packages, not part of the crate; see `benchmarks/README.md`).
+- `fuzz/` holds the fuzz tests, which use cargo-fuzz (a separate package that needs a nightly compiler; see `fuzz/README.md`).
 - `web/` holds the web demo, which uses the crate through Wasm (a separate package; see `web/README.md`).
 - `docs/rtree.md` explains the R-tree spatial index and the bulk build of `src/rtree.rs`; its figures are in `docs/img/`.
 
@@ -44,6 +46,7 @@
 - `cargo check`: type-check quickly without producing artifacts.
 - `cargo test`: run unit tests and doc tests. Add `--all-features` to include the tests of the optional features.
 - `wasm-pack test --node -- --lib`: run the tests of `src/vfs.rs`, which is compiled only for `wasm32-unknown-unknown`. They use `#[wasm_bindgen_test]` instead of `#[test]`.
+- `cargo +nightly fuzz run geometry_blob -- -len_control=0 -max_len=512 -max_total_time=60`: run a fuzz test for a minute. See `fuzz/README.md`.
 - `cargo run --example read_gpkg -- src/test/test_generated.gpkg`: run the sample reader against `src/test/test_generated.gpkg`.
 
 ## Coding Style & Naming Conventions

@@ -16,7 +16,10 @@ use crate::Gpkg;
 use crate::bounds::Bounds;
 use crate::error::{GpkgError, Result};
 use crate::gpkg::GpkgLayer;
-use crate::gpkg::{geometry_to_gpkg_geometry, gpkg_geometry_bounds, wkb_to_gpkg_geometry};
+use crate::gpkg::{
+    EWKB_FLAGS, geometry_to_gpkg_geometry, gpkg_geometry_bounds, parse_wkb, wkb_to_gpkg_geometry,
+    wkb_type_code,
+};
 use crate::ogc_sql::{SQL_SET_M_OPTIONAL, SQL_SET_Z_OPTIONAL};
 use crate::types::{DimensionSpec, GeometryTypeSpec};
 
@@ -277,8 +280,8 @@ impl<'a> ArrowGpkgWriter<'a> {
         let columns: Vec<ColumnArray> = state
             .col_indices
             .iter()
-            .map(|&i| ColumnArray::new(batch.column(i)))
-            .collect();
+            .map(|&i| ColumnArray::new(batch, i))
+            .collect::<Result<_>>()?;
         let mut has_z = false;
         let mut has_m = false;
         let mut batch_bounds = None;
@@ -288,7 +291,7 @@ impl<'a> ArrowGpkgWriter<'a> {
         let schema = batch.schema_ref();
         let geom_field = schema.field(state.geom_index);
         let geometry_column = if is_wkb_field(geom_field) {
-            GeometryColumn::Wkb(ColumnArray::new(geom_array))
+            GeometryColumn::Wkb(ColumnArray::new(batch, state.geom_index)?)
         } else {
             GeometryColumn::Native(from_arrow_array(geom_array, geom_field)?)
         };
@@ -547,9 +550,9 @@ fn encode_wkb_geometry(
     let Some(bytes) = value.expect("a WKB column must be binary") else {
         return Ok(None);
     };
-    let wkb = Wkb::try_new(bytes)?;
+    let wkb = parse_wkb(bytes)?;
     let dimensions = wkb.dim();
-    let geom_blob = if contains_ewkb(&wkb)? {
+    let geom_blob = if contains_ewkb(&wkb) {
         // GeoPackage allows only ISO WKB, so encode the geometry again.
         geometry_to_gpkg_geometry(&wkb, srs_id)?
     } else {
@@ -582,47 +585,19 @@ fn encode_native_geometry(
     downcast_geoarrow_array!(array, encode, row_idx, srs_id).map(Some)
 }
 
-/// The flags in the geometry type of EWKB: Z, M, and SRID.
-const EWKB_FLAGS: u32 = 0xE000_0000;
-
-/// Return the EWKB flags of a geometry, not looking at its members. They are 0 if
-/// it is ISO WKB.
-///
-/// `Wkb::try_new()` looks only at the lowest 3 bits of the geometry type, so it
-/// accepts the types it doesn't support, and misreads them (e.g. a CurvePolygon,
-/// 10, as a LineString, 2). This rejects them.
-fn ewkb_flags(wkb: &Wkb<'_>) -> Result<u32> {
-    // `Wkb` has already checked the byte order and the length of the header.
-    let buf = wkb.buf();
-    let code = [buf[1], buf[2], buf[3], buf[4]];
-    let code = match buf[0] {
-        0 => u32::from_be_bytes(code),
-        _ => u32::from_le_bytes(code),
-    };
-    let iso_code = code & !EWKB_FLAGS;
-    // The thousands are the dimension: XY, XYZ, XYM, and XYZM.
-    if !matches!(iso_code % 1000, 1..=7) || iso_code / 1000 > 3 {
-        return Err(GpkgError::UnsupportedGeometryType(format!(
-            "WKB geometry type {iso_code}"
-        )));
-    }
-    Ok(code & EWKB_FLAGS)
-}
-
-/// Check whether a geometry is EWKB. This fails if it is, or contains, one of an
-/// unsupported type.
+/// Check whether a geometry is EWKB.
 ///
 /// Writers of EWKB set the flags on the outermost geometry whenever they set
-/// them on any member, so the members of Multi* geometries, whose types are
-/// fixed, are not checked. Those of a collection are, because they can be curves.
-fn contains_ewkb(wkb: &Wkb<'_>) -> Result<bool> {
-    let mut is_ewkb = ewkb_flags(wkb)? != 0;
-    if let GeometryType::GeometryCollection(collection) = wkb.as_type() {
-        for geometry in collection.geometries() {
-            is_ewkb |= contains_ewkb(geometry)?;
-        }
+/// them on any member, so the members of Multi* geometries are not checked.
+/// Those of a collection are, because each can have been encoded separately.
+fn contains_ewkb(wkb: &Wkb<'_>) -> bool {
+    if wkb_type_code(wkb.buf()).is_some_and(|code| code & EWKB_FLAGS != 0) {
+        return true;
     }
-    Ok(is_ewkb)
+    match wkb.as_type() {
+        GeometryType::GeometryCollection(collection) => collection.geometries().any(contains_ewkb),
+        _ => false,
+    }
 }
 
 #[cfg(all(test, feature = "arrow"))]
@@ -631,7 +606,7 @@ mod tests {
     use crate::GpkgError;
     use crate::Result;
     use crate::arrow::reader::ArrowGpkgReader;
-    use crate::gpkg::Gpkg;
+    use crate::gpkg::{Gpkg, raw_wkb};
     use crate::params;
     use geoarrow_schema::{
         BoxType, CoordType, Crs, GeoArrowType, GeometryCollectionType, GeometryType,
@@ -641,11 +616,11 @@ mod tests {
 
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        Date32Array, Float64Array, Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader,
-        StringArray,
+        Float64Array, Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray,
+        Time32SecondArray,
     };
     use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
-    use arrow_schema::{ArrowError, DataType, Field, Schema};
+    use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
     use geoarrow_array::GeoArrowArray;
     use geoarrow_array::array::WkbArray;
     use geoarrow_array::cast::from_wkb;
@@ -732,12 +707,12 @@ mod tests {
     #[test]
     fn write_rejects_unsupported_property_type() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
-        let date = Field::new("date", DataType::Date32, true);
+        let time = Field::new("time", DataType::Time32(TimeUnit::Second), true);
         let batch = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![wkb_field_4326(), date])),
+            Arc::new(Schema::new(vec![wkb_field_4326(), time])),
             vec![
                 make_wkb_array(&[(1.0, 2.0)]),
-                Arc::new(Date32Array::from(vec![1])),
+                Arc::new(Time32SecondArray::from(vec![1])),
             ],
         )
         .expect("valid batch");
@@ -748,8 +723,8 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                GpkgError::UnsupportedArrowType { column, data_type: DataType::Date32 }
-                    if column == "date"
+                GpkgError::UnsupportedArrowType { column, data_type: DataType::Time32(_) }
+                    if column == "time"
             ),
             "{err:?}"
         );
@@ -1826,14 +1801,6 @@ mod tests {
         layer.update(&point_z, params![], 1)?;
         assert!(is_rejected(layer.insert(&point_m, params![]), (2, 0)));
         assert_layer_dimensions(&gpkg, "points", (2, 0), &[Dimension::Xyz; 3])
-    }
-
-    /// Little endian WKB with the type code, and the body.
-    fn raw_wkb(code: u32, body: &[&[u8]]) -> Vec<u8> {
-        let mut buf = vec![1];
-        buf.extend_from_slice(&code.to_le_bytes());
-        buf.extend(body.concat());
-        buf
     }
 
     fn coords(values: &[f64]) -> Vec<u8> {

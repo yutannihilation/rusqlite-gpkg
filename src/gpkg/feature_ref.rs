@@ -1,5 +1,5 @@
 use super::layer_reader::{GEOMETRY_INDEX, PRIMARY_INDEX, read_id};
-use super::{GpkgFeature, gpkg_geometry_to_wkb};
+use super::{GpkgFeature, gpkg_geometry_to_wkb, parse_wkb};
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::types::ColumnSpec;
@@ -73,6 +73,8 @@ impl<'a> GpkgFeatureRef<'a> {
     }
 
     /// Decode the geometry column into WKB.
+    ///
+    /// This returns [`GpkgError::UnsupportedGeometryType`] for a curve.
     ///
     /// The WKB borrows from the row, like the feature itself.
     pub fn geometry(&self) -> Result<Wkb<'a>> {
@@ -263,6 +265,24 @@ impl ValueRef<'_> {
             ValueRef::Blob(_) => "BLOB",
         }
     }
+
+    /// The SQLite type and the value, for error messages. A long text is cut, and only the length of
+    /// a BLOB is shown.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn describe(&self) -> String {
+        const MAX_CHARS: usize = 100;
+        let type_name = self.type_name();
+        match self {
+            ValueRef::Null => type_name.to_string(),
+            ValueRef::Integer(value) => format!("{type_name} {value}"),
+            ValueRef::Real(value) => format!("{type_name} {value:?}"),
+            ValueRef::Text(value) => match value.char_indices().nth(MAX_CHARS) {
+                Some((end, _)) => format!("{type_name} {:?}...", &value[..end]),
+                None => format!("{type_name} {value:?}"),
+            },
+            ValueRef::Blob(value) => format!("{type_name} of length {}", value.len()),
+        }
+    }
 }
 
 #[inline]
@@ -331,8 +351,7 @@ impl TryFrom<ValueRef<'_>> for bool {
     #[inline]
     fn try_from(value: ValueRef<'_>) -> Result<Self> {
         match value {
-            ValueRef::Integer(0) => Ok(false),
-            ValueRef::Integer(1) => Ok(true),
+            ValueRef::Integer(v) => Ok(v != 0),
             _ => Err(invalid_type("bool", value)),
         }
     }
@@ -397,7 +416,7 @@ impl<'a> TryFrom<ValueRef<'a>> for Wkb<'a> {
                 if bytes.len() >= 4 && bytes[0] == 0x47 && bytes[1] == 0x50 {
                     return gpkg_geometry_to_wkb(bytes);
                 }
-                Ok(Wkb::try_new(bytes)?)
+                parse_wkb(bytes)
             }
             _ => Err(invalid_type("Wkb", value)),
         }
@@ -428,6 +447,24 @@ mod tests {
     use crate::{Result, Value};
     use geo_traits::{CoordTrait, GeometryTrait, PointTrait};
     use geo_types::Point;
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn describe_shows_the_type_and_the_value() {
+        let long_text = "あ".repeat(101);
+        let cut_text = format!("TEXT \"{}\"...", "あ".repeat(100));
+        for (value, expected) in [
+            (ValueRef::Null, "NULL"),
+            (ValueRef::Integer(-1), "INTEGER -1"),
+            (ValueRef::Real(1.0), "REAL 1.0"),
+            (ValueRef::Text(""), r#"TEXT """#),
+            (ValueRef::Text("a\nb"), r#"TEXT "a\nb""#),
+            (ValueRef::Text(&long_text), &cut_text),
+            (ValueRef::Blob(&[0, 1]), "BLOB of length 2"),
+        ] {
+            assert_eq!(value.describe(), expected);
+        }
+    }
 
     /// Create a layer of points with the properties `name` (text) and `value`
     /// (integer), and one feature per item of `rows`.

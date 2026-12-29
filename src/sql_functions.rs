@@ -14,6 +14,9 @@ enum GeometryBounds {
 
 /// Register all spatial SQL helper functions in the provided connection.
 ///
+/// The functions treat a curve that has no envelope in the GeoPackage geometry
+/// header as an empty geometry, because this crate cannot read its coordinates.
+///
 /// Example:
 /// ```no_run
 /// use rusqlite::Connection;

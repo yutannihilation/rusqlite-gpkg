@@ -218,7 +218,10 @@ impl GpkgLayer {
             &self.layer_name,
             &self.geometry_column,
             &self.primary_key.name,
-            |_, bounds| Bounds::extend_finite(&mut extent, bounds),
+            |_, bounds| {
+                Bounds::extend_finite(&mut extent, bounds);
+                Ok(())
+            },
         )?;
         Ok(extent.filter(Bounds::is_valid))
     }
