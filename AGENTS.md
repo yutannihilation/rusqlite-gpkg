@@ -67,6 +67,10 @@
 - PRs should describe the change, include the rationale, and list any new commands or test steps.
 - If you update sample data, call it out explicitly and note any required regeneration steps.
 
+## Releasing
+- `cargo release <version> --execute` updates the version and `CHANGELOG.md`, and pushes the commit and the `v*` tag. It does not publish the crate.
+- Pushing the tag runs `.github/workflows/publish.yml`, which publishes the crate to crates.io with trusted publishing, so no API token is needed.
+
 ## Configuration & Data Notes
 - The crate uses `rusqlite` with the `bundled` feature; keep this in mind for build times and binary size.
 - Avoid editing `src/test/test_generated.gpkg` unless the change is intentional and documented in the PR.
