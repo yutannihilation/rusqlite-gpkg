@@ -381,6 +381,15 @@ pub(crate) fn sql_delete_all(layer_name: &str) -> String {
     format!("DELETE FROM {}", quote_identifier(layer_name))
 }
 
+/// Build `DELETE` that matches the primary key against `?1`.
+pub(crate) fn sql_delete_row(table_name: &str, primary_key_column: &str) -> String {
+    format!(
+        "DELETE FROM {} WHERE {}=?1",
+        quote_identifier(table_name),
+        quote_identifier(primary_key_column)
+    )
+}
+
 /// Build `INSERT` that binds the columns to `?1`, `?2`, ... in order. Without
 /// any column, it inserts a row of default values.
 pub(crate) fn sql_insert_row<'a, I>(table_name: &str, columns: I) -> String

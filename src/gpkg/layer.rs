@@ -3,7 +3,8 @@ use crate::bounds::Bounds;
 use crate::conversions::encoded_geometry_type;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    SQL_SELECT_GEOMETRY_COLUMN_META, sql_count_rows, sql_delete_all, sql_insert_row, sql_update_row,
+    SQL_SELECT_GEOMETRY_COLUMN_META, sql_count_rows, sql_delete_all, sql_delete_row,
+    sql_insert_row, sql_update_row,
 };
 use crate::rtree::{drop_rtree_triggers, geometry_extent, has_rtree, rebuild_rtree};
 use crate::types::{ColumnSpec, DimensionSpec, GeometryTypeSpec, params_from_row};
@@ -209,7 +210,8 @@ impl GpkgLayer {
     /// extent recorded in `gpkg_contents` for other tools, which can be larger:
     /// [`insert()`](Self::insert) and [`update()`](Self::update) grow that one
     /// to include the new geometry, but don't shrink it when a geometry is
-    /// replaced. [`bulk_write()`](Self::bulk_write) and
+    /// replaced, and neither does [`delete()`](Self::delete).
+    /// [`bulk_write()`](Self::bulk_write) and
     /// [`rebuild_spatial_index()`](Self::rebuild_spatial_index) make it exact.
     /// Unlike this one, it leaves out infinite coordinates.
     ///
@@ -552,6 +554,30 @@ impl GpkgLayer {
         self.write_feature(&self.update_sql, geom, properties, Some(id))
     }
 
+    /// Delete the feature with the given ID. Returns whether the feature
+    /// existed.
+    ///
+    /// This also updates `last_change` of the layer in `gpkg_contents`, but
+    /// doesn't shrink the extent there (see [`extent()`](Self::extent)). To
+    /// delete all the features, use [`truncate()`](Self::truncate).
+    ///
+    /// Example:
+    /// ```no_run
+    /// use rusqlite_gpkg::Gpkg;
+    ///
+    /// let gpkg = Gpkg::open("data/example.gpkg")?;
+    /// let layer = gpkg.get_layer("points")?;
+    /// if !layer.delete(1)? {
+    ///     println!("no such feature");
+    /// }
+    /// # Ok::<(), rusqlite_gpkg::GpkgError>(())
+    /// ```
+    pub fn delete(&self, id: i64) -> Result<bool> {
+        self.ensure_writable()?;
+        let sql = sql_delete_row(&self.layer_name, &self.primary_key.name);
+        Ok(self.execute_and_record(&sql, [id], None)? > 0)
+    }
+
     /// Run the insert or update statement, and keep `gpkg_contents` in step.
     fn write_feature(
         &self,
@@ -571,17 +597,8 @@ impl GpkgLayer {
         );
         // Rolled back on drop unless committed. None is needed for a single
         // statement, which it is if the change is recorded later.
-        let tx = (!self
-            .contents_state
-            .is_deferred(&self.conn, &self.layer_name))
-        .then(|| Transaction::begin(&self.conn))
-        .transpose()?;
-        let written = self.conn.prepare_cached(sql)?.execute(params)?;
-        // An update of a feature that doesn't exist changes nothing.
-        if written > 0 {
-            self.record_change(bounds)?;
-        }
-        tx.map_or(Ok(()), Transaction::commit)
+        self.execute_and_record(sql, params, bounds)?;
+        Ok(())
     }
 
     /// Run `f` with the maintenance of the spatial index put off until `f`
@@ -2753,6 +2770,71 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn deletes_one_feature() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        layer.insert(Point::new(1.0, 2.0), params![])?;
+        layer.insert(Point::new(5.0, 6.0), params![])?;
+        layer.insert(None::<Point>, params![])?;
+
+        reset_last_change(&layer)?;
+        assert!(layer.delete(2)?);
+        assert_eq!(feature_ids(&layer)?, [1, 3]);
+        assert!(rtree_window(&layer, [5.0, 5.0, 6.0, 6.0])?.is_empty());
+        assert_eq!(rtree_rows(&layer)?.len(), 1);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert!(is_last_change_updated(&layer)?);
+        // The recorded extent doesn't shrink.
+        assert_eq!(recorded_extent(&layer)?, Some([1.0, 2.0, 5.0, 6.0]));
+        assert_eq!(layer.extent()?, Some([1.0, 2.0, 1.0, 2.0]));
+
+        // Deleting a feature that doesn't exist changes nothing.
+        reset_last_change(&layer)?;
+        assert!(!layer.delete(2)?);
+        assert!(!is_last_change_updated(&layer)?);
+
+        // A feature without a geometry
+        assert!(layer.delete(3)?);
+        assert_eq!(feature_ids(&layer)?, [1]);
+        assert!(gpkg.conn.is_autocommit());
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_features_in_bulk_write() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
+        for i in 1..=4 {
+            layer.insert(Point::new(i as f64, 0.0), params![])?;
+        }
+
+        reset_last_change(&layer)?;
+        layer.bulk_write(|| {
+            assert!(layer.delete(1)?);
+            assert!(!layer.delete(1)?);
+            assert!(layer.delete(4)?);
+            assert!(!is_last_change_updated(&layer)?);
+            Ok(())
+        })?;
+        assert_eq!(feature_ids(&layer)?, [2, 3]);
+        assert_eq!(rtree_rows(&layer)?.len(), 2);
+        assert_eq!(rtreecheck(&layer)?, "ok");
+        assert!(is_last_change_updated(&layer)?);
+        // The rebuild makes the extent exact.
+        assert_eq!(recorded_extent(&layer)?, Some([2.0, 0.0, 3.0, 0.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn delete_is_rejected_on_read_only() -> Result<()> {
+        let gpkg = Gpkg::open_read_only(generated_gpkg_path())?;
+        let layer = gpkg.get_layer("points")?;
+        assert!(matches!(layer.delete(1), Err(GpkgError::ReadOnly)));
+        assert_eq!(layer.feature_count()?, 5);
+        Ok(())
+    }
+
+    #[test]
     fn missing_extent_is_computed_from_all_features() -> Result<()> {
         let gpkg = Gpkg::open_in_memory()?;
         let layer = create_layer_of_any_geometry(&gpkg, "layer")?;
@@ -2808,13 +2890,16 @@ pub(super) mod tests {
         assert_eq!(recorded_extent(&layer)?, Some([1.0, 1.0, 1.0, 1.0]));
         assert!(!is_last_change_updated(&layer)?);
 
-        // The feature is not written if gpkg_contents can't be updated.
+        // Nothing is written or deleted if gpkg_contents can't be updated.
         gpkg.conn.execute_batch(
             "CREATE TEMP TRIGGER fails BEFORE UPDATE ON gpkg_contents
              BEGIN SELECT RAISE(ABORT, 'expected failure'); END",
         )?;
         assert!(layer.insert(Point::new(2.0, 2.0), params![]).is_err());
-        assert_eq!(layer.feature_count()?, 1);
+        assert!(layer.delete(1).is_err());
+        assert_eq!(feature_ids(&layer)?, [1]);
+        assert_eq!(rtree_rows(&layer)?.len(), 1);
+        assert!(gpkg.conn.is_autocommit());
         gpkg.conn.execute_batch("DROP TRIGGER fails")?;
 
         // The failed `bulk_write()` doesn't keep the updates put off.
@@ -2942,7 +3027,8 @@ pub(super) mod tests {
             layer.bulk_write(|| layer.insert(Point::new(3.0, 3.0), params![]))?;
             layer.rebuild_spatial_index()?;
             assert_eq!(layer.extent()?, Some([2.0, 2.0, 3.0, 3.0]));
-            assert_eq!(layer.truncate()?, 2);
+            assert!(layer.delete(1)?);
+            assert_eq!(layer.truncate()?, 1);
         }
         Ok(())
     }

@@ -1,7 +1,8 @@
 use crate::Value;
 use crate::error::{GpkgError, Result};
 use crate::ogc_sql::{
-    RowRange, sql_delete_all, sql_insert_row, sql_select_attribute_rows, sql_update_row,
+    RowRange, sql_delete_all, sql_delete_row, sql_insert_row, sql_select_attribute_rows,
+    sql_update_row,
 };
 use crate::types::{ColumnSpec, params_from_row};
 use std::collections::HashMap;
@@ -125,6 +126,15 @@ impl GpkgAttributeTable {
         let mut stmt = self.conn.prepare_cached(&self.update_sql)?;
         stmt.execute(params)?;
         Ok(())
+    }
+
+    /// Delete the row with the given primary key. Returns whether the row
+    /// existed.
+    pub fn delete(&self, id: i64) -> Result<bool> {
+        self.ensure_writable()?;
+        let sql = sql_delete_row(&self.table_name, &self.primary_key.name);
+        let deleted = self.conn.prepare_cached(&sql)?.execute([id])?;
+        Ok(deleted > 0)
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -370,6 +380,54 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM observations", [], |row| row.get(0))?;
         assert_eq!(count, 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_one_row() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let columns = vec![ColumnSpec {
+            name: "name".to_string(),
+            column_type: ColumnType::Varchar,
+        }];
+        let table = gpkg.create_attribute_table("observations", &columns)?;
+        for name in ["a", "b", "c"] {
+            table.insert(params![name])?;
+        }
+
+        assert!(table.delete(2)?);
+        assert!(!table.delete(2)?);
+        let ids: Vec<i64> = table.rows()?.iter().map(|row| row.id()).collect();
+        assert_eq!(ids, [1, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_uses_the_primary_key_of_the_table() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        gpkg.conn.execute_batch(
+            r#"CREATE TABLE "my table" ("my ""id""" INTEGER PRIMARY KEY, fid INTEGER);
+               INSERT INTO "my table" VALUES (1, 2), (2, 1);
+               INSERT INTO gpkg_contents (table_name, data_type, identifier)
+               VALUES ('my table', 'attributes', 'my table');"#,
+        )?;
+        let table = gpkg.get_attribute_table("my table")?;
+
+        assert!(table.delete(1)?);
+        let ids: Vec<i64> = table.rows()?.iter().map(|row| row.id()).collect();
+        assert_eq!(ids, [2]);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_is_rejected_on_read_only() -> Result<()> {
+        let gpkg = Gpkg::open_in_memory()?;
+        let mut table = gpkg.create_attribute_table("observations", &[])?;
+        table.insert(params![])?;
+        table.is_read_only = true;
+
+        assert!(matches!(table.delete(1), Err(GpkgError::ReadOnly)));
+        assert_eq!(table.rows()?.len(), 1);
         Ok(())
     }
 

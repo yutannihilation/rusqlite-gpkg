@@ -72,7 +72,7 @@ impl ContentsState {
         })
     }
 
-    pub(super) fn is_deferred(&self, conn: &Connection, layer_name: &str) -> bool {
+    fn is_deferred(&self, conn: &Connection, layer_name: &str) -> bool {
         self.forget_stale_deferrals(conn);
         self.0.borrow().deferred.contains_key(layer_name)
     }
@@ -120,6 +120,29 @@ impl Drop for Deferral {
 }
 
 impl GpkgLayer {
+    /// Run a statement that writes to the layer and, if it changed any row,
+    /// record the change (see [`record_change()`](Self::record_change)).
+    /// Returns the number of changed rows.
+    pub(super) fn execute_and_record(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        bounds: Option<Bounds>,
+    ) -> Result<usize> {
+        let tx = (!self
+            .contents_state
+            .is_deferred(&self.conn, &self.layer_name))
+        .then(|| Transaction::begin(&self.conn))
+        .transpose()?;
+        let changed = self.conn.prepare_cached(sql)?.execute(params)?;
+        // An update of a feature that doesn't exist changes nothing.
+        if changed > 0 {
+            self.record_change(bounds)?;
+        }
+        tx.map_or(Ok(()), Transaction::commit)?;
+        Ok(changed)
+    }
+
     /// Set `last_change` to now, and grow the extent so that it includes
     /// `bounds`, the bounds of the geometries that were just written (`None` if
     /// there are none). While `bulk_write()` is running, this is put off.
