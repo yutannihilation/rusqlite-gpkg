@@ -16,7 +16,7 @@ use geo_traits::GeometryTrait;
 /// ```
 /// use rusqlite_gpkg::{GpkgLayer, MaybeGeometry, Result, params};
 ///
-/// fn insert_with_name<G, Kind>(layer: &GpkgLayer, geometry: G, name: &str) -> Result<()>
+/// fn insert_with_name<G, Kind>(layer: &GpkgLayer, geometry: G, name: &str) -> Result<i64>
 /// where
 ///     G: MaybeGeometry<Kind>,
 /// {

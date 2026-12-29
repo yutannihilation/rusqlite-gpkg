@@ -8,7 +8,7 @@ use crate::ogc_sql::{
     SQL_DELETE_GPKGEXT_RELATIONS, SQL_INSERT_GPKG_CONTENTS, SQL_INSERT_GPKG_CONTENTS_ATTRIBUTES,
     SQL_INSERT_GPKG_CONTENTS_TILES, SQL_INSERT_GPKG_GEOMETRY_COLUMNS, SQL_INSERT_GPKG_TILE_MATRIX,
     SQL_INSERT_GPKG_TILE_MATRIX_SET, SQL_LIST_ATTRIBUTE_TABLES, SQL_LIST_LAYERS,
-    SQL_LIST_TILE_PYRAMIDS, SQL_PRIMARY_KEY_IS_ASSIGNED, SQL_RTREE_TRIGGER_EXISTS,
+    SQL_LIST_TILE_PYRAMIDS, SQL_PRIMARY_KEY_SOURCE, SQL_RTREE_TRIGGER_EXISTS,
     SQL_SELECT_GEOMETRY_COLUMN_META, SQL_SELECT_GPKG_METADATA_ONLY_OF_TABLE,
     SQL_SELECT_GPKG_TILE_MATRIX, SQL_SELECT_GPKG_TILE_MATRIX_SET, SQL_SELECT_REGISTERED_TABLE,
     SQL_TABLE_COLUMNS, ensure_tile_metadata_tables, execute_rtree_sqls, gpkg_rtree_drop_sql,
@@ -33,6 +33,7 @@ use std::rc::Rc;
 use super::attribute_table::GpkgAttributeTable;
 use super::contents::ContentsState;
 use super::layer::GpkgLayer;
+use super::primary_key::{InsertStatement, PrimaryKeySource};
 use super::tile_pyramid::{GpkgTilePyramid, has_other_zoom_intervals, validate_tile_matrix_set};
 use super::transaction::Transaction;
 
@@ -349,7 +350,11 @@ impl Gpkg {
             })?;
         other_columns.remove(geometry_index);
 
-        let insert_sql = GpkgLayer::build_insert_sql(layer_name, &geometry_column, &other_columns);
+        let insert_statement = InsertStatement::new(
+            GpkgLayer::build_insert_sql(layer_name, &geometry_column, &other_columns),
+            self.primary_key_source(layer_name)?,
+            &primary_key.name,
+        );
         let update_sql = GpkgLayer::build_update_sql(
             layer_name,
             &geometry_column,
@@ -369,8 +374,7 @@ impl Gpkg {
             srs_id,
             property_columns: other_columns,
             property_index_by_name,
-            is_primary_key_assigned: self.is_primary_key_assigned(layer_name)?,
-            insert_sql,
+            insert_statement,
             update_sql,
             contents_state: self.contents_state.clone(),
         })
@@ -470,8 +474,11 @@ impl Gpkg {
         // There may have been another layer of the same name.
         self.contents_state.retry_extent(layer_name);
 
-        let insert_sql =
-            GpkgLayer::build_insert_sql(layer_name, geometry_column, other_column_specs);
+        let insert_statement = InsertStatement::new(
+            GpkgLayer::build_insert_sql(layer_name, geometry_column, other_column_specs),
+            PrimaryKeySource::RowId,
+            "fid",
+        );
         let update_sql =
             GpkgLayer::build_update_sql(layer_name, geometry_column, "fid", other_column_specs);
         let property_index_by_name = property_index_by_name(other_column_specs);
@@ -490,8 +497,7 @@ impl Gpkg {
             srs_id,
             property_columns: other_column_specs.to_vec(),
             property_index_by_name,
-            is_primary_key_assigned: true,
-            insert_sql,
+            insert_statement,
             update_sql,
             contents_state: self.contents_state.clone(),
         })
@@ -729,7 +735,11 @@ impl Gpkg {
         let (primary_key, other_columns) = self.get_column_specs(table_name)?;
         ensure_no_geometry_column(&other_columns)?;
 
-        let insert_sql = GpkgAttributeTable::build_insert_sql(table_name, &other_columns);
+        let insert_statement = InsertStatement::new(
+            GpkgAttributeTable::build_insert_sql(table_name, &other_columns),
+            self.primary_key_source(table_name)?,
+            &primary_key.name,
+        );
         let update_sql =
             GpkgAttributeTable::build_update_sql(table_name, &primary_key.name, &other_columns);
         let property_index_by_name = property_index_by_name(&other_columns);
@@ -741,8 +751,7 @@ impl Gpkg {
             primary_key,
             property_columns: other_columns,
             property_index_by_name,
-            is_primary_key_assigned: self.is_primary_key_assigned(table_name)?,
-            insert_sql,
+            insert_statement,
             update_sql,
         })
     }
@@ -796,7 +805,11 @@ impl Gpkg {
 
         tx.commit()?;
 
-        let insert_sql = GpkgAttributeTable::build_insert_sql(table_name, column_specs);
+        let insert_statement = InsertStatement::new(
+            GpkgAttributeTable::build_insert_sql(table_name, column_specs),
+            PrimaryKeySource::RowId,
+            "fid",
+        );
         let update_sql = GpkgAttributeTable::build_update_sql(table_name, "fid", column_specs);
         let property_index_by_name = property_index_by_name(column_specs);
 
@@ -810,8 +823,7 @@ impl Gpkg {
             },
             property_columns: column_specs.to_vec(),
             property_index_by_name,
-            is_primary_key_assigned: true,
-            insert_sql,
+            insert_statement,
             update_sql,
         })
     }
@@ -1140,12 +1152,17 @@ impl Gpkg {
             })
     }
 
-    /// Check whether SQLite gives a value to the primary key of an inserted row.
-    fn is_primary_key_assigned(&self, table_name: &str) -> Result<bool> {
-        Ok(self
+    /// Look up where the primary key of an inserted row comes from.
+    fn primary_key_source(&self, table_name: &str) -> Result<PrimaryKeySource> {
+        let (is_rowid, has_default) = self
             .conn
-            .prepare_cached(SQL_PRIMARY_KEY_IS_ASSIGNED)?
-            .query_row([table_name], |row| row.get(0))?)
+            .prepare_cached(SQL_PRIMARY_KEY_SOURCE)?
+            .query_row([table_name], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(match (is_rowid, has_default) {
+            (true, _) => PrimaryKeySource::RowId,
+            (false, true) => PrimaryKeySource::Default,
+            (false, false) => PrimaryKeySource::Unassigned,
+        })
     }
 
     /// Resolve the columns of a table and map their declared types. Returns the primary key, and the

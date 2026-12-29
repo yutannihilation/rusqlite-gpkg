@@ -129,11 +129,7 @@ impl GpkgLayer {
         params: impl rusqlite::Params,
         bounds: Option<Bounds>,
     ) -> Result<usize> {
-        let tx = (!self
-            .contents_state
-            .is_deferred(&self.conn, &self.layer_name))
-        .then(|| Transaction::begin(&self.conn))
-        .transpose()?;
+        let tx = self.begin_unless_deferred()?;
         let changed = self.conn.prepare_cached(sql)?.execute(params)?;
         // An update of a feature that doesn't exist changes nothing.
         if changed > 0 {
@@ -141,6 +137,31 @@ impl GpkgLayer {
         }
         tx.map_or(Ok(()), Transaction::commit)?;
         Ok(changed)
+    }
+
+    /// Insert a feature, and record the change as `execute_and_record()` does.
+    /// Returns the ID of the feature.
+    pub(super) fn insert_and_record(
+        &self,
+        params: impl rusqlite::Params,
+        bounds: Option<Bounds>,
+    ) -> Result<i64> {
+        let tx = self.begin_unless_deferred()?;
+        let id = self.insert_statement.run(&self.conn, params)?;
+        self.record_change(bounds)?;
+        tx.map_or(Ok(()), Transaction::commit)?;
+        Ok(id)
+    }
+
+    /// Begin the transaction of a write and the update of `gpkg_contents`.
+    /// None is needed if the latter is put off, because the write is then a
+    /// single statement.
+    fn begin_unless_deferred(&self) -> Result<Option<Transaction<'_>>> {
+        (!self
+            .contents_state
+            .is_deferred(&self.conn, &self.layer_name))
+        .then(|| Transaction::begin(&self.conn))
+        .transpose()
     }
 
     /// Set `last_change` to now, and grow the extent so that it includes
