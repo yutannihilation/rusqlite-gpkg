@@ -3,6 +3,8 @@ use geo_traits::{
     MultiLineStringTrait, MultiPointTrait, MultiPolygonTrait, PointTrait, PolygonTrait, RectTrait,
     TriangleTrait,
 };
+use wkb::Endianness;
+use wkb::reader::{Dimension, Wkb};
 
 /// The XY bounding box of a geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +23,18 @@ impl Bounds {
     pub(crate) fn from_geometry<G: GeometryTrait<T = f64>>(geometry: &G) -> Option<Self> {
         let mut acc = BoundsAccumulator::new();
         acc.add_geometry(geometry);
+        acc.finish()
+    }
+
+    /// The same as [`Bounds::from_geometry()`], but faster for WKB.
+    //
+    // TODO: Remove this and `BoundsAccumulator::add_wkb()`, and use `from_geometry()`
+    // instead, when a version of wkb newer than 0.9.3 is released. Reading coordinates
+    // through `geo-traits` is already faster on its main branch, and
+    // https://github.com/georust/wkb/pull/117 does the same for multi points.
+    pub(crate) fn from_wkb(wkb: &Wkb<'_>) -> Option<Self> {
+        let mut acc = BoundsAccumulator::new();
+        acc.add_wkb(wkb);
         acc.finish()
     }
 
@@ -130,6 +144,93 @@ impl BoundsAccumulator {
             GeoType::Triangle(triangle) => self.add_coords(triangle.coords()),
             GeoType::Line(line) => self.add_coords(line.coords()),
         }
+    }
+
+    /// The same as `add_geometry()`, but reads the coordinates of line strings and
+    /// rings from the bytes that hold them. Reading them one by one through
+    /// `CoordTrait` is several times slower, because `wkb` looks at the byte order
+    /// and the length of the buffer for every value.
+    fn add_wkb(&mut self, wkb: &Wkb<'_>) {
+        use geo_traits::GeometryType as GeoType;
+
+        match wkb.as_type() {
+            GeoType::LineString(line) => {
+                self.add_coord_bytes(line.coords_slice(), line.byte_order(), line.dimension());
+            }
+            GeoType::Polygon(polygon) => self.add_wkb_polygon(polygon),
+            GeoType::MultiLineString(multi) => {
+                for line in multi.line_strings() {
+                    self.add_coord_bytes(line.coords_slice(), line.byte_order(), line.dimension());
+                }
+            }
+            GeoType::MultiPolygon(multi) => {
+                for polygon in multi.polygons() {
+                    self.add_wkb_polygon(polygon);
+                }
+            }
+            GeoType::GeometryCollection(collection) => {
+                for geometry in collection.geometries() {
+                    self.add_wkb(geometry);
+                }
+            }
+            // Each point has a header of its own, so the coordinates are not in a row.
+            _ => self.add_geometry(wkb),
+        }
+    }
+
+    fn add_wkb_polygon(&mut self, polygon: &wkb::reader::Polygon<'_>) {
+        for ring in polygon.exterior().into_iter().chain(polygon.interiors()) {
+            self.add_coord_bytes(ring.coords_slice(), ring.byte_order(), ring.dimension());
+        }
+    }
+
+    /// Add the coordinates of a line string or a ring of WKB.
+    fn add_coord_bytes(&mut self, coords: &[u8], byte_order: Endianness, dimension: Dimension) {
+        // The size of a coordinate is a constant so that the loop is tight.
+        match dimension {
+            Dimension::Xy => self.add_coord_chunks::<16>(coords, byte_order),
+            Dimension::Xyz | Dimension::Xym => self.add_coord_chunks::<24>(coords, byte_order),
+            Dimension::Xyzm => self.add_coord_chunks::<32>(coords, byte_order),
+        }
+    }
+
+    /// Add coordinates of `N` bytes each, which start with X and Y.
+    fn add_coord_chunks<const N: usize>(&mut self, coords: &[u8], byte_order: Endianness) {
+        // Not a function pointer, so that reading a value is inlined.
+        match byte_order {
+            Endianness::LittleEndian => self.add_coord_chunks_with::<N>(coords, f64::from_le_bytes),
+            Endianness::BigEndian => self.add_coord_chunks_with::<N>(coords, f64::from_be_bytes),
+        }
+    }
+
+    fn add_coord_chunks_with<const N: usize>(
+        &mut self,
+        coords: &[u8],
+        read: impl Fn([u8; 8]) -> f64,
+    ) {
+        let (chunks, _) = coords.as_chunks::<N>();
+
+        // The maximums of [-x, x, -y, y]: the minimum of x is the negated maximum
+        // of -x. The four are computed in the same way, which is compiled into a
+        // tighter loop than two minimums and two maximums. The result is the same
+        // as that of `add_coords()`, to the bit.
+        let b = self.bounds;
+        let mut max = [-b.minx, b.maxx, -b.miny, b.maxy];
+        for chunk in chunks {
+            let (values, _) = chunk.as_chunks::<8>();
+            let (x, y) = (read(values[0]), read(values[1]));
+            let coord = [-x, x, -y, y];
+            for i in 0..4 {
+                max[i] = if coord[i] > max[i] { coord[i] } else { max[i] };
+            }
+        }
+        self.bounds = Bounds {
+            minx: -max[0],
+            maxx: max[1],
+            miny: -max[2],
+            maxy: max[3],
+        };
+        self.is_empty &= chunks.is_empty();
     }
 
     fn add_point<P: PointTrait<T = f64>>(&mut self, point: &P) {
