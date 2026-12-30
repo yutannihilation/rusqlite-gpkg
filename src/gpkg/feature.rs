@@ -282,7 +282,7 @@ pub(crate) fn gpkg_geometry_bounds(b: &[u8]) -> Result<Option<Bounds>> {
         return Ok(Some(envelope));
     }
     match gpkg_geometry_to_wkb(b) {
-        Ok(wkb) => Ok(Bounds::from_geometry(&wkb)),
+        Ok(wkb) => Ok(Bounds::from_wkb(&wkb)),
         // One curve must not make the operations on the whole layer fail.
         Err(GpkgError::UnsupportedGeometryType(_)) => Ok(None),
         Err(err) => Err(err),
@@ -332,7 +332,8 @@ where
     G: GeometryTrait<T = f64>,
 {
     let wkb_size = wkb::writer::geometry_wkb_size(geometry);
-    let (mut geom, bounds) = gpkg_geometry_header(geometry, srs_id, wkb_size);
+    let bounds = Bounds::from_geometry(geometry);
+    let mut geom = gpkg_geometry_header(geometry, bounds, srs_id, wkb_size);
     let wkb_offset = geom.len();
     wkb::writer::write_geometry(&mut geom, geometry, &Default::default())?;
 
@@ -350,23 +351,28 @@ where
 /// Wrap WKB as a GeoPackage geometry without encoding it again.
 #[cfg(any(feature = "arrow", test))]
 pub(crate) fn wkb_to_gpkg_geometry<'a>(wkb: Wkb<'a>, srs_id: i32) -> Result<EncodedGeometry> {
-    let (mut geom, bounds) = gpkg_geometry_header(&wkb, srs_id, wkb.buf().len());
+    let bounds = Bounds::from_wkb(&wkb);
+    let mut geom = gpkg_geometry_header(&wkb, bounds, srs_id, wkb.buf().len());
     geom.extend_from_slice(wkb.buf());
     Ok(EncodedGeometry { blob: geom, bounds })
 }
 
 /// Create a buffer that contains the header and has the capacity to append the WKB.
-/// The second value is the bounds of the geometry.
+/// `bounds` is the bounds of the geometry.
 ///
 /// The header has an envelope so that the bounds are available without visiting all
 /// the coordinates. The exceptions are points, whose bounds are cheap to compute, and
 /// geometries without valid bounds. If the geometry is empty, the flag for it is set.
 // cf. https://www.geopackage.org/spec140/index.html#gpb_format
-fn gpkg_geometry_header<G>(geometry: &G, srs_id: i32, wkb_size: usize) -> (Vec<u8>, Option<Bounds>)
+fn gpkg_geometry_header<G>(
+    geometry: &G,
+    bounds: Option<Bounds>,
+    srs_id: i32,
+    wkb_size: usize,
+) -> Vec<u8>
 where
     G: GeometryTrait<T = f64>,
 {
-    let bounds = Bounds::from_geometry(geometry);
     let envelope = match geometry.as_type() {
         GeometryType::Point(_) => None,
         _ => bounds.filter(Bounds::is_valid),
@@ -393,7 +399,7 @@ where
             geom.extend_from_slice(&value.to_le_bytes());
         }
     }
-    (geom, bounds)
+    geom
 }
 
 #[cfg(test)]
