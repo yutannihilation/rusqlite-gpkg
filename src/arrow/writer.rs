@@ -267,7 +267,7 @@ impl<'a> ArrowGpkgWriter<'a> {
                 "unknown EPSG code {srs_id}; register it with Gpkg::register_srs() to use it"
             ))
         })?;
-        self.gpkg.register_epsg_srs(srs_id, wkt2)
+        self.gpkg.register_epsg_srs(srs_id, &wkt2)
     }
 
     /// Insert the rows. This must be called in a transaction, so that a failure

@@ -140,7 +140,8 @@ fn crs_from_srs_id(gpkg: &Gpkg, srs_id: i32) -> crate::Result<Crs> {
         && let Ok(epsg_code) = i32::try_from(code)
         && let Ok(projjson) = epsg_utils::epsg_to_projjson(epsg_code)
     {
-        let value = serde_json::from_str(projjson).expect("PROJJSON from epsg-utils must be valid");
+        let value =
+            serde_json::from_str(&projjson).expect("PROJJSON from epsg-utils must be valid");
         return Ok(Crs::from_projjson(value));
     }
 
