@@ -52,6 +52,7 @@ GROUPS = [
         Case("rusqlite-gpkg", "read-features", "`GpkgLayer::features()`", OURS),
         Case("rusqlite-gpkg", "read-features-batch-65536", "`GpkgLayer::features_batch(65536)`", OURS),
         Case("rusqlite-gpkg", "read-features-batch-1000", "`GpkgLayer::features_batch(1000)`", OURS),
+        Case("rusqlite-gpkg", "read-for-each-feature", "`GpkgLayer::for_each_feature()`", OURS),
         Case("gdal", "read-features", "`OGR_L_GetNextFeature()`", GDAL),
         Case("geopackage", "read-features", "`Layer::features()`", GEOPACKAGE),
         Case("geopackage", "read-cursor", "`Layer::cursor()`", GEOPACKAGE),
