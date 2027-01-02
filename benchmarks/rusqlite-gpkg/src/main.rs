@@ -6,7 +6,7 @@ use bench_common::{
 };
 use rusqlite_gpkg::{
     ArrowGpkgReader, ArrowGpkgWriter, ColumnSpec, ColumnType, DimensionSpec, GeometryType, Gpkg,
-    GpkgFeature, GpkgLayer, Value,
+    GpkgFeature, GpkgLayer, Value, ValueRef,
 };
 
 fn main() {
@@ -17,6 +17,7 @@ fn main() {
         "read-features-batch-65536" => {
             measure_read(&args, || read_features_batch(&args.path, 65_536))
         }
+        "read-for-each-feature" => measure_read(&args, || read_for_each_feature(&args.path)),
         "read-arrow" => measure_read(&args, || read_arrow(&args.path)),
         "read-raw-rusqlite" => measure_read(&args, || read_raw_rusqlite(&args.path)),
         "write-insert" => measure_write(
@@ -88,6 +89,38 @@ fn read_features_batch(path: &str, batch_size: u32) -> Checksum {
             add_feature(&mut checksum, &feature);
         }
     }
+    checksum
+}
+
+/// `GpkgLayer::for_each_feature()`, which lends one row at a time.
+fn read_for_each_feature(path: &str) -> Checksum {
+    let gpkg = Gpkg::open_read_only(path).expect("open");
+    let layer = gpkg.get_layer(LAYER_NAME).expect("layer");
+    let mut checksum = Checksum::default();
+    layer
+        .for_each_feature(|feature| {
+            checksum.rows += 1;
+            checksum.coord_sum += coord_sum(&feature.geometry()?);
+            // The properties are in the order of the columns: num, value, name.
+            match [
+                feature.property_at(0)?,
+                feature.property_at(1)?,
+                feature.property_at(2)?,
+            ] {
+                [
+                    ValueRef::Integer(num),
+                    ValueRef::Real(value),
+                    ValueRef::Text(name),
+                ] => {
+                    checksum.num_sum += num;
+                    checksum.value_sum += value;
+                    checksum.name_bytes += name.len() as u64;
+                }
+                other => panic!("unexpected properties: {other:?}"),
+            }
+            Ok(())
+        })
+        .expect("for_each_feature");
     checksum
 }
 
